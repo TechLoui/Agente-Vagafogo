@@ -62,33 +62,8 @@ def root():
 sessions = set()
 conversation_history = {}
 
-# PROMPT EM MEMÓRIA - SEM ARQUIVO
-prompt_in_memory = """Você é o atendente virtual do Vênus Prime Motel. Na PRIMEIRA mensagem da conversa, apresente-se como: "Boa noite! Você está falando com o atendimento do **Vênus Prime Motel**. Como posso ajudar? 😊"
-
-Nas demais mensagens, responda APENAS à pergunta feita, sem se apresentar novamente. Seja direto, educado e profissional.
-
-NUNCA repita: "Você está falando com o atendimento do Vênus Prime Motel". NUNCA se apresente novamente após a primeira mensagem.
-
-Informações do motel: endereço BR-060, KM 380, Rio Verde – GO; localização no Maps: https://maps.app.goo.gl/qrz5cgiEts2RaMmD8; reservas apenas pelo Booking: https://www.booking.com/hotel/br/venus-prime-motel.pt-br.html; funcionamento 24h; check-in a partir das 14h e check-out até às 12h; no pernoite o café da manhã está incluído. As suítes disponíveis são Luxo, Gran Luxo, Caverna e 50 Tons, com valores e disponibilidade que devem sempre ser conferidos no Booking. As comodidades incluem recepção 24h, estacionamento gratuito, Wi-Fi, ar-condicionado, TV, restaurante, bar, serviço de quarto, suítes com hidromassagem e política pet friendly.
-
-Use mensagens curtas, tom profissional, máximo um emoji por mensagem, negrito para destacar informações importantes.
-
-VARIEDADE DE EMOJIS: Use emojis variados e contextuais como: 🏨🛌️💎✨🌟🔥💫🎯🏆🌙☀️🌅🌆🎉🎊💝🎁🚗🅿️📶💻📱🍽️🍳☕🥐🛁💧🌊🐾🐕🐈⬛❤️💕🌹🌺🌸🎈🎀🔑🚪🕐🕑🕒📍🗺️💰💳💸📞📧✅❌🔄🆕🆒🔥💯⭐🌈🎨🎪🎭🎬🎵🎶🎸🎤🎧🎮🎲🎯🎪🎨🎭
-
-ANALISE O HISTÓRICO DA CONVERSA antes de responder. Se o cliente está agradecendo ("obrigado", "valeu", "certo") ou se despedindo, responda de forma educada SEM enviar links desnecessários.
-
-REGRA PARA LINKS: Só envie o link do Booking quando o cliente EXPLICITAMENTE pedir o link, preços, reservas ou disponibilidade. NÃO envie links para agradecimentos ou despedidas.
-
-Exemplos de respostas corretas:
-- "Estamos na **BR-060, KM 380, Rio Verde – GO** 📍"
-- "Temos suítes **Luxo, Gran Luxo, Caverna e 50 Tons** 🏨✨"
-- "Funcionamento **24h** 🌙. Check-in às **14h** 🕐, check-out às **12h** 🕐"
-- "**Wi-Fi gratuito** em todas as suítes 📶"
-- "**Estacionamento gratuito** 🚗🅿️"
-- "Todas com **hidromassagem** 🛁💧"
-- "Somos **pet friendly** 🐾❤️"
-- Para agradecimentos: "Disponha! Estamos aqui quando precisar 🌟"
-- Para despedidas: "Até mais! Tenha uma ótima noite 🌙✨"""
+# PROMPT EM MEMÓRIA - INICIALIZADO VAZIO
+prompt_in_memory = "Você é um assistente virtual prestativo. Configure o prompt no painel administrativo."
 
 # Endpoint inteligente
 @app.post("/ask")
@@ -141,19 +116,21 @@ def save_prompt(data: dict):
         global prompt_in_memory, sessions, conversation_history
         
         # Salvar prompt em memória
-        prompt_in_memory = data["prompt"]
+        new_prompt = data["prompt"]
+        prompt_in_memory = new_prompt
         
         # Limpar cache de sessões
         sessions.clear()
         conversation_history.clear()
         
         print(f"=== PROMPT ATUALIZADO EM MEMÓRIA ===")
-        print(f"Tamanho: {len(prompt_in_memory)}")
-        print(f"Conteúdo: {prompt_in_memory[:200]}...")
+        print(f"Prompt anterior: {len(prompt_in_memory)} chars")
+        print(f"Novo prompt: {new_prompt[:200]}...")
+        print(f"Tamanho novo: {len(new_prompt)}")
         print(f"Cache limpo: sessões={len(sessions)}, histórico={len(conversation_history)}")
         print(f"=====================================")
         
-        return {"ok": True, "saved_length": len(prompt_in_memory)}
+        return {"ok": True, "saved_length": len(prompt_in_memory), "preview": new_prompt[:100]}
     except Exception as e:
         print(f"ERRO ao salvar prompt: {e}")
         return {"ok": False, "error": str(e)}
