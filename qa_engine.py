@@ -34,7 +34,9 @@ def answer_with_context(qa_data, pergunta, primeira_mensagem=False, historico=[]
     try:
         with open("data/prompt.txt", "r", encoding="utf-8") as f:
             prompt_personalizado = f.read().strip()
-    except:
+        print(f"Prompt carregado: {prompt_personalizado[:100]}...")
+    except Exception as e:
+        print(f"Erro ao carregar prompt: {e}")
         prompt_personalizado = "Você é um assistente virtual prestativo."
     
     # Adicionar instrução sobre primeira mensagem e horário

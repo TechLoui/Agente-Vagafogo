@@ -116,8 +116,16 @@ def save_prompt(data: dict):
     try:
         with open("data/prompt.txt", "w", encoding="utf-8") as f:
             f.write(data["prompt"])
+        
+        # Limpar cache de sessões para aplicar novo prompt
+        global sessions, conversation_history
+        sessions.clear()
+        conversation_history.clear()
+        
+        print(f"Prompt atualizado e cache limpo: {data['prompt'][:50]}...")
         return {"ok": True}
-    except:
+    except Exception as e:
+        print(f"Erro ao salvar prompt: {e}")
         return {"ok": False}
 
 # ========== NOVO ENDPOINT PARA RELOAD MANUAL ==========
