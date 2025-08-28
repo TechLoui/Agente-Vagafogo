@@ -71,11 +71,17 @@ client.on('disconnected', (reason) => {
 client.on('message', async msg => {
   if (!msg.fromMe && msg.body) {
     try {
+      const backendUrl = process.env.BACKEND_URL || 'https://agente-de-ia-production-8869.up.railway.app';
+      console.log(`Enviando para: ${backendUrl}/ask`);
+      console.log(`Pergunta: ${msg.body}`);
+      
       // Usar o mesmo endpoint do backend com sessão
-      const response = await axios.post(`${process.env.BACKEND_URL}/ask`, { 
+      const response = await axios.post(`${backendUrl}/ask`, { 
         pergunta: msg.body,
         session_id: `whatsapp_${msg.from}` // Sessão por número do WhatsApp
       });
+      
+      console.log(`Resposta recebida: ${response.data.resposta}`);
       
       const resposta = response.data.resposta;
       if (resposta) {
@@ -128,17 +134,7 @@ app.post('/api/whatsapp/logout', async (req, res) => {
   }
 });
 
-// Remover endpoints de prompt - usar apenas do backend principal
-
-// ========== Botão "Treinar Agente" ==========
-
-// Endpoint para recarregar dados locais manualmente (paliativo)
-app.post('/api/reload', (req, res) => {
-  // Aqui você pode adicionar lógica extra caso precise recarregar dados do disco
-  // No seu caso, tudo já é lido em tempo real com getPrompt()
-  console.log('Treinar agente: Reload manual solicitado.');
-  res.json({ ok: true, message: 'Reload realizado com sucesso.' });
-});
+// Bot usa apenas endpoints do backend principal - sem endpoints próprios
 
 const PORT = process.env.PORT || 8001;
 app.listen(PORT, () => {
