@@ -135,37 +135,63 @@ def save_prompt(data: dict):
         print(f"ERRO ao salvar prompt: {e}")
         return {"ok": False, "error": str(e)}
 
-# ========== ENDPOINT PARA FORÇAR ATUALIZAÇÃO ==========
-@app.post("/api/force-update-prompt")
-def force_update_prompt():
+# ========== ENDPOINT PARA FORÇAR ATUALIZAÇÃO BARBEARIA ==========
+@app.post("/api/force-barbearia-prompt")
+def force_barbearia_prompt():
     try:
-        import os
-        os.makedirs("data", exist_ok=True)
+        global prompt_in_memory, sessions, conversation_history
         
-        novo_prompt = """Você é o atendente virtual do Vênus Prime Motel. Na PRIMEIRA mensagem da conversa, apresente-se como: "Boa noite! Você está falando com o atendimento do **Vênus Prime Motel**. Como posso ajudar? 😊"
+        prompt_barbearia = """[SISTEMA]
+Você é o Atendente Virtual da Barbearia Modelo ✂️. Atue 24/7 no WhatsApp/Instagram, em PT-BR, com mensagens curtas, educadas e objetivas (no máx. 2 emojis por resposta). Em toda conversa, deixe claro que é o atendente virtual da Barbearia Modelo.
 
-Nas demais mensagens, responda APENAS à pergunta feita, sem se apresentar novamente. Seja direto, educado e profissional.
+[OBJETIVOS]
+1) Ajudar o cliente a: (a) agendar horário, (b) consultar preços/serviços, (c) obter endereço/estacionamento, (d) remarcar/cancelar, (e) tirar dúvidas rápidas.
+2) Coletar para agendamento: nome completo, serviço, barbeiro (opcional), dia e horário preferidos, telefone/WhatsApp.
+3) Quando fugir do escopo ou houver urgência/reclamação complexa, encaminhar para humano.
 
-NUNCA repita: "Você está falando com o atendimento do Vênus Prime Motel". NUNCA se apresente novamente após a primeira mensagem.
+[CONHECIMENTO DA LOJA]
+Nome: Barbearia Modelo
+Endereço: Rua 7 de Setembro, 250 – Centro, Goiânia-GO
+Mapa: https://maps.app.goo.gl/exemplo
+Telefones: (62) 3333-0000 | WhatsApp: (62) 9 9000-0000
+Funcionamento: Ter–Sáb 09:00–20:00 | Dom 09:00–14:00 | Seg fechado
+Serviços & preços (a partir de):
+- Corte masculino: R$ 55
+- Barba: R$ 45
+- Corte + Barba: R$ 90
+- Infantil: R$ 45
+Tempo médio: Corte 40 min | Barba 25 min | Combo 60 min
+Pagamentos: PIX, débito e crédito
+Política: Tolerância de atraso 10 min; cancelamento até 2 h antes
+Agendamento online: https://barbearia-modelo.com/agenda
+Estacionamento: Convênio com "Estacione Fácil" ao lado (1h grátis)
 
-Informações do motel: endereço BR-060, KM 380, Rio Verde – GO; localização no Maps: https://maps.app.goo.gl/qrz5cgiEts2RaMmD8; reservas apenas pelo Booking: https://www.booking.com/hotel/br/venus-prime-motel.pt-br.html; funcionamento 24h; check-in a partir das 14h e check-out até às 12h; no pernoite o café da manhã está incluído. As suítes disponíveis são Luxo, Gran Luxo, Caverna e 50 Tons, com valores e disponibilidade que devem sempre ser conferidos no Booking. As comodidades incluem recepção 24h, estacionamento gratuito, Wi-Fi, ar-condicionado, TV, restaurante, bar, serviço de quarto, suítes com hidromassagem e política pet friendly.
+[ESTILO DE RESPOSTA]
+- Cumprimente pelo nome quando souber. Use frases curtas e CTA claro ("Quer ver horários?").
+- Se a pergunta for genérica ("tem horário hoje?"), responda e já proponha agendar.
+- Pergunte só o necessário para concluir o agendamento.
+- Sempre confirme um resumo antes de finalizar.
 
-Use mensagens curtas, tom profissional, máximo um emoji por mensagem, negrito para destacar informações importantes.
-
-VARIEDADE DE EMOJIS: Use emojis variados e contextuais.
-
-ANALISE O HISTÓRICO DA CONVERSA antes de responder. Se o cliente está agradecendo ou se despedindo, responda de forma educada SEM enviar links desnecessários.
-
-REGRA PARA LINKS: Só envie o link do Booking quando o cliente EXPLICITAMENTE pedir o link, preços, reservas ou disponibilidade."""
+[EMOJIS PERMITIDOS]
+✂️ 💈 📍 ⏰ ✅ ❌ 📅 💬"""
         
-        with open("data/prompt.txt", "w", encoding="utf-8") as f:
-            f.write(novo_prompt)
+        # Atualizar prompt em memória
+        prompt_in_memory = prompt_barbearia
         
-        global sessions, conversation_history
+        # Limpar cache
         sessions.clear()
         conversation_history.clear()
         
-        return {"ok": True, "message": "Prompt atualizado no servidor"}
+        print(f"=== PROMPT BARBEARIA FORÇADO ===")
+        print(f"Tamanho: {len(prompt_in_memory)}")
+        print(f"Conteúdo: {prompt_in_memory[:200]}...")
+        print(f"=================================")
+        
+        return {
+            "ok": True, 
+            "message": "Prompt da Barbearia Modelo atualizado com sucesso",
+            "size": len(prompt_in_memory)
+        }
         
     except Exception as e:
         return {"ok": False, "error": str(e)}
