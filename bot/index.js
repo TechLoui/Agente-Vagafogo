@@ -10,8 +10,6 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-const PROMPT_PATH = './prompt.json';
-
 let client;
 let qrCodeBase64 = "";
 let connected = false;
@@ -66,30 +64,19 @@ client.on('disconnected', (reason) => {
   console.log('Desconectado:', reason);
 });
 
-// ========== Prompt Dinâmico ==========
-
-function getPrompt() {
-  if (fs.existsSync(PROMPT_PATH)) {
-    try {
-      const data = fs.readFileSync(PROMPT_PATH, 'utf-8');
-      return JSON.parse(data).prompt || "Responda de forma clara e objetiva:";
-    } catch (e) {
-      return "Responda de forma clara e objetiva:";
-    }
-  }
-  return "Responda de forma clara e objetiva:";
-}
+// Bot agora usa o mesmo sistema do backend principal
 
 // ========== Recebendo mensagens ==========
 
 client.on('message', async msg => {
   if (!msg.fromMe && msg.body) {
     try {
-      // Usa o prompt salvo pelo usuário
-      const promptCustom = getPrompt();
-      const promptFinal = `${promptCustom}\nPergunta do cliente: ${msg.body}`;
-
-      const response = await axios.post(process.env.BACKEND_URL, { pergunta: promptFinal });
+      // Usar o mesmo endpoint do backend com sessão
+      const response = await axios.post(`${process.env.BACKEND_URL}/ask`, { 
+        pergunta: msg.body,
+        session_id: `whatsapp_${msg.from}` // Sessão por número do WhatsApp
+      });
+      
       const resposta = response.data.resposta;
       if (resposta) {
         await msg.reply(resposta);
@@ -141,21 +128,7 @@ app.post('/api/whatsapp/logout', async (req, res) => {
   }
 });
 
-// Prompt: buscar
-app.get('/api/prompt', (req, res) => {
-  res.json({ prompt: getPrompt() });
-});
-
-// Prompt: salvar
-app.post('/api/prompt', (req, res) => {
-  const { prompt } = req.body;
-  if (!prompt || typeof prompt !== 'string') {
-    return res.status(400).json({ error: 'Prompt inválido' });
-  }
-  fs.writeFileSync(PROMPT_PATH, JSON.stringify({ prompt }), 'utf-8');
-  res.json({ ok: true });
-  console.log('Prompt atualizado:', prompt);
-});
+// Remover endpoints de prompt - usar apenas do backend principal
 
 // ========== Botão "Treinar Agente" ==========
 
