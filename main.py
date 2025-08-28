@@ -114,19 +114,40 @@ def get_prompt():
 @app.post("/api/prompt")
 def save_prompt(data: dict):
     try:
-        with open("data/prompt.txt", "w", encoding="utf-8") as f:
-            f.write(data["prompt"])
+        import os
         
-        # Limpar cache de sessões para aplicar novo prompt
+        # Garantir que diretório existe
+        os.makedirs("data", exist_ok=True)
+        
+        # Salvar prompt
+        prompt_content = data["prompt"]
+        with open("data/prompt.txt", "w", encoding="utf-8") as f:
+            f.write(prompt_content)
+        
+        # Forçar flush do sistema de arquivos
+        import sys
+        sys.stdout.flush()
+        
+        # Verificar se foi salvo corretamente
+        with open("data/prompt.txt", "r", encoding="utf-8") as f:
+            saved_content = f.read().strip()
+        
+        # Limpar cache de sessões
         global sessions, conversation_history
         sessions.clear()
         conversation_history.clear()
         
-        print(f"Prompt atualizado e cache limpo: {data['prompt'][:50]}...")
-        return {"ok": True}
+        print(f"=== PROMPT SALVO ===")
+        print(f"Tamanho original: {len(prompt_content)}")
+        print(f"Tamanho salvo: {len(saved_content)}")
+        print(f"Conteúdo salvo: {saved_content[:200]}...")
+        print(f"Cache limpo: sessões={len(sessions)}, histórico={len(conversation_history)}")
+        print(f"===================")
+        
+        return {"ok": True, "saved_length": len(saved_content)}
     except Exception as e:
-        print(f"Erro ao salvar prompt: {e}")
-        return {"ok": False}
+        print(f"ERRO ao salvar prompt: {e}")
+        return {"ok": False, "error": str(e)}
 
 # ========== NOVO ENDPOINT PARA RELOAD MANUAL ==========
 @app.post("/reload")

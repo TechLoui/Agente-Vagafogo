@@ -30,14 +30,33 @@ def answer_with_context(qa_data, pergunta, primeira_mensagem=False, historico=[]
     else:
         saudacao = "Boa noite"
     
-    # Carregar prompt personalizado
+    # Forçar leitura do prompt SEM CACHE
+    prompt_personalizado = "Você é um assistente virtual prestativo."
+    prompt_path = "data/prompt.txt"
+    
     try:
-        with open("data/prompt.txt", "r", encoding="utf-8") as f:
-            prompt_personalizado = f.read().strip()
-        print(f"Prompt carregado: {prompt_personalizado[:100]}...")
+        # Verificar se arquivo existe
+        if os.path.exists(prompt_path):
+            # Forçar leitura sem cache
+            with open(prompt_path, "r", encoding="utf-8") as f:
+                prompt_personalizado = f.read().strip()
+            
+            # Debug detalhado
+            file_size = os.path.getsize(prompt_path)
+            mod_time = os.path.getmtime(prompt_path)
+            print(f"=== PROMPT DEBUG ===")
+            print(f"Arquivo: {prompt_path}")
+            print(f"Existe: {os.path.exists(prompt_path)}")
+            print(f"Tamanho: {file_size} bytes")
+            print(f"Modificado: {datetime.fromtimestamp(mod_time)}")
+            print(f"Conteúdo (primeiros 200 chars): {prompt_personalizado[:200]}")
+            print(f"====================")
+        else:
+            print(f"ERRO: Arquivo {prompt_path} não existe!")
+            
     except Exception as e:
-        print(f"Erro ao carregar prompt: {e}")
-        prompt_personalizado = "Você é um assistente virtual prestativo."
+        print(f"ERRO ao carregar prompt: {e}")
+        print(f"Usando prompt padrão")
     
     # Adicionar instrução sobre primeira mensagem e horário
     if primeira_mensagem:
