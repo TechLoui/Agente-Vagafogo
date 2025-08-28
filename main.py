@@ -193,6 +193,35 @@ REGRA PARA LINKS: Só envie o link do Booking quando o cliente EXPLICITAMENTE pe
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
+# ========== ENDPOINT DE DEBUG ==========
+@app.get("/debug/memory-prompt")
+def debug_memory_prompt():
+    global prompt_in_memory
+    return {
+        "prompt_length": len(prompt_in_memory),
+        "prompt_preview": prompt_in_memory[:300],
+        "prompt_full": prompt_in_memory
+    }
+
+# ========== ENDPOINT PARA TESTAR RESPOSTA ==========
+@app.post("/debug/test-response")
+def test_response(data: dict):
+    global prompt_in_memory
+    pergunta = data.get("pergunta", "teste")
+    
+    # Simular resposta usando prompt atual
+    prompt_final = f"""{prompt_in_memory}
+
+Pergunta do cliente: {pergunta}
+
+Sua resposta:"""
+    
+    return {
+        "prompt_usado": prompt_in_memory[:200],
+        "prompt_final": prompt_final[:500],
+        "pergunta": pergunta
+    }
+
 # ========== NOVO ENDPOINT PARA RELOAD MANUAL ==========
 @app.post("/reload")
 def reload():
