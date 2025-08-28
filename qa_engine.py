@@ -14,7 +14,7 @@ def setup_engine():
     qa_data = load_qa_from_csv("data/base.csv")
     return qa_data
 
-def answer_with_context(qa_data, pergunta, primeira_mensagem=False, historico=[]):
+def answer_with_context(qa_data, pergunta, primeira_mensagem=False, historico=[], prompt_personalizado=None):
     # Obter horário de Brasília
     from datetime import datetime
     import pytz
@@ -30,33 +30,14 @@ def answer_with_context(qa_data, pergunta, primeira_mensagem=False, historico=[]
     else:
         saudacao = "Boa noite"
     
-    # Forçar leitura do prompt SEM CACHE
-    prompt_personalizado = "Você é um assistente virtual prestativo."
-    prompt_path = "data/prompt.txt"
+    # Usar prompt passado como parâmetro (da memória)
+    if not prompt_personalizado:
+        prompt_personalizado = "Você é um assistente virtual prestativo."
     
-    try:
-        # Verificar se arquivo existe
-        if os.path.exists(prompt_path):
-            # Forçar leitura sem cache
-            with open(prompt_path, "r", encoding="utf-8") as f:
-                prompt_personalizado = f.read().strip()
-            
-            # Debug detalhado
-            file_size = os.path.getsize(prompt_path)
-            mod_time = os.path.getmtime(prompt_path)
-            print(f"=== PROMPT DEBUG ===")
-            print(f"Arquivo: {prompt_path}")
-            print(f"Existe: {os.path.exists(prompt_path)}")
-            print(f"Tamanho: {file_size} bytes")
-            print(f"Modificado: {datetime.fromtimestamp(mod_time)}")
-            print(f"Conteúdo (primeiros 200 chars): {prompt_personalizado[:200]}")
-            print(f"====================")
-        else:
-            print(f"ERRO: Arquivo {prompt_path} não existe!")
-            
-    except Exception as e:
-        print(f"ERRO ao carregar prompt: {e}")
-        print(f"Usando prompt padrão")
+    print(f"=== PROMPT EM USO ===")
+    print(f"Tamanho: {len(prompt_personalizado)}")
+    print(f"Conteúdo: {prompt_personalizado[:200]}...")
+    print(f"===================")
     
     # Adicionar instrução sobre primeira mensagem e horário
     if primeira_mensagem:

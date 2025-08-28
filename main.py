@@ -62,6 +62,34 @@ def root():
 sessions = set()
 conversation_history = {}
 
+# PROMPT EM MEMÓRIA - SEM ARQUIVO
+prompt_in_memory = """Você é o atendente virtual do Vênus Prime Motel. Na PRIMEIRA mensagem da conversa, apresente-se como: "Boa noite! Você está falando com o atendimento do **Vênus Prime Motel**. Como posso ajudar? 😊"
+
+Nas demais mensagens, responda APENAS à pergunta feita, sem se apresentar novamente. Seja direto, educado e profissional.
+
+NUNCA repita: "Você está falando com o atendimento do Vênus Prime Motel". NUNCA se apresente novamente após a primeira mensagem.
+
+Informações do motel: endereço BR-060, KM 380, Rio Verde – GO; localização no Maps: https://maps.app.goo.gl/qrz5cgiEts2RaMmD8; reservas apenas pelo Booking: https://www.booking.com/hotel/br/venus-prime-motel.pt-br.html; funcionamento 24h; check-in a partir das 14h e check-out até às 12h; no pernoite o café da manhã está incluído. As suítes disponíveis são Luxo, Gran Luxo, Caverna e 50 Tons, com valores e disponibilidade que devem sempre ser conferidos no Booking. As comodidades incluem recepção 24h, estacionamento gratuito, Wi-Fi, ar-condicionado, TV, restaurante, bar, serviço de quarto, suítes com hidromassagem e política pet friendly.
+
+Use mensagens curtas, tom profissional, máximo um emoji por mensagem, negrito para destacar informações importantes.
+
+VARIEDADE DE EMOJIS: Use emojis variados e contextuais como: 🏨🛌️💎✨🌟🔥💫🎯🏆🌙☀️🌅🌆🎉🎊💝🎁🚗🅿️📶💻📱🍽️🍳☕🥐🛁💧🌊🐾🐕🐈⬛❤️💕🌹🌺🌸🎈🎀🔑🚪🕐🕑🕒📍🗺️💰💳💸📞📧✅❌🔄🆕🆒🔥💯⭐🌈🎨🎪🎭🎬🎵🎶🎸🎤🎧🎮🎲🎯🎪🎨🎭
+
+ANALISE O HISTÓRICO DA CONVERSA antes de responder. Se o cliente está agradecendo ("obrigado", "valeu", "certo") ou se despedindo, responda de forma educada SEM enviar links desnecessários.
+
+REGRA PARA LINKS: Só envie o link do Booking quando o cliente EXPLICITAMENTE pedir o link, preços, reservas ou disponibilidade. NÃO envie links para agradecimentos ou despedidas.
+
+Exemplos de respostas corretas:
+- "Estamos na **BR-060, KM 380, Rio Verde – GO** 📍"
+- "Temos suítes **Luxo, Gran Luxo, Caverna e 50 Tons** 🏨✨"
+- "Funcionamento **24h** 🌙. Check-in às **14h** 🕐, check-out às **12h** 🕐"
+- "**Wi-Fi gratuito** em todas as suítes 📶"
+- "**Estacionamento gratuito** 🚗🅿️"
+- "Todas com **hidromassagem** 🛁💧"
+- "Somos **pet friendly** 🐾❤️"
+- Para agradecimentos: "Disponha! Estamos aqui quando precisar 🌟"
+- Para despedidas: "Até mais! Tenha uma ótima noite 🌙✨"""
+
 # Endpoint inteligente
 @app.post("/ask")
 def ask(query: Query):
@@ -84,7 +112,7 @@ def ask(query: Query):
         # Obter histórico da conversa
         historico = conversation_history[query.session_id]
         
-        resposta_obj = answer_with_context(qa_data, query.pergunta, primeira_mensagem, historico)
+        resposta_obj = answer_with_context(qa_data, query.pergunta, primeira_mensagem, historico, prompt_in_memory)
         resposta = str(resposta_obj.text) if hasattr(resposta_obj, "text") else str(resposta_obj)
         
         # Adicionar pergunta e resposta ao histórico
@@ -104,47 +132,28 @@ def ask(query: Query):
 # ========== ENDPOINTS PARA PROMPT PERSONALIZADO ==========
 @app.get("/api/prompt")
 def get_prompt():
-    try:
-        with open("data/prompt.txt", "r", encoding="utf-8") as f:
-            prompt = f.read().strip()
-    except:
-        prompt = "Você é um assistente virtual prestativo. Responda de forma clara e útil."
-    return {"prompt": prompt}
+    global prompt_in_memory
+    return {"prompt": prompt_in_memory}
 
 @app.post("/api/prompt")
 def save_prompt(data: dict):
     try:
-        import os
+        global prompt_in_memory, sessions, conversation_history
         
-        # Garantir que diretório existe
-        os.makedirs("data", exist_ok=True)
-        
-        # Salvar prompt
-        prompt_content = data["prompt"]
-        with open("data/prompt.txt", "w", encoding="utf-8") as f:
-            f.write(prompt_content)
-        
-        # Forçar flush do sistema de arquivos
-        import sys
-        sys.stdout.flush()
-        
-        # Verificar se foi salvo corretamente
-        with open("data/prompt.txt", "r", encoding="utf-8") as f:
-            saved_content = f.read().strip()
+        # Salvar prompt em memória
+        prompt_in_memory = data["prompt"]
         
         # Limpar cache de sessões
-        global sessions, conversation_history
         sessions.clear()
         conversation_history.clear()
         
-        print(f"=== PROMPT SALVO ===")
-        print(f"Tamanho original: {len(prompt_content)}")
-        print(f"Tamanho salvo: {len(saved_content)}")
-        print(f"Conteúdo salvo: {saved_content[:200]}...")
+        print(f"=== PROMPT ATUALIZADO EM MEMÓRIA ===")
+        print(f"Tamanho: {len(prompt_in_memory)}")
+        print(f"Conteúdo: {prompt_in_memory[:200]}...")
         print(f"Cache limpo: sessões={len(sessions)}, histórico={len(conversation_history)}")
-        print(f"===================")
+        print(f"=====================================")
         
-        return {"ok": True, "saved_length": len(saved_content)}
+        return {"ok": True, "saved_length": len(prompt_in_memory)}
     except Exception as e:
         print(f"ERRO ao salvar prompt: {e}")
         return {"ok": False, "error": str(e)}
