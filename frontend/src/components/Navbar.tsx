@@ -42,10 +42,10 @@ export default function Navbar({ onLogout, tab, onTabChange }: Props) {
         {/* Logo e Título */}
         <div className="flex items-center gap-4 px-6 pt-8 pb-6 border-b border-[#1790A7]/30">
           <div className="flex items-center justify-center w-12 h-12 bg-white rounded-xl shadow-lg overflow-hidden">
-            <img src="/Naga.png" alt="Naga IA" className="w-10 h-10 object-contain" />
+            <img src="/Naga.png" alt="Santuário Vagafogo" className="w-10 h-10 object-contain" />
           </div>
           <div>
-            <h1 className="text-2xl font-bold text-white tracking-tight">Naga IA</h1>
+            <h1 className="text-2xl font-bold text-white tracking-tight">Santuário Vagafogo</h1>
             <p className="text-[#1790A7]/80 text-sm font-medium">Painel Admin</p>
           </div>
         </div>

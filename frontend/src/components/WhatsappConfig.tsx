@@ -9,14 +9,14 @@ export default function WhatsappConfig() {
   const [msg, setMsg] = useState("");
   const [showQr, setShowQr] = useState(false);
 
-  const apiUrl = import.meta.env.VITE_API_URL || "https://agente-de-ia-production-8869.up.railway.app";
+  const botApiUrl = import.meta.env.VITE_BOT_API_URL || "https://bot-production-5e99.up.railway.app";
 
   // Checa status do WhatsApp
   const checkStatus = async () => {
     setStatus("loading");
     setQrCode(null);
     try {
-      const resp = await fetch(`${apiUrl}/api/whatsapp/status`);
+      const resp = await fetch(`${botApiUrl}/api/whatsapp/status`);
       const data = await resp.json();
       setStatus(data.connected ? "connected" : "disconnected");
     } catch {
@@ -41,7 +41,7 @@ export default function WhatsappConfig() {
     // Polling para buscar QR code
     const fetchQrCode = async () => {
       try {
-        const resp = await fetch(`${apiUrl}/api/whatsapp/qrcode`);
+        const resp = await fetch(`${botApiUrl}/api/whatsapp/qrcode`);
         if (resp.ok) {
           const data = await resp.json();
           setQrCode(data.qrCode);
@@ -83,7 +83,7 @@ export default function WhatsappConfig() {
   const disconnect = async () => {
     setMsg("");
     setStatus("loading");
-    const resp = await fetch(`${apiUrl}/api/whatsapp/logout`, { method: "POST" });
+    const resp = await fetch(`${botApiUrl}/api/whatsapp/logout`, { method: "POST" });
     if (resp.ok) {
       setMsg("Desconectado com sucesso.");
       setStatus("disconnected");

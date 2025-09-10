@@ -31,7 +31,7 @@ export default function ChatTesteAgente() {
     setErro(null);
 
     try {
-      const apiUrl = "https://agente-de-ia-production-8869.up.railway.app";
+      const apiUrl = "https://back-production-2d8f.up.railway.app";
       const res = await fetch(`${apiUrl}/ask`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },

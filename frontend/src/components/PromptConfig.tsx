@@ -4,7 +4,7 @@ export default function PromptConfig() {
   const [prompt, setPrompt] = useState("");
   const [novoPrompt, setNovoPrompt] = useState("");
   const [msg, setMsg] = useState("");
-  const apiUrl = import.meta.env.VITE_API_URL || "https://agente-de-ia-production-8869.up.railway.app";
+  const apiUrl = import.meta.env.VITE_API_URL || "https://back-production-2d8f.up.railway.app";
 
   // Carregar prompt atual
   useEffect(() => {

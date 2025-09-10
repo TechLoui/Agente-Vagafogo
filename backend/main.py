@@ -56,7 +56,7 @@ class Query(BaseModel):
 # Rota raiz para healthcheck
 @app.get("/")
 def root():
-    return {"status": "ok", "message": "Naga IA Backend funcionando"}
+    return {"status": "ok", "message": "Santuário Vagafogo Backend funcionando"}
 
 # Sistema de sessões para controlar primeira mensagem e histórico
 sessions = set()

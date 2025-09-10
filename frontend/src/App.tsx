@@ -1,4 +1,4 @@
-import { useState } from "react";
+﻿import { useState } from "react";
 import Login from "./components/Login";
 
 import Navbar from "./components/Navbar";
@@ -7,7 +7,7 @@ import PromptConfig from "./components/PromptConfig";
 import ChatTesteAgente from "./components/ChatTesteAgente";
 import "./App.css";
 
-// TabKey para as abas disponíveis
+// TabKey para as abas disponÃ­veis
 type TabKey = "whatsapp" | "prompt" | "agente";
 
 function App() {
@@ -39,9 +39,9 @@ function App() {
 
   const getTabDescription = () => {
     switch (tab) {
-      case "whatsapp": return "Configure a integração com WhatsApp";
+      case "whatsapp": return "Configure a integraÃ§Ã£o com WhatsApp";
       case "prompt": return "Defina o comportamento e personalidade do assistente";
-      case "agente": return "Teste as conversações do seu bot";
+      case "agente": return "Teste as conversaÃ§Ãµes do seu bot";
       default: return "Bem-vindo ao painel administrativo";
     }
   };
@@ -51,9 +51,9 @@ function App() {
       {/* Navbar lateral */}
       <Navbar onLogout={handleLogout} tab={tab} onTabChange={setTab} />
       
-      {/* Conteúdo principal */}
+      {/* ConteÃºdo principal */}
       <main className="md:ml-72 py-6 px-4 min-h-screen">
-        {/* Header da página */}
+        {/* Header da pÃ¡gina */}
         <div className="mb-8 animate-fade-in">
           <div className="flex items-center gap-4 mb-2">
             <div className="w-1 h-8 bg-gradient-to-b from-[#1790A7] to-[#1790A7]/60 rounded-full"></div>
@@ -62,7 +62,7 @@ function App() {
           <p className="text-gray-600 ml-8">{getTabDescription()}</p>
         </div>
 
-        {/* Container do conteúdo */}
+        {/* Container do conteÃºdo */}
         <div className="flex-1 animate-slide-up">
           <div className="bg-white/80 backdrop-blur-sm rounded-3xl shadow-xl border border-gray-200/50 p-6 md:p-8 min-h-[600px] transition-all duration-300 hover:shadow-2xl">
             {tab === "whatsapp" && <WhatsappConfig />}
@@ -74,7 +74,7 @@ function App() {
         {/* Footer */}
         <div className="mt-8 text-center animate-fade-in-delay">
           <p className="text-gray-500 text-sm">
-            Naga IA v1.0 - Desenvolvido com ❤️ para automatizar suas conversações
+            Santuário Vagafogo v1.0 - Desenvolvido com â¤ï¸ para automatizar suas conversaÃ§Ãµes
           </p>
         </div>
       </main>
@@ -101,3 +101,4 @@ function App() {
 }
 
 export default App;
+
