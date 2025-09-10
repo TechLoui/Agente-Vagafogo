@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+﻿import { useState, useEffect } from "react";
 
 export default function PromptConfig() {
   const [prompt, setPrompt] = useState("");
@@ -6,13 +6,21 @@ export default function PromptConfig() {
   const [msg, setMsg] = useState("");
   const apiUrl = import.meta.env.VITE_API_URL || "https://back-production-2d8f.up.railway.app";
 
+  const decodeEscapes = (s: string) =>
+    s
+      .replace(/\\r\\n/g, "\n")
+      .replace(/\\n/g, "\n")
+      .replace(/\\r/g, "")
+      .replace(/\r\n/g, "\n");
+
   // Carregar prompt atual
   useEffect(() => {
     fetch(`${apiUrl}/api/prompt`)
       .then(res => res.json())
       .then(data => {
-        setPrompt(data.prompt);
-        setNovoPrompt(data.prompt);
+        const p = decodeEscapes(data.prompt || "");
+        setPrompt(p);
+        setNovoPrompt(p);
       });
   }, []);
 
@@ -52,7 +60,10 @@ export default function PromptConfig() {
       </button>
       {msg && <div className="mt-4 text-green-700 font-semibold">{msg}</div>}
       <div className="mt-8 text-sm text-gray-600">
-        Prompt atual: <span className="font-mono">{prompt}</span>
+        Prompt atual:
+        <pre className="font-mono whitespace-pre-wrap mt-2 p-3 bg-gray-50 rounded border">
+{prompt}
+        </pre>
       </div>
     </div>
   );

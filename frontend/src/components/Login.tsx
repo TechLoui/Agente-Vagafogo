@@ -35,7 +35,9 @@ export default function Login({ onLogin }: Props) {
           <div className="inline-flex items-center justify-center w-20 h-20 bg-white rounded-full shadow-lg mb-4 animate-bounce-slow overflow-hidden">
             <img src="/Naga.png" alt="Santuário Vagafogo" className="w-16 h-16 object-contain" />
           </div>
-          <h1 className="text-4xl font-bold text-white mb-2 tracking-tight">\r\n            Santuário Vagafogo\r\n          </h1>
+          <h1 className="text-4xl font-bold text-white mb-2 tracking-tight">
+            Santuário Vagafogo
+          </h1>
           <p className="text-white/80 text-lg">
             Painel Administrativo
           </p>
@@ -106,7 +108,7 @@ export default function Login({ onLogin }: Props) {
         {/* Footer */}
         <div className="text-center mt-8 animate-fade-in-delay">
           <p className="text-white/60 text-sm">
-            © 2025 Santu�rio Vagafogo - Todos os direitos reservados
+            © 2025 Santuário Vagafogo - Todos os direitos reservados
           </p>
         </div>
       </div>
@@ -142,4 +144,3 @@ export default function Login({ onLogin }: Props) {
     </div>
   );
 }
-

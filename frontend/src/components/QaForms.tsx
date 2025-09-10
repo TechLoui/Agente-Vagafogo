@@ -1,4 +1,4 @@
-import { useState } from "react";
+﻿import { useState } from "react";
 import { FaCheckCircle, FaExclamationCircle, FaSyncAlt } from "react-icons/fa";
 
 type Props = {
@@ -40,10 +40,10 @@ export default function QaForm({ onAdd }: Props) {
       setMsg(data.detail || "Erro ao cadastrar.");
       setMsgType("error");
     }
-    setTimeout(() => setMsg(""), 3000); // Limpa mensagem após 3s
+    setTimeout(() => setMsg(""), 3000); // Limpa mensagem apÃ³s 3s
   };
 
-  // Função para treinar agente manualmente
+  // FunÃ§Ã£o para treinar agente manualmente
   const handleReload = async () => {
     setReloading(true);
     setMsg("");
@@ -77,7 +77,7 @@ export default function QaForm({ onAdd }: Props) {
             </label>
             <input
               className="w-full px-4 py-3 bg-gray-50 border-2 border-gray-200 rounded-xl text-gray-900 placeholder-gray-500 focus:border-[#1790A7] focus:bg-white focus:outline-none transition-all duration-300 hover:border-gray-300"
-              placeholder="Ex: Qual o horário de funcionamento?"
+              placeholder="Ex: Qual o horÃ¡rio de funcionamento?"
               value={pergunta}
               onChange={(e) => setPergunta(e.target.value)}
               required
@@ -95,7 +95,7 @@ export default function QaForm({ onAdd }: Props) {
             </label>
             <textarea
               className="w-full px-4 py-3 bg-gray-50 border-2 border-gray-200 rounded-xl text-gray-900 placeholder-gray-500 focus:border-[#1790A7] focus:bg-white focus:outline-none transition-all duration-300 hover:border-gray-300 resize-none h-20"
-              placeholder="Ex: Segunda a sexta, 8h às 18h"
+              placeholder="Ex: Segunda a sexta, 8h Ã s 18h"
               value={resposta}
               onChange={(e) => setResposta(e.target.value)}
               required
@@ -162,3 +162,4 @@ export default function QaForm({ onAdd }: Props) {
     </div>
   );
 }
+

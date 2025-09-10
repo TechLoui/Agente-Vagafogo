@@ -1,4 +1,4 @@
-import { useState } from "react";
+﻿import { useState } from "react";
 import { FaUserCircle, FaWhatsapp, FaEdit, FaBars, FaComments, FaSignOutAlt } from "react-icons/fa";
 
 type TabKey = "whatsapp" | "prompt" | "agente";
@@ -15,13 +15,13 @@ export default function Navbar({ onLogout, tab, onTabChange }: Props) {
 
   const menus = [
     { key: "prompt", label: "Prompt do Assistente", icon: <FaEdit />, description: "Configurar comportamento" },
-    { key: "whatsapp", label: "Configurar WhatsApp", icon: <FaWhatsapp />, description: "Integração WhatsApp" },
-    { key: "agente", label: "Teste do Agente", icon: <FaComments />, description: "Testar conversações" },
+    { key: "whatsapp", label: "Configurar WhatsApp", icon: <FaWhatsapp />, description: "IntegraÃ§Ã£o WhatsApp" },
+    { key: "agente", label: "Teste do Agente", icon: <FaComments />, description: "Testar conversaÃ§Ãµes" },
   ];
 
   return (
     <>
-      {/* Botão Hamburguer: apenas mobile */}
+      {/* BotÃ£o Hamburguer: apenas mobile */}
       <button
         className="md:hidden fixed top-4 left-4 z-50 bg-gradient-to-r from-[#1790A7] to-[#1790A7]/80 text-white p-3 rounded-full shadow-lg hover:shadow-xl transition-all duration-300 transform hover:scale-110"
         onClick={() => setMenuMobile(true)}
@@ -39,13 +39,13 @@ export default function Navbar({ onLogout, tab, onTabChange }: Props) {
         md:translate-x-0
         border-r border-[#1790A7]/20
       `}>
-        {/* Logo e Título */}
+        {/* Logo e TÃ­tulo */}
         <div className="flex items-center gap-4 px-6 pt-8 pb-6 border-b border-[#1790A7]/30">
           <div className="flex items-center justify-center w-12 h-12 bg-white rounded-xl shadow-lg overflow-hidden">
-            <img src="/Naga.png" alt="Santuário Vagafogo" className="w-10 h-10 object-contain" />
+            <img src="/Naga.png" alt="SantuÃ¡rio Vagafogo" className="w-10 h-10 object-contain" />
           </div>
           <div>
-            <h1 className="text-2xl font-bold text-white tracking-tight">Santuário Vagafogo</h1>
+            <h1 className="text-2xl font-bold text-white tracking-tight">SantuÃ¡rio Vagafogo</h1>
             <p className="text-[#1790A7]/80 text-sm font-medium">Painel Admin</p>
           </div>
         </div>
@@ -89,13 +89,13 @@ export default function Navbar({ onLogout, tab, onTabChange }: Props) {
             ))}
           </nav>
 
-          {/* Usuário */}
+          {/* UsuÃ¡rio */}
           <div className="px-4 py-6 border-t border-[#1790A7]/30">
             <div className="relative">
               <button
                 onClick={() => setOpen((v) => !v)}
                 className="flex items-center gap-3 w-full px-4 py-3 rounded-xl bg-white/5 hover:bg-white/10 transition-all duration-300 group"
-                aria-label="Menu usuário"
+                aria-label="Menu usuÃ¡rio"
               >
                 <div className="flex items-center justify-center w-10 h-10 bg-gradient-to-br from-[#1790A7] to-[#1790A7]/80 rounded-full">
                   <FaUserCircle className="text-white text-lg" />
@@ -157,3 +157,4 @@ export default function Navbar({ onLogout, tab, onTabChange }: Props) {
     </>
   );
 }
+

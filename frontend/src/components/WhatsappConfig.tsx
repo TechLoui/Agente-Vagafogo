@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+﻿import { useEffect, useState } from "react";
 import { FaCheckCircle, FaQrcode, FaPlug, FaUnlink } from "react-icons/fa";
 
 type Status = "loading" | "connected" | "disconnected" | "connecting";
@@ -59,7 +59,7 @@ export default function WhatsappConfig() {
     if (!success) {
       setMsg("Gerando QR Code, aguarde...");
       
-      // Polling a cada 2 segundos por até 30 segundos
+      // Polling a cada 2 segundos por atÃ© 30 segundos
       let attempts = 0;
       const maxAttempts = 15;
       
@@ -72,7 +72,7 @@ export default function WhatsappConfig() {
           setMsg("");
         } else if (attempts >= maxAttempts) {
           clearInterval(interval);
-          setMsg("Timeout: QR Code não foi gerado. Tente novamente.");
+          setMsg("Timeout: QR Code nÃ£o foi gerado. Tente novamente.");
           setQrCode(null);
         }
       }, 2000);
@@ -133,7 +133,7 @@ export default function WhatsappConfig() {
               onClick={() => setShowQr(false)}
               aria-label="Fechar"
             >
-              ×
+              Ã—
             </button>
             <FaQrcode className="text-4xl text-blue-700 mb-2" />
             <p className="mb-2 text-center text-blue-900 font-semibold">
@@ -155,3 +155,4 @@ export default function WhatsappConfig() {
     </div>
   );
 }
+
