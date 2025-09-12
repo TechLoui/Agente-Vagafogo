@@ -28,21 +28,9 @@ client.on('qr', (qr) => {
   require('qrcode').toDataURL(qr, (err, url) => {
     qrCodeBase64 = url;
     connected = false;
-    console.log('Novo QR code disponível! Válido por ~40 segundos');
-    
-    // Limpar QR code após 35 segundos (antes de expirar)
-    setTimeout(() => {
-      if (!connected) {
-        console.log('QR Code expirado, gerando novo...');
-        // Forçar nova inicialização para gerar novo QR
-        client.destroy().then(() => {
-          setTimeout(() => {
-            client.initialize();
-          }, 2000);
-        });
-      }
-    }, 35000);
+    console.log('Novo QR code disponível! Escaneie no WhatsApp.');
   });
+  // Exibe o QR no terminal para debugging
   qrcode.generate(qr, { small: true });
 });
 
@@ -58,10 +46,24 @@ client.on('authenticated', () => {
   console.log('Autenticado!');
 });
 
+client.on('auth_failure', (message) => {
+  connected = false;
+  qrCodeBase64 = "";
+  console.error('Falha de autenticação:', message);
+});
+
 client.on('disconnected', (reason) => {
   connected = false;
   qrCodeBase64 = "";
   console.log('Desconectado:', reason);
+  // Tenta reconectar automaticamente após um curto atraso
+  setTimeout(() => {
+    try {
+      client.initialize();
+    } catch (e) {
+      console.error('Erro ao reinicializar após desconexão:', e?.message || e);
+    }
+  }, 2000);
 });
 
 // Bot agora usa o mesmo sistema do backend principal
@@ -124,13 +126,20 @@ app.get('/api/whatsapp/qrcode', (req, res) => {
 
 // Logout/desconectar
 app.post('/api/whatsapp/logout', async (req, res) => {
-  if (client && connected) {
-    await client.destroy();
+  try {
+    if (!client) {
+      return res.status(500).json({ error: 'Cliente não inicializado' });
+    }
+    // Faz logout corretamente da sessão (LocalAuth inválido)
+    await client.logout();
     connected = false;
+    qrCodeBase64 = "";
+    console.log('Logout realizado. Novo QR será gerado...');
+    setTimeout(() => client.initialize(), 1000);
     res.json({ ok: true });
-    console.log('Logout solicitado e executado.');
-  } else {
-    res.status(400).json({ error: "Não conectado" });
+  } catch (e) {
+    console.error('Erro no logout:', e?.message || e);
+    res.status(500).json({ ok: false, error: e?.message || String(e) });
   }
 });
 
@@ -141,3 +150,4 @@ app.listen(PORT, () => {
   console.log('API WhatsApp ouvindo na porta ' + PORT);
   client.initialize();
 });
+
