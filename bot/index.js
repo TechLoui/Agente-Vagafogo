@@ -14,6 +14,19 @@ let client;
 let qrCodeBase64 = "";
 let connected = false;
 
+async function safeReply(msg, text) {
+  if (!text) return;
+  try {
+    return await msg.reply(text, undefined, { sendSeen: false });
+  } catch (err) {
+    try {
+      return await client.sendMessage(msg.from, text, { sendSeen: false });
+    } catch (sendErr) {
+      console.error('Falha ao enviar resposta:', sendErr?.message || sendErr);
+    }
+  }
+}
+
 // ========== Inicialização do WhatsApp ==========
 
 client = new Client({
@@ -87,13 +100,13 @@ client.on('message', async msg => {
       
       const resposta = response.data.resposta;
       if (resposta) {
-        await msg.reply(resposta);
+        await safeReply(msg, resposta);
       } else {
-        await msg.reply("Desculpe, não consegui encontrar uma resposta.");
+        await safeReply(msg, "Desculpe, não consegui encontrar uma resposta.");
       }
     } catch (err) {
       console.error("Erro ao buscar resposta:", err?.response?.data || err.message);
-      await msg.reply("Desculpe, ocorreu um erro ao buscar a resposta.");
+      await safeReply(msg, "Desculpe, ocorreu um erro ao buscar a resposta.");
     }
   }
 });
@@ -150,4 +163,3 @@ app.listen(PORT, () => {
   console.log('API WhatsApp ouvindo na porta ' + PORT);
   client.initialize();
 });
-
