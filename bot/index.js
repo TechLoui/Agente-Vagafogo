@@ -88,7 +88,6 @@ client.on('message', async msg => {
     try {
       const backendUrl = process.env.BACKEND_URL || 'https://back-production-2d8f.up.railway.app';
       console.log(`Enviando para: ${backendUrl}/ask`);
-      console.log(`Pergunta: ${msg.body}`);
       
       // Usar o mesmo endpoint do backend com sessão
       const response = await axios.post(`${backendUrl}/ask`, { 
@@ -96,7 +95,7 @@ client.on('message', async msg => {
         session_id: `whatsapp_${msg.from}` // Sessão por número do WhatsApp
       });
       
-      console.log(`Resposta recebida: ${response.data.resposta}`);
+      // Log da resposta removido para reduzir custo de logs
       
       const resposta = response.data.resposta;
       if (resposta) {
