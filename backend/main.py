@@ -8,6 +8,7 @@ import os
 from fastapi.middleware.cors import CORSMiddleware
 
 app = FastAPI()
+DEBUG_PROMPT_LOGS = os.getenv("DEBUG_PROMPT_LOGS") == "1"
 
 # CORS Middleware (sempre antes das rotas)
 app.add_middleware(
@@ -123,12 +124,13 @@ def save_prompt(data: dict):
         sessions.clear()
         conversation_history.clear()
         
-        print(f"=== PROMPT ATUALIZADO EM MEMÓRIA ===")
-        print(f"Prompt anterior: {len(prompt_in_memory)} chars")
-        print(f"Novo prompt: {new_prompt[:200]}...")
-        print(f"Tamanho novo: {len(new_prompt)}")
-        print(f"Cache limpo: sessões={len(sessions)}, histórico={len(conversation_history)}")
-        print(f"=====================================")
+        if DEBUG_PROMPT_LOGS:
+            print("=== PROMPT ATUALIZADO EM MEMÓRIA ===")
+            print(f"Prompt anterior: {len(prompt_in_memory)} chars")
+            print(f"Novo prompt: {new_prompt[:200]}...")
+            print(f"Tamanho novo: {len(new_prompt)}")
+            print(f"Cache limpo: sessões={len(sessions)}, histórico={len(conversation_history)}")
+            print("=====================================")
         
         return {"ok": True, "saved_length": len(prompt_in_memory), "preview": new_prompt[:100]}
     except Exception as e:
@@ -182,10 +184,11 @@ Estacionamento: Convênio com "Estacione Fácil" ao lado (1h grátis)
         sessions.clear()
         conversation_history.clear()
         
-        print(f"=== PROMPT BARBEARIA FORÇADO ===")
-        print(f"Tamanho: {len(prompt_in_memory)}")
-        print(f"Conteúdo: {prompt_in_memory[:200]}...")
-        print(f"=================================")
+        if DEBUG_PROMPT_LOGS:
+            print("=== PROMPT BARBEARIA FORÇADO ===")
+            print(f"Tamanho: {len(prompt_in_memory)}")
+            print(f"Conteúdo: {prompt_in_memory[:200]}...")
+            print("=================================")
         
         return {
             "ok": True, 
@@ -238,5 +241,4 @@ if os.path.exists(FRONTEND_DIR):
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8000))
-    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=False)
-
+    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=False, access_log=False)

@@ -87,8 +87,6 @@ client.on('message', async msg => {
   if (!msg.fromMe && msg.body) {
     try {
       const backendUrl = process.env.BACKEND_URL || 'https://back-production-2d8f.up.railway.app';
-      console.log(`Enviando para: ${backendUrl}/ask`);
-      
       // Usar o mesmo endpoint do backend com sessão
       const response = await axios.post(`${backendUrl}/ask`, { 
         pergunta: msg.body,

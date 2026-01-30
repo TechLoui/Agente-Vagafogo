@@ -8,6 +8,7 @@ load_dotenv()
 
 # DeepSeek API
 deepseek_key = os.getenv("DEEPSEEK_API_KEY", "sk-94b3a551443148f59500c0644ec2e5f0")
+DEBUG_PROMPT_LOGS = os.getenv("DEBUG_PROMPT_LOGS") == "1"
 
 def setup_engine():
     # Carrega dados do CSV
@@ -34,10 +35,11 @@ def answer_with_context(qa_data, pergunta, primeira_mensagem=False, historico=[]
     if not prompt_personalizado:
         prompt_personalizado = "Você é um assistente virtual prestativo."
     
-    print(f"=== PROMPT EM USO ===")
-    print(f"Tamanho: {len(prompt_personalizado)}")
-    print(f"Conteúdo: {prompt_personalizado[:200]}...")
-    print(f"===================")
+    if DEBUG_PROMPT_LOGS:
+        print("=== PROMPT EM USO ===")
+        print(f"Tamanho: {len(prompt_personalizado)}")
+        print(f"Conteúdo: {prompt_personalizado[:200]}...")
+        print("===================")
     
     # Adicionar instrução sobre primeira mensagem e horário
     if primeira_mensagem:
