@@ -13,6 +13,8 @@ app.use(express.json());
 let client;
 let qrCodeBase64 = "";
 let connected = false;
+const backendTimeoutMs = Number(process.env.BACKEND_TIMEOUT_MS || "15000");
+const axiosClient = axios.create({ timeout: backendTimeoutMs });
 
 async function safeReply(msg, text) {
   if (!text) return;
@@ -88,7 +90,7 @@ client.on('message', async msg => {
     try {
       const backendUrl = process.env.BACKEND_URL || 'https://back-production-2d8f.up.railway.app';
       // Usar o mesmo endpoint do backend com sessão
-      const response = await axios.post(`${backendUrl}/ask`, { 
+      const response = await axiosClient.post(`${backendUrl}/ask`, { 
         pergunta: msg.body,
         session_id: `whatsapp_${msg.from}` // Sessão por número do WhatsApp
       });
