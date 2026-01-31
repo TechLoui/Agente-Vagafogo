@@ -15,6 +15,7 @@ let qrCodeBase64 = "";
 let connected = false;
 const backendTimeoutMs = Number(process.env.BACKEND_TIMEOUT_MS || "15000");
 const axiosClient = axios.create({ timeout: backendTimeoutMs });
+const logIncoming = process.env.LOG_INCOMING !== "0";
 
 async function safeReply(msg, text) {
   if (!text) return;
@@ -86,7 +87,29 @@ client.on('disconnected', (reason) => {
 // ========== Recebendo mensagens ==========
 
 client.on('message', async msg => {
-  if (!msg.fromMe && msg.body) {
+  if (logIncoming) {
+    const bodyPreview = (msg.body || "").replace(/\s+/g, " ").slice(0, 160);
+    console.log("[INCOMING]", {
+      from: msg.from,
+      fromMe: msg.fromMe,
+      type: msg.type,
+      hasMedia: msg.hasMedia,
+      timestamp: msg.timestamp,
+      bodyPreview
+    });
+  }
+
+  if (msg.fromMe) {
+    if (logIncoming) console.log("[IGNORED] Mensagem enviada pelo próprio número (fromMe=true).");
+    return;
+  }
+
+  if (!msg.body) {
+    if (logIncoming) console.log("[IGNORED] Mensagem sem body (ex: mídia/áudio/sticker).");
+    return;
+  }
+
+  if (msg.body) {
     try {
       const backendUrl = process.env.BACKEND_URL || 'https://back-production-2d8f.up.railway.app';
       // Usar o mesmo endpoint do backend com sessÃ£o
@@ -162,3 +185,4 @@ app.listen(PORT, () => {
   console.log('API WhatsApp ouvindo na porta ' + PORT);
   client.initialize();
 });
+
