@@ -1,9 +1,8 @@
-const { Client, LocalAuth } = require('whatsapp-web.js');
+﻿const { Client, LocalAuth } = require('whatsapp-web.js');
 const qrcode = require('qrcode-terminal');
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
-const fs = require('fs');
 require('dotenv').config();
 
 const app = express();
@@ -13,9 +12,30 @@ app.use(express.json());
 let client;
 let qrCodeBase64 = "";
 let connected = false;
+let ready = false;
+let lastMessageAt = null;
+let lastMessageFrom = null;
+let lastError = null;
+
 const backendTimeoutMs = Number(process.env.BACKEND_TIMEOUT_MS || "15000");
 const axiosClient = axios.create({ timeout: backendTimeoutMs });
 const logIncoming = process.env.LOG_INCOMING !== "0";
+const logLifecycle = process.env.LOG_LIFECYCLE !== "0";
+const allowFromMe = process.env.ALLOW_FROM_ME === "1";
+
+const recentMessageIds = new Set();
+
+function rememberMessageId(msg) {
+  const id = msg?.id?._serialized || msg?.id?.id || null;
+  if (!id) return false;
+  if (recentMessageIds.has(id)) return true;
+  recentMessageIds.add(id);
+  if (recentMessageIds.size > 200) {
+    const first = recentMessageIds.values().next().value;
+    recentMessageIds.delete(first);
+  }
+  return false;
+}
 
 async function safeReply(msg, text) {
   if (!text) return;
@@ -30,13 +50,20 @@ async function safeReply(msg, text) {
   }
 }
 
-// ========== InicializaÃ§Ã£o do WhatsApp ==========
+// ========== Inicializacao do WhatsApp ==========
 
 client = new Client({
   authStrategy: new LocalAuth(),
   puppeteer: {
     headless: true,
-    args: ['--no-sandbox', '--disable-setuid-sandbox']
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-gpu',
+      '--no-first-run',
+      '--no-zygote'
+    ]
   }
 });
 
@@ -44,52 +71,67 @@ client.on('qr', (qr) => {
   require('qrcode').toDataURL(qr, (err, url) => {
     qrCodeBase64 = url;
     connected = false;
-    console.log('Novo QR code disponÃ­vel! Escaneie no WhatsApp.');
+    ready = false;
+    if (logLifecycle) console.log('Novo QR code disponivel! Escaneie no WhatsApp.');
   });
-  // Exibe o QR no terminal para debugging
   qrcode.generate(qr, { small: true });
 });
 
 client.on('ready', () => {
   connected = true;
+  ready = true;
   qrCodeBase64 = "";
-  console.log('WhatsApp conectado!');
+  if (logLifecycle) console.log('WhatsApp conectado (ready).');
 });
 
 client.on('authenticated', () => {
   connected = true;
   qrCodeBase64 = "";
-  console.log('Autenticado!');
+  if (logLifecycle) console.log('Autenticado.');
 });
 
 client.on('auth_failure', (message) => {
   connected = false;
+  ready = false;
   qrCodeBase64 = "";
-  console.error('Falha de autenticaÃ§Ã£o:', message);
+  lastError = message || 'auth_failure';
+  console.error('Falha de autenticacao:', message);
 });
 
 client.on('disconnected', (reason) => {
   connected = false;
+  ready = false;
   qrCodeBase64 = "";
   console.log('Desconectado:', reason);
-  // Tenta reconectar automaticamente apÃ³s um curto atraso
   setTimeout(() => {
     try {
       client.initialize();
     } catch (e) {
-      console.error('Erro ao reinicializar apÃ³s desconexÃ£o:', e?.message || e);
+      console.error('Erro ao reinicializar apos desconexao:', e?.message || e);
     }
   }, 2000);
 });
 
-// Bot agora usa o mesmo sistema do backend principal
+client.on('loading_screen', (percent, message) => {
+  if (logLifecycle) console.log('Loading screen:', percent, message);
+});
+
+client.on('change_state', (state) => {
+  if (logLifecycle) console.log('Change state:', state);
+});
 
 // ========== Recebendo mensagens ==========
 
-client.on('message', async msg => {
+async function handleIncomingMessage(msg, source) {
+  if (rememberMessageId(msg)) {
+    if (logIncoming) console.log('[IGNORED] Duplicate message id.');
+    return;
+  }
+
   if (logIncoming) {
-    const bodyPreview = (msg.body || "").replace(/\s+/g, " ").slice(0, 160);
-    console.log("[INCOMING]", {
+    const bodyPreview = (msg.body || msg.caption || "").replace(/\s+/g, " ").slice(0, 160);
+    console.log('[INCOMING]', {
+      source,
       from: msg.from,
       fromMe: msg.fromMe,
       type: msg.type,
@@ -99,77 +141,81 @@ client.on('message', async msg => {
     });
   }
 
-  if (msg.fromMe) {
-    if (logIncoming) console.log("[IGNORED] Mensagem enviada pelo próprio número (fromMe=true).");
+  if (msg.fromMe && !allowFromMe) {
+    if (logIncoming) console.log('[IGNORED] fromMe=true (mensagem do proprio numero).');
     return;
   }
 
-  if (!msg.body) {
-    if (logIncoming) console.log("[IGNORED] Mensagem sem body (ex: mídia/áudio/sticker).");
+  const text = (msg.body || msg.caption || "").trim();
+  if (!text) {
+    if (logIncoming) console.log('[IGNORED] Mensagem sem texto (ex: midia/arquivo).');
     return;
   }
 
-  if (msg.body) {
-    try {
-      const backendUrl = process.env.BACKEND_URL || 'https://back-production-2d8f.up.railway.app';
-      // Usar o mesmo endpoint do backend com sessÃ£o
-      const response = await axiosClient.post(`${backendUrl}/ask`, { 
-        pergunta: msg.body,
-        session_id: `whatsapp_${msg.from}` // SessÃ£o por nÃºmero do WhatsApp
-      });
-      
-      // Log da resposta removido para reduzir custo de logs
-      
-      const resposta = response.data.resposta;
-      if (resposta) {
-        await safeReply(msg, resposta);
-      } else {
-        await safeReply(msg, "Desculpe, nÃ£o consegui encontrar uma resposta.");
-      }
-    } catch (err) {
-      console.error("Erro ao buscar resposta:", err?.response?.data || err.message);
-      await safeReply(msg, "Desculpe, ocorreu um erro ao buscar a resposta.");
+  try {
+    lastMessageAt = new Date().toISOString();
+    lastMessageFrom = msg.from || null;
+    const backendUrl = process.env.BACKEND_URL || 'https://back-production-2d8f.up.railway.app';
+    const response = await axiosClient.post(`${backendUrl}/ask`, {
+      pergunta: text,
+      session_id: `whatsapp_${msg.from}`
+    });
+
+    const resposta = response?.data?.resposta;
+    if (resposta) {
+      lastError = null;
+      await safeReply(msg, resposta);
+    } else {
+      await safeReply(msg, 'Desculpe, nao consegui encontrar uma resposta.');
     }
+  } catch (err) {
+    lastError = err?.response?.data || err?.message || String(err);
+    console.error('Erro ao buscar resposta:', lastError);
+    await safeReply(msg, 'Desculpe, ocorreu um erro ao buscar a resposta.');
+  }
+}
+
+client.on('message', async (msg) => {
+  await handleIncomingMessage(msg, 'message');
+});
+
+client.on('message_create', async (msg) => {
+  if (!msg.fromMe) {
+    await handleIncomingMessage(msg, 'message_create');
   }
 });
 
 // ========== API REST para o frontend React ==========
 
-// Status de conexÃ£o
 app.get('/api/whatsapp/status', (req, res) => {
-  res.json({ connected });
+  res.json({ connected, ready, lastMessageAt, lastMessageFrom, lastError });
 });
 
-// QR Code (caso nÃ£o conectado)
 app.get('/api/whatsapp/qrcode', (req, res) => {
   if (connected) {
-    res.status(400).json({ message: "JÃ¡ conectado." });
+    res.status(400).json({ message: 'Ja conectado.' });
   } else if (qrCodeBase64) {
     res.json({ qrCode: qrCodeBase64 });
   } else {
-    // Se nÃ£o tem QR code, forÃ§ar geraÃ§Ã£o
     if (client.info) {
-      // Cliente jÃ¡ inicializado, apenas aguardar
-      res.status(202).json({ message: "QR code sendo gerado, aguarde..." });
+      res.status(202).json({ message: 'QR code sendo gerado, aguarde...' });
     } else {
-      // Inicializar cliente se necessÃ¡rio
       client.initialize();
-      res.status(202).json({ message: "Inicializando WhatsApp, aguarde..." });
+      res.status(202).json({ message: 'Inicializando WhatsApp, aguarde...' });
     }
   }
 });
 
-// Logout/desconectar
 app.post('/api/whatsapp/logout', async (req, res) => {
   try {
     if (!client) {
-      return res.status(500).json({ error: 'Cliente nÃ£o inicializado' });
+      return res.status(500).json({ error: 'Cliente nao inicializado' });
     }
-    // Faz logout corretamente da sessÃ£o (LocalAuth invÃ¡lido)
     await client.logout();
     connected = false;
+    ready = false;
     qrCodeBase64 = "";
-    console.log('Logout realizado. Novo QR serÃ¡ gerado...');
+    console.log('Logout realizado. Novo QR sera gerado...');
     setTimeout(() => client.initialize(), 1000);
     res.json({ ok: true });
   } catch (e) {
@@ -178,11 +224,8 @@ app.post('/api/whatsapp/logout', async (req, res) => {
   }
 });
 
-// Bot usa apenas endpoints do backend principal - sem endpoints prÃ³prios
-
 const PORT = process.env.PORT || 8001;
 app.listen(PORT, () => {
   console.log('API WhatsApp ouvindo na porta ' + PORT);
   client.initialize();
 });
-
