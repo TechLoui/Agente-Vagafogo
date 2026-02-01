@@ -155,7 +155,7 @@ async function handleIncomingMessage(msg, source) {
   try {
     lastMessageAt = new Date().toISOString();
     lastMessageFrom = msg.from || null;
-    const backendUrl = process.env.BACKEND_URL || 'https://back-production-2d8f.up.railway.app';
+    const backendUrl = process.env.BACKEND_URL || 'https://backend-production-51a3.up.railway.app';
     const response = await axiosClient.post(`${backendUrl}/ask`, {
       pergunta: text,
       session_id: `whatsapp_${msg.from}`

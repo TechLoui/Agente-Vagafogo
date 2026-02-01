@@ -13,7 +13,7 @@ export default function QaTable({ }: Props) {
   const [msg, setMsg] = useState("");
   const [loading, setLoading] = useState(false);
 
-  const apiUrl = import.meta.env.VITE_API_URL || "https://back-production-2d8f.up.railway.app";
+  const apiUrl = import.meta.env.VITE_API_URL || "https://backend-production-51a3.up.railway.app";
 
   const fetchQas = async () => {
     setLoading(true);

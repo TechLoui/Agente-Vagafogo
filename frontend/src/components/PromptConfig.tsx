@@ -4,7 +4,7 @@ export default function PromptConfig() {
   const [prompt, setPrompt] = useState("");
   const [novoPrompt, setNovoPrompt] = useState("");
   const [msg, setMsg] = useState("");
-  const apiUrl = import.meta.env.VITE_API_URL || "https://back-production-2d8f.up.railway.app";
+  const apiUrl = import.meta.env.VITE_API_URL || "https://backend-production-51a3.up.railway.app";
 
   const decodeEscapes = (s: string) =>
     s
