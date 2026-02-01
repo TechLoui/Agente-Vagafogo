@@ -16,7 +16,7 @@ export default function QaForm({ onAdd }: Props) {
   // Backend principal (Python)
   const apiUrl = import.meta.env.VITE_API_URL || "https://backend-production-51a3.up.railway.app";
   // URL do seu bot Node.js (ajuste se for diferente)
-  const botUrl = import.meta.env.VITE_BOT_API_URL || "https://bot-production-5e99.up.railway.app/api/reload";
+  const botUrl = import.meta.env.VITE_BOT_API_URL || "https://bot-production-1132.up.railway.app/api/reload";
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

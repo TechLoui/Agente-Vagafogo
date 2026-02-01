@@ -9,7 +9,7 @@ export default function WhatsappConfig() {
   const [msg, setMsg] = useState("");
   const [showQr, setShowQr] = useState(false);
 
-  const botApiUrl = import.meta.env.VITE_BOT_API_URL || "https://bot-production-5e99.up.railway.app";
+  const botApiUrl = import.meta.env.VITE_BOT_API_URL || "https://bot-production-1132.up.railway.app";
 
   // Checa status do WhatsApp
   const checkStatus = async () => {
@@ -155,4 +155,3 @@ export default function WhatsappConfig() {
     </div>
   );
 }
-
