@@ -21,6 +21,8 @@ let lastError = null;
 let lastState = null;
 let lastStateAt = null;
 let initializing = false;
+let connectedNumber = null;
+let connectedWid = null;
 
 const backendTimeoutMs = Number(process.env.BACKEND_TIMEOUT_MS || "15000");
 const axiosClient = axios.create({ timeout: backendTimeoutMs });
@@ -89,12 +91,17 @@ client.on('ready', () => {
   connected = true;
   ready = true;
   qrCodeBase64 = "";
+  connectedNumber = client.info?.wid?.user || null;
+  connectedWid = client.info?.wid?._serialized || null;
   if (logLifecycle) console.log('WhatsApp conectado (ready).');
+  if (logLifecycle && connectedNumber) console.log('Conta conectada:', connectedNumber);
 });
 
 client.on('authenticated', () => {
   connected = true;
   qrCodeBase64 = "";
+  connectedNumber = client.info?.wid?.user || connectedNumber;
+  connectedWid = client.info?.wid?._serialized || connectedWid;
   if (logLifecycle) console.log('Autenticado.');
 });
 
@@ -141,6 +148,11 @@ async function refreshState() {
       ready = false;
     }
     if (logLifecycle) console.log('State:', state);
+    if (!connectedNumber && client.info?.wid?.user) {
+      connectedNumber = client.info?.wid?.user || null;
+      connectedWid = client.info?.wid?._serialized || null;
+      if (logLifecycle) console.log('Conta conectada:', connectedNumber);
+    }
   } catch (err) {
     lastState = 'ERROR';
     lastStateAt = new Date().toISOString();
@@ -217,7 +229,17 @@ client.on('message_create', async (msg) => {
 // ========== API REST para o frontend React ==========
 
 app.get('/api/whatsapp/status', (req, res) => {
-  res.json({ connected, ready, lastState, lastStateAt, lastMessageAt, lastMessageFrom, lastError });
+  res.json({
+    connected,
+    ready,
+    lastState,
+    lastStateAt,
+    lastMessageAt,
+    lastMessageFrom,
+    lastError,
+    connectedNumber,
+    connectedWid
+  });
 });
 
 app.get('/api/whatsapp/state', async (req, res) => {
