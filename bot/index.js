@@ -3,6 +3,8 @@ const qrcode = require('qrcode-terminal');
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
+const fs = require('fs');
+const path = require('path');
 require('dotenv').config();
 
 const app = express();
@@ -16,12 +18,18 @@ let ready = false;
 let lastMessageAt = null;
 let lastMessageFrom = null;
 let lastError = null;
+let lastState = null;
+let lastStateAt = null;
+let initializing = false;
 
 const backendTimeoutMs = Number(process.env.BACKEND_TIMEOUT_MS || "15000");
 const axiosClient = axios.create({ timeout: backendTimeoutMs });
 const logIncoming = process.env.LOG_INCOMING !== "0";
 const logLifecycle = process.env.LOG_LIFECYCLE !== "0";
 const allowFromMe = process.env.ALLOW_FROM_ME === "1";
+const statePollMs = Number(process.env.STATE_POLL_MS || "15000");
+const authDir = process.env.AUTH_DIR || ".wwebjs_auth";
+const cacheDir = process.env.CACHE_DIR || ".wwebjs_cache";
 
 const recentMessageIds = new Set();
 
@@ -105,7 +113,7 @@ client.on('disconnected', (reason) => {
   console.log('Desconectado:', reason);
   setTimeout(() => {
     try {
-      client.initialize();
+      if (!initializing) client.initialize();
     } catch (e) {
       console.error('Erro ao reinicializar apos desconexao:', e?.message || e);
     }
@@ -119,6 +127,27 @@ client.on('loading_screen', (percent, message) => {
 client.on('change_state', (state) => {
   if (logLifecycle) console.log('Change state:', state);
 });
+
+// ========== Estado ==========
+
+async function refreshState() {
+  try {
+    const state = await client.getState();
+    lastState = state;
+    lastStateAt = new Date().toISOString();
+    if (state === 'CONNECTED') {
+      ready = true;
+    } else if (state) {
+      ready = false;
+    }
+    if (logLifecycle) console.log('State:', state);
+  } catch (err) {
+    lastState = 'ERROR';
+    lastStateAt = new Date().toISOString();
+    ready = false;
+    if (logLifecycle) console.log('State error:', err?.message || err);
+  }
+}
 
 // ========== Recebendo mensagens ==========
 
@@ -188,7 +217,12 @@ client.on('message_create', async (msg) => {
 // ========== API REST para o frontend React ==========
 
 app.get('/api/whatsapp/status', (req, res) => {
-  res.json({ connected, ready, lastMessageAt, lastMessageFrom, lastError });
+  res.json({ connected, ready, lastState, lastStateAt, lastMessageAt, lastMessageFrom, lastError });
+});
+
+app.get('/api/whatsapp/state', async (req, res) => {
+  await refreshState();
+  res.json({ connected, ready, lastState, lastStateAt, lastError });
 });
 
 app.get('/api/whatsapp/qrcode', (req, res) => {
@@ -200,7 +234,7 @@ app.get('/api/whatsapp/qrcode', (req, res) => {
     if (client.info) {
       res.status(202).json({ message: 'QR code sendo gerado, aguarde...' });
     } else {
-      client.initialize();
+      if (!initializing) client.initialize();
       res.status(202).json({ message: 'Inicializando WhatsApp, aguarde...' });
     }
   }
@@ -224,8 +258,38 @@ app.post('/api/whatsapp/logout', async (req, res) => {
   }
 });
 
+app.post('/api/whatsapp/reset', async (req, res) => {
+  try {
+    initializing = true;
+    try {
+      await client.destroy();
+    } catch {}
+    try {
+      fs.rmSync(path.resolve(authDir), { recursive: true, force: true });
+      fs.rmSync(path.resolve(cacheDir), { recursive: true, force: true });
+    } catch {}
+    connected = false;
+    ready = false;
+    qrCodeBase64 = "";
+    lastState = null;
+    lastStateAt = null;
+    lastError = null;
+    setTimeout(() => {
+      initializing = false;
+      client.initialize();
+    }, 500);
+    res.json({ ok: true, message: 'Sessao resetada. Novo QR sera gerado.' });
+  } catch (e) {
+    initializing = false;
+    res.status(500).json({ ok: false, error: e?.message || String(e) });
+  }
+});
+
 const PORT = process.env.PORT || 8001;
 app.listen(PORT, () => {
   console.log('API WhatsApp ouvindo na porta ' + PORT);
+  initializing = true;
   client.initialize();
+  setTimeout(() => { initializing = false; }, 3000);
+  setInterval(() => { refreshState(); }, statePollMs);
 });
