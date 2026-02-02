@@ -23,6 +23,10 @@ let lastStateAt = null;
 let initializing = false;
 let connectedNumber = null;
 let connectedWid = null;
+let lastEventAt = null;
+let lastEventFrom = null;
+let lastEventType = null;
+let lastEventFromMe = null;
 
 const backendTimeoutMs = Number(process.env.BACKEND_TIMEOUT_MS || "15000");
 const axiosClient = axios.create({ timeout: backendTimeoutMs });
@@ -164,6 +168,11 @@ async function refreshState() {
 // ========== Recebendo mensagens ==========
 
 async function handleIncomingMessage(msg, source) {
+  lastEventAt = new Date().toISOString();
+  lastEventFrom = msg?.from || null;
+  lastEventType = msg?.type || null;
+  lastEventFromMe = !!msg?.fromMe;
+
   if (rememberMessageId(msg)) {
     if (logIncoming) console.log('[IGNORED] Duplicate message id.');
     return;
@@ -238,7 +247,11 @@ app.get('/api/whatsapp/status', (req, res) => {
     lastMessageFrom,
     lastError,
     connectedNumber,
-    connectedWid
+    connectedWid,
+    lastEventAt,
+    lastEventFrom,
+    lastEventType,
+    lastEventFromMe
   });
 });
 
