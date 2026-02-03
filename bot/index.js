@@ -19,14 +19,38 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-const PORT = Number(process.env.PORT || "8080");
-const BACKEND_URL = (process.env.BACKEND_URL || "").trim();
-const BACKEND_TIMEOUT_MS = Number(process.env.BACKEND_TIMEOUT_MS || "15000");
-const LOG_INCOMING = process.env.LOG_INCOMING !== "0";
-const LOG_LIFECYCLE = process.env.LOG_LIFECYCLE !== "0";
-const ALLOW_GROUPS = process.env.ALLOW_GROUPS === "1";
-const ALLOW_FROM_ME = process.env.ALLOW_FROM_ME === "1";
-const AUTH_DIR = process.env.AUTH_DIR || ".baileys_auth";
+function stripQuotes(value) {
+  if (typeof value !== "string") return "";
+  let v = value.trim();
+  if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+    v = v.slice(1, -1);
+  }
+  return v.trim();
+}
+
+function envFlag(name, defaultValue) {
+  const raw = stripQuotes(process.env[name] || "");
+  if (!raw) return defaultValue;
+  const v = raw.toLowerCase();
+  if (["1", "true", "yes", "y", "on"].includes(v)) return true;
+  if (["0", "false", "no", "n", "off"].includes(v)) return false;
+  return defaultValue;
+}
+
+function envNumber(name, defaultValue) {
+  const raw = stripQuotes(process.env[name] || "");
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : defaultValue;
+}
+
+const PORT = envNumber("PORT", 8080);
+const BACKEND_URL = stripQuotes(process.env.BACKEND_URL || "");
+const BACKEND_TIMEOUT_MS = envNumber("BACKEND_TIMEOUT_MS", 15000);
+const LOG_INCOMING = envFlag("LOG_INCOMING", true);
+const LOG_LIFECYCLE = envFlag("LOG_LIFECYCLE", true);
+const ALLOW_GROUPS = envFlag("ALLOW_GROUPS", false);
+const ALLOW_FROM_ME = envFlag("ALLOW_FROM_ME", false);
+const AUTH_DIR = stripQuotes(process.env.AUTH_DIR || ".baileys_auth") || ".baileys_auth";
 
 const axiosClient = axios.create({ timeout: BACKEND_TIMEOUT_MS });
 
@@ -61,10 +85,10 @@ function seenMessageId(id) {
 }
 
 function normalizeConnectedNumber(wid) {
-  // wid usually looks like: "5562xxxxxxxx@s.whatsapp.net"
+  // wid usually looks like: "5562xxxxxxxx:device@s.whatsapp.net"
   if (!wid) return null;
-  const at = wid.indexOf("@");
-  return at >= 0 ? wid.slice(0, at) : wid;
+  const base = wid.split("@")[0] || "";
+  return base.split(":")[0] || null;
 }
 
 function unwrapMessageContent(message) {
@@ -96,7 +120,13 @@ function getTextFromBaileysMessage(message) {
 async function safeSendText(remoteJid, text) {
   if (!sock) throw new Error("WhatsApp socket not initialized");
   if (!text) return;
-  await sock.sendMessage(remoteJid, { text }, { timeoutMs: 20_000 });
+  try {
+    await sock.sendMessage(remoteJid, { text }, { timeoutMs: 20_000 });
+  } catch (e) {
+    const msg = e?.message || String(e);
+    lastError = `sendMessage failed: ${msg}`;
+    console.error("[WA] sendMessage failed:", msg);
+  }
 }
 
 async function handleIncomingMessage(msg) {
@@ -110,10 +140,38 @@ async function handleIncomingMessage(msg) {
   lastEventFromMe = fromMe;
 
   if (!remoteJid) return;
-  if (remoteJid === "status@broadcast") return;
-  if (!ALLOW_GROUPS && remoteJid.endsWith("@g.us")) return;
-  if (fromMe && !ALLOW_FROM_ME) return;
-  if (seenMessageId(msgId)) return;
+
+  const isStatus = remoteJid === "status@broadcast";
+  const isGroup = remoteJid.endsWith("@g.us");
+  const isUser = remoteJid.endsWith("@s.whatsapp.net");
+  const isNewsletter = remoteJid.endsWith("@newsletter");
+
+  // Ignore statuses and channels/newsletters by default (they are not normal customer chats).
+  if (isStatus || isNewsletter) {
+    if (LOG_INCOMING && !isStatus) console.log("[IGNORED]", { reason: "newsletter", from: remoteJid, id: msgId });
+    return;
+  }
+
+  if (isGroup && !ALLOW_GROUPS) {
+    if (LOG_INCOMING) console.log("[IGNORED]", { reason: "group_disabled", from: remoteJid, id: msgId });
+    return;
+  }
+
+  // Allow only DMs (@s.whatsapp.net) and optionally groups.
+  if (!isUser && !isGroup) {
+    if (LOG_INCOMING) console.log("[IGNORED]", { reason: "unsupported_jid", from: remoteJid, id: msgId });
+    return;
+  }
+
+  if (fromMe && !ALLOW_FROM_ME) {
+    if (LOG_INCOMING) console.log("[IGNORED]", { reason: "from_me", from: remoteJid, id: msgId });
+    return;
+  }
+
+  if (seenMessageId(msgId)) {
+    if (LOG_INCOMING) console.log("[IGNORED]", { reason: "duplicate", from: remoteJid, id: msgId });
+    return;
+  }
 
   const text = getTextFromBaileysMessage(msg.message);
   if (!text) return;
