@@ -144,6 +144,7 @@ async function handleIncomingMessage(msg) {
   const isStatus = remoteJid === "status@broadcast";
   const isGroup = remoteJid.endsWith("@g.us");
   const isUser = remoteJid.endsWith("@s.whatsapp.net");
+  const isLidUser = remoteJid.endsWith("@lid");
   const isNewsletter = remoteJid.endsWith("@newsletter");
 
   // Ignore statuses and channels/newsletters by default (they are not normal customer chats).
@@ -157,8 +158,8 @@ async function handleIncomingMessage(msg) {
     return;
   }
 
-  // Allow only DMs (@s.whatsapp.net) and optionally groups.
-  if (!isUser && !isGroup) {
+  // Allow only DMs (@s.whatsapp.net / @lid) and optionally groups.
+  if (!isUser && !isLidUser && !isGroup) {
     if (LOG_INCOMING) console.log("[IGNORED]", { reason: "unsupported_jid", from: remoteJid, id: msgId });
     return;
   }
