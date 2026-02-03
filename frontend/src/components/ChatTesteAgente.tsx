@@ -11,6 +11,7 @@ export default function ChatTesteAgente() {
   const [erro, setErro] = useState<string | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const chatRef = useRef<HTMLDivElement>(null);
+  const apiUrl = import.meta.env.VITE_API_URL || "http://localhost:8080";
 
   // Scroll automático ao adicionar novas mensagens
   useEffect(() => {
@@ -22,16 +23,12 @@ export default function ChatTesteAgente() {
   const enviarMensagem = async () => {
     if (!mensagem.trim()) return;
 
-    // Debug
-    console.log("Enviando mensagem:", mensagem);
-
     // Adiciona a mensagem do usuário no histórico
     setHistorico((h) => [...h, { autor: "user", texto: mensagem }]);
     setMensagem("");
     setErro(null);
 
     try {
-      const apiUrl = "https://backend-production-51a3.up.railway.app";
       const res = await fetch(`${apiUrl}/ask`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -47,7 +44,6 @@ export default function ChatTesteAgente() {
       }
 
       const data = await res.json();
-      console.log("Resposta recebida:", data);
 
       // Salvar session_id se for a primeira mensagem
       if (data.session_id && !sessionId) {

@@ -1,8 +1,5 @@
 fastapi
-uvicorn
-openai
-llama-index
-pandas
+uvicorn[standard]
 python-dotenv
 requests
-pytz
+

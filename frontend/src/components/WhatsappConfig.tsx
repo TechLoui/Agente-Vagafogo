@@ -9,7 +9,7 @@ export default function WhatsappConfig() {
   const [msg, setMsg] = useState("");
   const [showQr, setShowQr] = useState(false);
 
-  const botApiUrl = import.meta.env.VITE_BOT_API_URL || "https://bot-production-1132.up.railway.app";
+  const botApiUrl = import.meta.env.VITE_BOT_API_URL || "http://localhost:8081";
 
   // Checa status do WhatsApp
   const checkStatus = async () => {
@@ -42,13 +42,13 @@ export default function WhatsappConfig() {
     const fetchQrCode = async () => {
       try {
         const resp = await fetch(`${botApiUrl}/api/whatsapp/qrcode`);
-        if (resp.ok) {
-          const data = await resp.json();
+        if (!resp.ok) return false;
+        const data = await resp.json();
+        if (data?.qrCode) {
           setQrCode(data.qrCode);
           return true;
-        } else {
-          return false;
         }
+        return false;
       } catch {
         return false;
       }
@@ -59,7 +59,7 @@ export default function WhatsappConfig() {
     if (!success) {
       setMsg("Gerando QR Code, aguarde...");
       
-      // Polling a cada 2 segundos por atÃ© 30 segundos
+      // Polling a cada 2 segundos por ate 30 segundos
       let attempts = 0;
       const maxAttempts = 15;
       
@@ -72,7 +72,7 @@ export default function WhatsappConfig() {
           setMsg("");
         } else if (attempts >= maxAttempts) {
           clearInterval(interval);
-          setMsg("Timeout: QR Code nÃ£o foi gerado. Tente novamente.");
+          setMsg("Timeout: QR Code nao foi gerado. Tente novamente.");
           setQrCode(null);
         }
       }, 2000);
@@ -133,7 +133,7 @@ export default function WhatsappConfig() {
               onClick={() => setShowQr(false)}
               aria-label="Fechar"
             >
-              Ã—
+              X
             </button>
             <FaQrcode className="text-4xl text-blue-700 mb-2" />
             <p className="mb-2 text-center text-blue-900 font-semibold">
