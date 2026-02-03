@@ -48,6 +48,7 @@ const BACKEND_URL = stripQuotes(process.env.BACKEND_URL || "");
 const BACKEND_TIMEOUT_MS = envNumber("BACKEND_TIMEOUT_MS", 15000);
 const LOG_INCOMING = envFlag("LOG_INCOMING", true);
 const LOG_LIFECYCLE = envFlag("LOG_LIFECYCLE", true);
+const LOG_IGNORED = envFlag("LOG_IGNORED", false);
 const ALLOW_GROUPS = envFlag("ALLOW_GROUPS", false);
 const ALLOW_FROM_ME = envFlag("ALLOW_FROM_ME", false);
 const AUTH_DIR = stripQuotes(process.env.AUTH_DIR || ".baileys_auth") || ".baileys_auth";
@@ -71,6 +72,10 @@ let lastEventAt = null;
 let lastEventFrom = null;
 let lastEventType = null;
 let lastEventFromMe = null;
+let lastReplyAt = null;
+let lastReplyTo = null;
+let lastReplyPreview = null;
+let lastReplyError = null;
 
 const recentMessageIds = new Set();
 function seenMessageId(id) {
@@ -122,9 +127,14 @@ async function safeSendText(remoteJid, text) {
   if (!text) return;
   try {
     await sock.sendMessage(remoteJid, { text }, { timeoutMs: 20_000 });
+    lastReplyAt = new Date().toISOString();
+    lastReplyTo = remoteJid;
+    lastReplyPreview = String(text).replace(/\s+/g, " ").slice(0, 160);
+    lastReplyError = null;
   } catch (e) {
     const msg = e?.message || String(e);
     lastError = `sendMessage failed: ${msg}`;
+    lastReplyError = msg;
     console.error("[WA] sendMessage failed:", msg);
   }
 }
@@ -149,28 +159,28 @@ async function handleIncomingMessage(msg) {
 
   // Ignore statuses and channels/newsletters by default (they are not normal customer chats).
   if (isStatus || isNewsletter) {
-    if (LOG_INCOMING && !isStatus) console.log("[IGNORED]", { reason: "newsletter", from: remoteJid, id: msgId });
+    if (LOG_IGNORED && !isStatus) console.log("[IGNORED]", { reason: "newsletter", from: remoteJid, id: msgId });
     return;
   }
 
   if (isGroup && !ALLOW_GROUPS) {
-    if (LOG_INCOMING) console.log("[IGNORED]", { reason: "group_disabled", from: remoteJid, id: msgId });
+    if (LOG_IGNORED) console.log("[IGNORED]", { reason: "group_disabled", from: remoteJid, id: msgId });
     return;
   }
 
   // Allow only DMs (@s.whatsapp.net / @lid) and optionally groups.
   if (!isUser && !isLidUser && !isGroup) {
-    if (LOG_INCOMING) console.log("[IGNORED]", { reason: "unsupported_jid", from: remoteJid, id: msgId });
+    if (LOG_IGNORED) console.log("[IGNORED]", { reason: "unsupported_jid", from: remoteJid, id: msgId });
     return;
   }
 
   if (fromMe && !ALLOW_FROM_ME) {
-    if (LOG_INCOMING) console.log("[IGNORED]", { reason: "from_me", from: remoteJid, id: msgId });
+    if (LOG_IGNORED) console.log("[IGNORED]", { reason: "from_me", from: remoteJid, id: msgId });
     return;
   }
 
   if (seenMessageId(msgId)) {
-    if (LOG_INCOMING) console.log("[IGNORED]", { reason: "duplicate", from: remoteJid, id: msgId });
+    if (LOG_IGNORED) console.log("[IGNORED]", { reason: "duplicate", from: remoteJid, id: msgId });
     return;
   }
 
@@ -365,6 +375,10 @@ function resetMemoryState() {
   lastEventFrom = null;
   lastEventType = null;
   lastEventFromMe = null;
+  lastReplyAt = null;
+  lastReplyTo = null;
+  lastReplyPreview = null;
+  lastReplyError = null;
   recentMessageIds.clear();
 }
 
@@ -387,6 +401,10 @@ app.get("/api/whatsapp/status", (req, res) => {
     lastEventFrom,
     lastEventType,
     lastEventFromMe,
+    lastReplyAt,
+    lastReplyTo,
+    lastReplyPreview,
+    lastReplyError,
   });
 });
 
