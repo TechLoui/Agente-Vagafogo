@@ -4,9 +4,10 @@ Thumbs.db
 .vscode
 .idea
 
-# Env
+# Env (keep examples tracked)
 .env
-.env.*
+.env.local
+.env.*.local
 
 # Node
 node_modules
@@ -26,4 +27,3 @@ __pycache__
 .baileys_auth
 .wwebjs_auth
 .wwebjs_cache
-
