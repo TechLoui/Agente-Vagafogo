@@ -65,6 +65,14 @@ const AUTH_COLLECTION = stripQuotes(process.env.AUTH_COLLECTION || "atom_whatsap
 const HUMAN_TAKEOVER = envFlag("HUMAN_TAKEOVER", true);
 const HUMAN_TAKEOVER_IDLE_MS =
   Math.max(1, envNumber("HUMAN_TAKEOVER_IDLE_MINUTES", 30)) * 60 * 1000;
+// Janela de seguranca: um fromMe que chega logo apos o bot enviar para o MESMO
+// contato e o eco da propria mensagem do bot (corrida de evento do Baileys),
+// nao um atendente humano. Evita o bot "assumir" as proprias respostas.
+const BOT_ECHO_GRACE_MS = envNumber("BOT_ECHO_GRACE_MS", 8000);
+// So trata como atendimento humano uma mensagem fromMe "ao vivo". Mensagens
+// antigas re-sincronizadas pelo WhatsApp (historico, ao reabrir o celular)
+// NAO devem disparar takeover em outros contatos.
+const TAKEOVER_FRESH_MS = envNumber("TAKEOVER_FRESH_SECONDS", 90) * 1000;
 
 const axiosClient = axios.create({ timeout: BACKEND_TIMEOUT_MS });
 
@@ -84,7 +92,7 @@ const botSentIds = new Set();
 function getContact(jid) {
   let c = contacts.get(jid);
   if (!c) {
-    c = { paused: false, lastActivityAt: 0 };
+    c = { paused: false, lastActivityAt: 0, lastBotSendAt: 0 };
     contacts.set(jid, c);
   }
   return c;
@@ -167,6 +175,18 @@ function getTextFromBaileysMessage(message) {
   ).trim();
 }
 
+// Idade da mensagem em ms (usa messageTimestamp do Baileys, em segundos).
+// Retorna 0 quando desconhecido (trata como recente, para nao ignorar algo ao vivo).
+function msgAgeMs(msg) {
+  const ts = msg && msg.messageTimestamp;
+  let sec = 0;
+  if (typeof ts === "number") sec = ts;
+  else if (ts && typeof ts.toNumber === "function") sec = ts.toNumber();
+  else if (ts) sec = Number(ts) || 0;
+  if (!sec) return 0;
+  return Date.now() - sec * 1000;
+}
+
 // True quando a mensagem carrega conteudo real de usuario (texto/midia),
 // ignorando recibos, reacoes e mensagens de protocolo.
 function isRealUserMessage(message) {
@@ -193,6 +213,8 @@ async function safeSendText(remoteJid, text) {
   if (!sock) throw new Error("WhatsApp socket not initialized");
   if (!text) return;
   try {
+    // Marca ANTES de enviar: fecha a corrida entre o eco do Baileys e o registro do id.
+    getContact(remoteJid).lastBotSendAt = Date.now();
     const sent = await sock.sendMessage(remoteJid, { text }, { timeoutMs: 20_000 });
     rememberBotSentId(sent?.key?.id);
     markActivity(remoteJid);
@@ -245,16 +267,26 @@ async function handleIncomingMessage(msg) {
 
   if (fromMe) {
     if (HUMAN_TAKEOVER) {
-      // Mensagem que NOS mesmos enviamos (eco do Baileys) -> nao e takeover.
+      const c = getContact(remoteJid);
+      // 1) Mensagem que NOS enviamos (id conhecido) -> eco do proprio bot, nao takeover.
       if (botSentIds.has(msgId)) {
-        markActivity(remoteJid);
+        c.lastActivityAt = Date.now();
         return;
       }
-      // Ignora recibos/reacoes/protocolo: nao contam como atendimento humano.
+      // 2) fromMe logo apos o bot enviar para o mesmo contato -> eco (corrida de evento), nao takeover.
+      if (c.lastBotSendAt && Date.now() - c.lastBotSendAt < BOT_ECHO_GRACE_MS) {
+        c.lastActivityAt = Date.now();
+        return;
+      }
+      // 3) fromMe antiga (re-sincronizada pelo WhatsApp) -> nao e atendente ao vivo. Ignora.
+      if (msgAgeMs(msg) > TAKEOVER_FRESH_MS) {
+        if (LOG_IGNORED) console.log("[IGNORED]", { reason: "fromMe_resync", from: remoteJid, id: msgId });
+        return;
+      }
+      // 4) Recibos/reacoes/protocolo nao contam como atendimento humano.
       if (!isRealUserMessage(msg.message)) return;
 
-      // Um atendente respondeu manualmente pelo numero conectado -> assume o contato.
-      const c = getContact(remoteJid);
+      // 5) Atendente respondeu manualmente pelo numero conectado -> assume SO este contato.
       c.lastActivityAt = Date.now();
       if (!c.paused) {
         c.paused = true;
