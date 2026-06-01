@@ -64,7 +64,7 @@ const AUTH_COLLECTION = stripQuotes(process.env.AUTH_COLLECTION || "atom_whatsap
 // uma nova mensagem.
 const HUMAN_TAKEOVER = envFlag("HUMAN_TAKEOVER", true);
 const HUMAN_TAKEOVER_IDLE_MS =
-  Math.max(1, envNumber("HUMAN_TAKEOVER_IDLE_MINUTES", 30)) * 60 * 1000;
+  Math.max(1, envNumber("HUMAN_TAKEOVER_IDLE_MINUTES", 10)) * 60 * 1000;
 // Janela de seguranca: um fromMe que chega logo apos o bot enviar para o MESMO
 // contato e o eco da propria mensagem do bot (corrida de evento do Baileys),
 // nao um atendente humano. Evita o bot "assumir" as proprias respostas.

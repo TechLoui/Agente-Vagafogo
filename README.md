@@ -118,8 +118,11 @@ Quando um **atendente responde manualmente** pelo numero do WhatsApp conectado
 (pelo celular ou WhatsApp Web do mesmo numero), o bot entende que o humano
 **assumiu o atendimento** e para de responder aquele contato.
 
-Regra de retomada:
-- O bot so volta a responder quando a conversa ficar **30 minutos sem nenhuma
+A pausa vale **somente para aquele contato** — os demais continuam sendo
+respondidos normalmente.
+
+Regra de retomada (so para o contato pausado):
+- O bot so volta a responder quando a conversa ficar **10 minutos sem nenhuma
   mensagem dos dois lados** (cliente e atendente) **E** o **cliente** mandar uma
   nova mensagem.
 - Mensagem do atendente **nunca** reativa o bot (so reinicia a contagem de
@@ -129,7 +132,7 @@ Config (env do `bot/`):
 
 ```env
 HUMAN_TAKEOVER=1               # liga/desliga o recurso (1/0)
-HUMAN_TAKEOVER_IDLE_MINUTES=30 # janela de inatividade para o bot reassumir
+HUMAN_TAKEOVER_IDLE_MINUTES=10 # janela de inatividade para o bot reassumir
 HANDOVER_COLLECTION=atom_handover  # colecao Firestore (opcional)
 ```
 
