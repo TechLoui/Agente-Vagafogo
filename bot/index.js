@@ -84,6 +84,29 @@ let clearAuthFn = null;
 // Evita ficar gerando QR (e gastando memoria/log) sem ninguem ter clicado em conectar.
 let qrRequested = false;
 
+// Reconexao com backoff exponencial (evita marteladas que o WhatsApp pode throttlar).
+let reconnectAttempts = 0;
+let reconnectTimer = null;
+
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  const delay = Math.min(60000, 2000 * Math.pow(2, Math.min(reconnectAttempts, 5)));
+  reconnectAttempts += 1;
+  if (LOG_LIFECYCLE) console.log(`[WA] Reconectando em ${Math.round(delay / 1000)}s (tentativa ${reconnectAttempts}).`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    void startWhatsApp();
+  }, delay);
+}
+
+function resetReconnect() {
+  reconnectAttempts = 0;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
 // Estado de handover por contato: remoteJid -> { paused, lastActivityAt }
 const contacts = new Map();
 // Ids de mensagens que NOS enviamos, para distinguir bot x atendente humano.
@@ -402,6 +425,7 @@ async function onConnectionUpdate(update) {
     connected = true;
     ready = true;
     qrRequested = false;
+    resetReconnect();
     qrCodeBase64 = "";
     connectedWid = sock?.user?.id || null;
     connectedNumber = normalizeConnectedNumber(connectedWid);
@@ -421,21 +445,20 @@ async function onConnectionUpdate(update) {
     if (statusCode === DisconnectReason.loggedOut) {
       lastError = "logged_out";
       qrCodeBase64 = "";
+      qrRequested = false;
       connectedNumber = null;
       connectedWid = null;
+      resetReconnect();
       try {
         if (clearAuthFn) await clearAuthFn();
       } catch {}
-      setTimeout(() => {
-        void startWhatsApp();
-      }, 1000);
+      // Sem sessao agora -> startWhatsApp vai para 'idle' ate alguem pedir novo QR.
+      setTimeout(() => void startWhatsApp(), 1000);
       return;
     }
 
-    // Retry connection after a short delay.
-    setTimeout(() => {
-      void startWhatsApp();
-    }, 1500);
+    // Demais quedas: reconecta com backoff exponencial (nao martelar o WhatsApp).
+    scheduleReconnect();
   }
 }
 
@@ -476,10 +499,15 @@ async function startWhatsApp() {
         if (LOG_LIFECYCLE) console.log("[WA] Auth state: local disk", authPath);
       }
 
-      // Se nao ha sessao pareada e ninguem pediu o QR, nao conecta: fica ocioso.
-      // Assim o QR so e gerado quando o painel chama /api/whatsapp/qrcode.
-      const registered = !!state?.creds?.registered;
-      if (!registered && !qrRequested) {
+      // "Tem sessao salva" = ja pareou antes (me/account/registered). NAO depende
+      // so de creds.registered, que pode ficar false mesmo com a sessao valida.
+      const hasSession = !!(
+        state?.creds?.registered ||
+        (state?.creds?.me && state.creds.me.id) ||
+        state?.creds?.account
+      );
+      // Sem sessao salva e ninguem pediu o QR -> fica ocioso (QR so sob demanda).
+      if (!hasSession && !qrRequested) {
         sock = null;
         connected = false;
         ready = false;
@@ -532,7 +560,7 @@ async function startWhatsApp() {
       ready = false;
       connected = false;
       console.error("[WA] Failed to start:", msg);
-      setTimeout(() => void startWhatsApp(), 2000);
+      scheduleReconnect();
     }
   })().finally(() => {
     startInFlight = null;
