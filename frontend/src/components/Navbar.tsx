@@ -41,7 +41,7 @@ export default function Navbar({ onLogout, tab, onTabChange }: Props) {
      `}>
         {/* Logo e Título */}
         <div className="flex items-center gap-4 px-6 pt-8 pb-6 border-b border-white/10">
-          <div className="flex items-center justify-center w-12 h-12 bg-white rounded-xl shadow-lg overflow-hidden">
+          <div className="flex items-center justify-center w-12 h-12 bg-white/10 border border-white/10 rounded-xl overflow-hidden">
             <img src="/icon.png" alt="Atom Chatbot" className="w-9 h-9 object-contain" />
           </div>
           <div>

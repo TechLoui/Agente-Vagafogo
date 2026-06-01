@@ -187,6 +187,35 @@ def health() -> Dict[str, Any]:
     }
 
 
+def deepseek_balance() -> Dict[str, Any]:
+    """Consulta o saldo da conta dona da chave configurada (mascara a chave)."""
+    if not DEEPSEEK_API_KEY:
+        return {"key_present": False}
+    info: Dict[str, Any] = {"key_present": True, "key_tail": DEEPSEEK_API_KEY[-4:]}
+    try:
+        r = requests.get(
+            f"{DEEPSEEK_BASE_URL}/user/balance",
+            headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}"},
+            timeout=15,
+        )
+        info["http_status"] = r.status_code
+        try:
+            info["balance"] = r.json()
+        except Exception:
+            info["raw"] = r.text[:300]
+    except Exception as e:
+        info["error"] = str(e)[:200]
+    return info
+
+
+@app.get("/api/diag")
+def diag() -> Dict[str, Any]:
+    return {
+        "firebase": firebase_store.diagnostics(),
+        "deepseek": deepseek_balance(),
+    }
+
+
 @app.get("/api/prompt")
 def get_prompt() -> Dict[str, str]:
     global prompt_in_memory

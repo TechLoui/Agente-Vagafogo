@@ -34,13 +34,13 @@ export default function Login({ onLogin }: Props) {
         src="/icon.png"
         alt=""
         aria-hidden
-        className="pointer-events-none select-none absolute -right-20 -bottom-24 w-[28rem] opacity-[0.04] invert"
+        className="pointer-events-none select-none absolute -right-20 -bottom-24 w-[28rem] opacity-[0.06]"
       />
 
       <div className="w-full max-w-md relative z-10">
         {/* Logo e Título */}
         <div className="text-center mb-8 animate-fade-in">
-          <div className="inline-flex items-center justify-center w-20 h-20 bg-white rounded-2xl shadow-lg mb-4 animate-float overflow-hidden">
+          <div className="inline-flex items-center justify-center w-20 h-20 bg-white/5 border border-white/10 rounded-2xl mb-4 animate-float overflow-hidden">
             <img src="/icon.png" alt="Atom Chatbot" className="w-14 h-14 object-contain" />
           </div>
           <h1 className="text-4xl font-bold text-white mb-2 tracking-tight">
