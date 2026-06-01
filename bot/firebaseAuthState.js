@@ -31,15 +31,34 @@ function stripQuotes(value) {
 
 function loadServiceAccount() {
   const raw = stripQuotes(process.env.FIREBASE_SERVICE_ACCOUNT || "");
-  if (!raw) return null;
-  if (raw.startsWith("{")) return JSON.parse(raw);
-  try {
-    if (fs.existsSync(raw)) return JSON.parse(fs.readFileSync(raw, "utf-8"));
-  } catch {
-    /* not a file path */
+  if (raw) {
+    if (raw.startsWith("{")) return JSON.parse(raw);
+    try {
+      if (fs.existsSync(raw)) return JSON.parse(fs.readFileSync(raw, "utf-8"));
+    } catch {
+      /* not a file path */
+    }
+    // base64 tolerante (remove espacos/quebras e corrige padding)
+    let b64 = raw.replace(/\s+/g, "");
+    while (b64.length % 4 !== 0) b64 += "=";
+    return JSON.parse(Buffer.from(b64, "base64").toString("utf-8"));
   }
-  const decoded = Buffer.from(raw, "base64").toString("utf-8");
-  return JSON.parse(decoded);
+
+  // Sem o blob: monta a credencial a partir de variaveis separadas.
+  const projectId = stripQuotes(process.env.FIREBASE_PROJECT_ID || "");
+  const clientEmail = stripQuotes(process.env.FIREBASE_CLIENT_EMAIL || "");
+  let privateKey = process.env.FIREBASE_PRIVATE_KEY || "";
+  if (projectId && clientEmail && privateKey) {
+    privateKey = stripQuotes(privateKey).replace(/\\n/g, "\n");
+    return {
+      type: "service_account",
+      project_id: projectId,
+      private_key: privateKey,
+      client_email: clientEmail,
+      token_uri: "https://oauth2.googleapis.com/token",
+    };
+  }
+  return null;
 }
 
 function initFirebase() {

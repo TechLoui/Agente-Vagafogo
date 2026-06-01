@@ -51,6 +51,8 @@ const BACKEND_TIMEOUT_MS = envNumber("BACKEND_TIMEOUT_MS", 15000);
 const LOG_INCOMING = envFlag("LOG_INCOMING", true);
 const LOG_LIFECYCLE = envFlag("LOG_LIFECYCLE", true);
 const LOG_IGNORED = envFlag("LOG_IGNORED", false);
+// Imprime o QR em ASCII no console (desligado por padrao para nao poluir os logs do Railway).
+const LOG_QR_TERMINAL = envFlag("LOG_QR_TERMINAL", false);
 const ALLOW_GROUPS = envFlag("ALLOW_GROUPS", false);
 const ALLOW_FROM_ME = envFlag("ALLOW_FROM_ME", false);
 const AUTH_DIR = stripQuotes(process.env.AUTH_DIR || ".baileys_auth") || ".baileys_auth";
@@ -70,6 +72,9 @@ let sock = null;
 let startInFlight = null;
 // Clears the persisted WhatsApp session (Firestore docs or local-disk folder).
 let clearAuthFn = null;
+// So conecta/gera QR quando ja existe sessao salva OU quando o painel pede o QR.
+// Evita ficar gerando QR (e gastando memoria/log) sem ninguem ter clicado em conectar.
+let qrRequested = false;
 
 // Estado de handover por contato: remoteJid -> { paused, lastActivityAt }
 const contacts = new Map();
@@ -351,7 +356,7 @@ async function onConnectionUpdate(update) {
     lastState = "QR";
     lastStateAt = new Date().toISOString();
     if (LOG_LIFECYCLE) console.log("[WA] New QR code available.");
-    qrcodeTerminal.generate(qr, { small: true });
+    if (LOG_QR_TERMINAL) qrcodeTerminal.generate(qr, { small: true });
     return;
   }
 
@@ -364,6 +369,7 @@ async function onConnectionUpdate(update) {
   if (connection === "open") {
     connected = true;
     ready = true;
+    qrRequested = false;
     qrCodeBase64 = "";
     connectedWid = sock?.user?.id || null;
     connectedNumber = normalizeConnectedNumber(connectedWid);
@@ -438,6 +444,22 @@ async function startWhatsApp() {
         if (LOG_LIFECYCLE) console.log("[WA] Auth state: local disk", authPath);
       }
 
+      // Se nao ha sessao pareada e ninguem pediu o QR, nao conecta: fica ocioso.
+      // Assim o QR so e gerado quando o painel chama /api/whatsapp/qrcode.
+      const registered = !!state?.creds?.registered;
+      if (!registered && !qrRequested) {
+        sock = null;
+        connected = false;
+        ready = false;
+        qrCodeBase64 = "";
+        lastState = "idle";
+        lastStateAt = new Date().toISOString();
+        if (LOG_LIFECYCLE) {
+          console.log("[WA] Sem sessao salva e QR nao solicitado -> ocioso (aguardando 'Conectar' no painel).");
+        }
+        return;
+      }
+
       const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
 
       const logger = pino({
@@ -489,6 +511,7 @@ async function startWhatsApp() {
 
 function resetMemoryState() {
   qrCodeBase64 = "";
+  qrRequested = false;
   connected = false;
   ready = false;
   lastMessageAt = null;
@@ -552,7 +575,8 @@ app.get("/api/whatsapp/qrcode", async (req, res) => {
     return;
   }
 
-  // If nothing yet, ensure WA is starting and tell the UI to retry.
+  // Pedido explicito de QR: libera a conexao e inicia (gera o QR sob demanda).
+  qrRequested = true;
   void startWhatsApp();
   res.status(202).json({ message: "Gerando QR code, aguarde..." });
 });

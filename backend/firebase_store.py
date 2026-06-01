@@ -36,20 +36,44 @@ _init_error = None  # motivo do fallback, para diagnostico
 PROMPT_DOC_PATH = (os.getenv("FIREBASE_PROMPT_DOC", "atom_chatbot/prompt") or "").strip("/")
 
 
+def _strip_quotes(s: str) -> str:
+    s = s.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        s = s[1:-1].strip()
+    return s
+
+
 def _load_service_account() -> Optional[dict]:
     raw = (os.getenv("FIREBASE_SERVICE_ACCOUNT", "") or "").strip()
-    if not raw:
-        return None
-    # Raw JSON pasted directly into the env var.
-    if raw.startswith("{"):
-        return json.loads(raw)
-    # Path to a JSON file.
-    if os.path.isfile(raw):
-        with open(raw, "r", encoding="utf-8") as f:
-            return json.load(f)
-    # Otherwise assume base64-encoded JSON.
-    decoded = base64.b64decode(raw).decode("utf-8")
-    return json.loads(decoded)
+    if raw:
+        raw = _strip_quotes(raw)
+        # JSON cru colado direto.
+        if raw.startswith("{"):
+            return json.loads(raw)
+        # Caminho para um arquivo JSON.
+        if os.path.isfile(raw):
+            with open(raw, "r", encoding="utf-8") as f:
+                return json.load(f)
+        # Senao, base64 (tolerante a espacos/quebras e padding faltando).
+        b64 = "".join(raw.split())
+        b64 += "=" * (-len(b64) % 4)
+        decoded = base64.b64decode(b64).decode("utf-8")
+        return json.loads(decoded)
+
+    # Sem o blob: monta a credencial a partir de variaveis separadas.
+    project_id = (os.getenv("FIREBASE_PROJECT_ID", "") or "").strip()
+    client_email = _strip_quotes(os.getenv("FIREBASE_CLIENT_EMAIL", "") or "")
+    private_key = os.getenv("FIREBASE_PRIVATE_KEY", "") or ""
+    if project_id and client_email and private_key:
+        private_key = _strip_quotes(private_key).replace("\\n", "\n")
+        return {
+            "type": "service_account",
+            "project_id": project_id,
+            "private_key": private_key,
+            "client_email": client_email,
+            "token_uri": "https://oauth2.googleapis.com/token",
+        }
+    return None
 
 
 def init():
@@ -97,15 +121,26 @@ def _sa_env_format() -> str:
     raw = (os.getenv("FIREBASE_SERVICE_ACCOUNT", "") or "").strip()
     if not raw:
         return "vazio"
+    raw = _strip_quotes(raw)
     if raw.startswith("{"):
         return "json"
     if os.path.isfile(raw):
         return "arquivo"
     try:
-        base64.b64decode(raw)
+        b64 = "".join(raw.split())
+        b64 += "=" * (-len(b64) % 4)
+        base64.b64decode(b64)
         return "base64"
     except Exception:
         return "invalido"
+
+
+def _has_separate_vars() -> bool:
+    return bool(
+        (os.getenv("FIREBASE_PROJECT_ID", "") or "").strip()
+        and (os.getenv("FIREBASE_CLIENT_EMAIL", "") or "").strip()
+        and (os.getenv("FIREBASE_PRIVATE_KEY", "") or "").strip()
+    )
 
 
 def diagnostics() -> dict:
@@ -120,10 +155,13 @@ def diagnostics() -> dict:
         project_id = None
     if not project_id:
         project_id = (os.getenv("FIREBASE_PROJECT_ID", "") or "").strip() or None
+    has_blob = bool((os.getenv("FIREBASE_SERVICE_ACCOUNT", "") or "").strip())
     return {
         "lib_instalada": _FIREBASE_AVAILABLE,
-        "service_account_presente": bool((os.getenv("FIREBASE_SERVICE_ACCOUNT", "") or "").strip()),
+        "metodo": "blob" if has_blob else ("vars_separadas" if _has_separate_vars() else "nenhum"),
+        "service_account_presente": has_blob,
         "service_account_formato": _sa_env_format(),
+        "vars_separadas_presentes": _has_separate_vars(),
         "google_app_creds_presente": bool(os.getenv("GOOGLE_APPLICATION_CREDENTIALS")),
         "project_id": project_id,
         "prompt_doc": PROMPT_DOC_PATH,
