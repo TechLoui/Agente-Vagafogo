@@ -1,0 +1,235 @@
+import os
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
+
+import requests
+import uvicorn
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+import firebase_store
+
+load_dotenv()
+
+BASE_DIR = os.path.dirname(__file__)
+
+
+def _resolve_path(p: str) -> str:
+    if os.path.isabs(p):
+        return p
+    return os.path.join(BASE_DIR, p)
+
+
+PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
+DEFAULT_PROMPT = (
+    "Voce e um assistente virtual prestativo. "
+    "Responda sempre em PT-BR, com mensagens curtas e objetivas."
+)
+
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "").strip()
+DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/")
+DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+DEEPSEEK_TIMEOUT_S = float(os.getenv("DEEPSEEK_TIMEOUT_S", "30"))
+DEEPSEEK_MAX_TOKENS = int(os.getenv("DEEPSEEK_MAX_TOKENS", "500"))
+DEEPSEEK_TEMPERATURE = float(os.getenv("DEEPSEEK_TEMPERATURE", "0.7"))
+
+SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_SECONDS", "7200"))  # 2h
+MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "20"))  # user+assistant
+
+
+def load_prompt_from_disk() -> str:
+    try:
+        with open(PROMPT_PATH, "r", encoding="utf-8") as f:
+            content = f.read().strip()
+            return content if content else DEFAULT_PROMPT
+    except FileNotFoundError:
+        return DEFAULT_PROMPT
+    except Exception:
+        return DEFAULT_PROMPT
+
+
+def save_prompt_to_disk(prompt: str) -> None:
+    os.makedirs(os.path.dirname(PROMPT_PATH), exist_ok=True)
+    with open(PROMPT_PATH, "w", encoding="utf-8", newline="\n") as f:
+        f.write(prompt.strip() + "\n")
+
+
+def load_prompt() -> str:
+    """Prefer Firestore (survives redeploys); fall back to local disk.
+
+    On first run with Firebase enabled but no stored prompt yet, seed Firestore
+    with whatever is on disk so both stay in sync.
+    """
+    remote = firebase_store.get_prompt()
+    if remote is not None:
+        return remote
+
+    disk_value = load_prompt_from_disk()
+    if firebase_store.enabled():
+        firebase_store.set_prompt(disk_value)
+    return disk_value
+
+
+def persist_prompt(prompt: str) -> None:
+    """Write the prompt to both Firestore (durable) and disk (local cache)."""
+    save_prompt_to_disk(prompt)
+    firebase_store.set_prompt(prompt)
+
+
+prompt_in_memory = load_prompt()
+
+
+@dataclass
+class SessionState:
+    messages: List[Dict[str, str]] = field(default_factory=list)
+    last_access: float = field(default_factory=lambda: time.time())
+
+
+sessions: Dict[str, SessionState] = {}
+_cleanup_counter = 0
+
+
+def cleanup_sessions_if_needed() -> None:
+    global _cleanup_counter
+    _cleanup_counter += 1
+    if _cleanup_counter % 50 != 0:
+        return
+    now = time.time()
+    expired = [sid for sid, s in sessions.items() if (now - s.last_access) > SESSION_TTL_SECONDS]
+    for sid in expired:
+        sessions.pop(sid, None)
+
+
+def deepseek_chat(system_prompt: str, history_messages: List[Dict[str, str]]) -> str:
+    if not DEEPSEEK_API_KEY:
+        raise HTTPException(status_code=500, detail="DEEPSEEK_API_KEY not configured")
+
+    payload = {
+        "model": DEEPSEEK_MODEL,
+        "messages": [{"role": "system", "content": system_prompt}] + history_messages,
+        "max_tokens": DEEPSEEK_MAX_TOKENS,
+        "temperature": DEEPSEEK_TEMPERATURE,
+    }
+
+    try:
+        r = requests.post(
+            f"{DEEPSEEK_BASE_URL}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=DEEPSEEK_TIMEOUT_S,
+        )
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"DeepSeek request failed: {e}") from e
+
+    if r.status_code != 200:
+        detail = r.text[:400]
+        raise HTTPException(status_code=502, detail=f"DeepSeek HTTP {r.status_code}: {detail}")
+
+    data: Dict[str, Any] = r.json()
+    try:
+        return str(data["choices"][0]["message"]["content"]).strip()
+    except Exception:
+        raise HTTPException(status_code=502, detail="Invalid DeepSeek response format")
+
+
+def build_system_prompt(user_prompt: str) -> str:
+    # Provide time context without overriding the user-defined prompt.
+    now_sp = datetime.now(ZoneInfo("America/Sao_Paulo"))
+    return (
+        f"{user_prompt.strip()}\n\n"
+        f"[Contexto]\n"
+        f"- Data/hora atual (America/Sao_Paulo): {now_sp.isoformat(timespec='seconds')}\n"
+        f"- Canal: WhatsApp\n"
+    )
+
+
+class AskRequest(BaseModel):
+    pergunta: str = Field(..., min_length=1)
+    session_id: Optional[str] = None
+
+
+class AskResponse(BaseModel):
+    resposta: str
+    session_id: str
+
+
+class PromptRequest(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=50_000)
+
+
+app = FastAPI(title="Agente Vagafogo Backend", version="2.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/")
+def health() -> Dict[str, Any]:
+    return {
+        "ok": True,
+        "service": "backend",
+        "has_deepseek_key": bool(DEEPSEEK_API_KEY),
+        "firebase_enabled": firebase_store.enabled(),
+    }
+
+
+@app.get("/api/prompt")
+def get_prompt() -> Dict[str, str]:
+    global prompt_in_memory
+    return {"prompt": prompt_in_memory}
+
+
+@app.post("/api/prompt")
+def set_prompt(req: PromptRequest) -> Dict[str, Any]:
+    global prompt_in_memory
+    prompt_in_memory = req.prompt.strip()
+    persist_prompt(prompt_in_memory)
+    sessions.clear()
+    return {"ok": True, "saved_length": len(prompt_in_memory)}
+
+
+@app.post("/ask", response_model=AskResponse)
+def ask(req: AskRequest) -> AskResponse:
+    cleanup_sessions_if_needed()
+
+    session_id = (req.session_id or "").strip() or str(uuid.uuid4())
+    state = sessions.get(session_id)
+    if not state:
+        state = SessionState()
+        sessions[session_id] = state
+
+    state.last_access = time.time()
+    state.messages.append({"role": "user", "content": req.pergunta.strip()})
+
+    # Keep only the last N messages.
+    if len(state.messages) > MAX_HISTORY_MESSAGES:
+        state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
+
+    system_prompt = build_system_prompt(prompt_in_memory)
+    answer = deepseek_chat(system_prompt=system_prompt, history_messages=state.messages)
+
+    state.messages.append({"role": "assistant", "content": answer})
+    if len(state.messages) > MAX_HISTORY_MESSAGES:
+        state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
+
+    return AskResponse(resposta=answer, session_id=session_id)
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8080"))
+    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=False, access_log=False)
+

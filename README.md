@@ -1,0 +1,179 @@
+# Atom Chatbot (WhatsApp Web + DeepSeek)
+
+Projeto enxuto para um agente de IA que:
+- conecta no WhatsApp via QR Code (WhatsApp Web / multi-device)
+- recebe mensagens
+- chama a DeepSeek API com um prompt configuravel
+- responde o cliente no proprio WhatsApp
+
+Repositorio dividido em 3 apps:
+- `bot/` (Node) - Conexao WhatsApp + API para QR/status + encaminhamento para o backend
+- `backend/` (Python/FastAPI) - Prompt store + `/ask` (DeepSeek) + historico por `session_id`
+- `frontend/` (React/Vite) - Painel (QR, prompt, chat de teste)
+
+## Ficha tecnica (arquitetura)
+
+**1) bot (WhatsApp Gateway)**
+- Stack: Node.js + Express + Baileys
+- Responsabilidade: manter sessao WhatsApp ativa 24/7; expor QR/status; enviar/receber mensagens
+- Endpoints:
+  - `GET /api/whatsapp/status`
+  - `GET /api/whatsapp/qrcode`
+  - `POST /api/whatsapp/logout`
+  - `POST /api/whatsapp/reset`
+- Env principal: `BACKEND_URL`
+
+**2) backend (AI + Prompt)**
+- Stack: FastAPI + Requests
+- Responsabilidade: armazenar prompt e conversar com DeepSeek com historico por sessao
+- Endpoints:
+  - `POST /ask`
+  - `GET /api/prompt`
+  - `POST /api/prompt`
+- Env principal: `DEEPSEEK_API_KEY`
+
+**3) frontend (Painel)**
+- Stack: React + Vite + Tailwind
+- Responsabilidade: UI para conectar WhatsApp (QR), editar prompt e testar o agente
+- Env principal (build-time):
+  - `VITE_BOT_API_URL`
+  - `VITE_API_URL`
+
+## Rodar local (dev)
+
+### 1) Backend
+
+```bash
+cd backend
+python -m venv .venv
+.venv\\Scripts\\activate
+pip install -r requirements.txt
+python main.py
+```
+
+### 2) Bot
+
+```bash
+cd bot
+npm install
+copy .env.example .env
+npm start
+```
+
+### 3) Frontend
+
+```bash
+cd frontend
+npm install
+copy .env.example .env
+npm run dev
+```
+
+## Persistencia com Firebase (Firestore)
+
+Com Firebase configurado, **o prompt e a sessao do WhatsApp ficam salvos no Firestore**.
+Resultado: ao subir uma atualizacao (redeploy), o cliente **NAO precisa reescanear o QR Code**
+e o prompt continua o mesmo. Sem Firebase, o projeto continua funcionando usando disco local
+(sessao volatil, perde no redeploy).
+
+### 1) Criar o projeto e a chave
+1. Crie um projeto no [Firebase Console](https://console.firebase.google.com/).
+2. Ative o **Firestore Database** (modo producao).
+3. Em **Configuracoes do projeto > Contas de servico**, clique em **Gerar nova chave privada**.
+   Isso baixa um JSON (a "service account").
+
+### 2) Configurar as variaveis de ambiente
+As mesmas variaveis valem para o **bot** e para o **backend**:
+
+```env
+# Cole o conteudo do JSON da service account (em uma unica linha)
+FIREBASE_SERVICE_ACCOUNT={"type":"service_account","project_id":"...", ...}
+# (opcional) normalmente ja vem dentro do JSON
+FIREBASE_PROJECT_ID=seu-projeto
+```
+
+Dica para Railway: como o JSON tem aspas/quebras de linha, o jeito mais seguro e
+**codificar em base64** e colar o resultado em `FIREBASE_SERVICE_ACCOUNT`
+(o codigo aceita JSON cru, base64 ou caminho de arquivo):
+
+```bash
+# Linux/Mac
+base64 -w0 serviceAccount.json
+```
+```powershell
+# Windows PowerShell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("serviceAccount.json"))
+```
+
+Variaveis especificas:
+- Bot: `AUTH_COLLECTION` (colecao da sessao, default `atom_whatsapp_auth`)
+- Backend: `FIREBASE_PROMPT_DOC` (doc do prompt, default `atom_chatbot/prompt`)
+
+Para conferir se ligou: o backend em `GET /` retorna `"firebase_enabled": true`,
+e o log do bot mostra `[WA] Auth state: Firestore collection ...`.
+
+## Atendimento humano (handover automatico)
+
+Quando um **atendente responde manualmente** pelo numero do WhatsApp conectado
+(pelo celular ou WhatsApp Web do mesmo numero), o bot entende que o humano
+**assumiu o atendimento** e para de responder aquele contato.
+
+Regra de retomada:
+- O bot so volta a responder quando a conversa ficar **30 minutos sem nenhuma
+  mensagem dos dois lados** (cliente e atendente) **E** o **cliente** mandar uma
+  nova mensagem.
+- Mensagem do atendente **nunca** reativa o bot (so reinicia a contagem de
+  inatividade).
+
+Config (env do `bot/`):
+
+```env
+HUMAN_TAKEOVER=1               # liga/desliga o recurso (1/0)
+HUMAN_TAKEOVER_IDLE_MINUTES=30 # janela de inatividade para o bot reassumir
+HANDOVER_COLLECTION=atom_handover  # colecao Firestore (opcional)
+```
+
+Com Firebase ligado, os contatos em atendimento humano ficam salvos no Firestore,
+entao a pausa **sobrevive a redeploys**. O estado atual aparece em
+`GET /api/whatsapp/status` no campo `humanTakeover`.
+
+> Observacao: o "assumir" e detectado automaticamente pela resposta manual do
+> atendente. Nao ha botao no painel — se quiser um controle manual (assumir/
+> liberar por contato pela UI), da pra adicionar depois.
+
+## Deploy (Railway + Hostinger)
+
+### Bot (Railway)
+- Desative "Serverless / Scale to zero" (o WhatsApp precisa ficar sempre ligado).
+- Use apenas 1 replica.
+- Com **Firebase** configurado, a sessao fica no Firestore (recomendado) — nao precisa de volume.
+  Sem Firebase, monte um volume persistente e aponte `AUTH_DIR` para ele.
+
+Env sugerida:
+
+```env
+BACKEND_URL=https://SEU_BACKEND.up.railway.app
+LOG_LIFECYCLE=1
+LOG_INCOMING=1
+FIREBASE_SERVICE_ACCOUNT=...   # JSON ou base64 da service account
+```
+
+### Backend (Railway)
+Env:
+
+```env
+DEEPSEEK_API_KEY=...
+FIREBASE_SERVICE_ACCOUNT=...   # mesma chave do bot (JSON ou base64)
+```
+
+### Frontend (Hostinger)
+1) Configure `VITE_API_URL` e `VITE_BOT_API_URL` no build
+2) `npm run build`
+3) Suba `frontend/dist/` na Hostinger
+
+## Login do painel
+
+O login atual e um MVP (apenas no frontend):
+- Email: `admin@vagafogo.com`
+- Senha: `vagafogo123`
+
