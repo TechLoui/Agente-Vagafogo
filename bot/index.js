@@ -161,6 +161,36 @@ function seenMessageId(id) {
   return false;
 }
 
+const recentCallIds = new Set();
+function seenCallId(id) {
+  if (!id) return false;
+  if (recentCallIds.has(id)) return true;
+  recentCallIds.add(id);
+  if (recentCallIds.size > 200) {
+    const first = recentCallIds.values().next().value;
+    recentCallIds.delete(first);
+  }
+  return false;
+}
+
+// Registra na inbox quando um cliente tenta LIGAR (o bot nao atende chamadas).
+async function handleCall(calls) {
+  try {
+    for (const call of calls || []) {
+      const jid = call?.from || call?.chatId || call?.peerJid || null;
+      // So registra o inicio da chamada (offer), uma vez por id.
+      if (!jid) continue;
+      if (call.status && call.status !== "offer") continue;
+      if (seenCallId(call.id)) continue;
+      const label = call.isVideo ? "📞 Chamada de vídeo recebida" : "📞 Ligação recebida";
+      if (LOG_LIFECYCLE) console.log("[CALL]", { from: jid, video: !!call.isVideo, id: call.id });
+      await conv.addMessage(jid, { from: "client", text: label });
+    }
+  } catch (e) {
+    console.error("[CALL] erro:", e?.message || e);
+  }
+}
+
 function normalizeConnectedNumber(wid) {
   // wid usually looks like: "5562xxxxxxxx:device@s.whatsapp.net"
   if (!wid) return null;
@@ -536,6 +566,7 @@ async function startWhatsApp() {
 
       sock.ev.on("creds.update", saveCreds);
       sock.ev.on("connection.update", (u) => void onConnectionUpdate(u));
+      sock.ev.on("call", (calls) => void handleCall(calls));
 
       sock.ev.on("messages.upsert", async (upsert) => {
         if (!upsert?.messages?.length) return;
