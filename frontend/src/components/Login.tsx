@@ -1,9 +1,9 @@
 import { useState } from "react";
 import { FaEye, FaEyeSlash } from "react-icons/fa";
+import { signInWithEmailAndPassword } from "firebase/auth";
+import { auth } from "../firebase";
 
-type Props = { onLogin: (token: string) => void };
-
-export default function Login({ onLogin }: Props) {
+export default function Login() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
@@ -14,17 +14,14 @@ export default function Login({ onLogin }: Props) {
     e.preventDefault();
     setError("");
     setLoading(true);
-
-    // Simula delay e validação fake para MVP
-    await new Promise((res) => setTimeout(res, 600));
-
-    // Troque por sua regra/API real!
-    if (email === "admin@vagafogo.com" && password === "vagafogo123") {
-      onLogin("token-fake");
-    } else {
+    try {
+      // Autenticação real via Firebase Auth (o App reage ao onAuthStateChanged).
+      await signInWithEmailAndPassword(auth, email.trim(), password);
+    } catch {
       setError("E-mail ou senha incorretos.");
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   return (

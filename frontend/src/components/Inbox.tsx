@@ -203,7 +203,9 @@ export default function Inbox() {
               <button
                 key={c.id}
                 onClick={() => setSelJid(c.jid)}
-                className={`w-full text-left px-3 py-3 border-b border-neutral-100 transition-colors flex gap-3 ${ativo ? "bg-white" : "hover:bg-white"}`}
+                className={`w-full text-left px-3 py-3 border-b border-neutral-100 transition-colors flex gap-3 border-l-4 ${
+                  ativo ? "bg-neutral-100 border-l-neutral-900" : "border-l-transparent hover:bg-white"
+                }`}
               >
                 <Avatar name={nomeConversa(c)} photo={c.photo} />
                 <div className="flex-1 min-w-0">
