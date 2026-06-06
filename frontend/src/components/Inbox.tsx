@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { FaRobot, FaUser, FaArrowLeft, FaPaperPlane } from "react-icons/fa";
+import { FaRobot, FaUser, FaArrowLeft, FaPaperPlane, FaBolt, FaTrash, FaPlus } from "react-icons/fa";
 
 type Conversa = {
   id: string;
   jid: string;
   name?: string;
+  photo?: string | null;
   lastMessage?: string;
   lastMessageAt?: number;
   lastFrom?: string;
@@ -19,16 +20,37 @@ type Mensagem = {
   ts: number;
 };
 
+type Rapida = { id: string; titulo?: string; texto: string };
+
 const apiUrl = import.meta.env.VITE_API_URL || "http://localhost:8080";
 
 const numero = (jid: string) => (jid || "").split("@")[0].split(":")[0];
 const nomeConversa = (c: Conversa) => c.name || numero(c.jid) || "—";
+const hora = (ts?: number) => (ts ? new Date(ts).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }) : "");
 
-const hora = (ts?: number) => {
-  if (!ts) return "";
-  const d = new Date(ts);
-  return d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
-};
+function Avatar({ name, photo, size = 40 }: { name: string; photo?: string | null; size?: number }) {
+  const [ok, setOk] = useState(true);
+  const inicial = (name || "?").trim().charAt(0).toUpperCase();
+  if (photo && ok) {
+    return (
+      <img
+        src={photo}
+        onError={() => setOk(false)}
+        alt=""
+        className="rounded-full object-cover shrink-0 bg-neutral-200"
+        style={{ width: size, height: size }}
+      />
+    );
+  }
+  return (
+    <div
+      className="rounded-full bg-neutral-200 text-neutral-600 font-semibold flex items-center justify-center shrink-0"
+      style={{ width: size, height: size, fontSize: size * 0.42 }}
+    >
+      {inicial}
+    </div>
+  );
+}
 
 export default function Inbox() {
   const [conversas, setConversas] = useState<Conversa[]>([]);
@@ -37,22 +59,25 @@ export default function Inbox() {
   const [texto, setTexto] = useState("");
   const [enviando, setEnviando] = useState(false);
   const [erro, setErro] = useState("");
-  const threadRef = useRef<HTMLDivElement>(null);
 
+  const [rapidas, setRapidas] = useState<Rapida[]>([]);
+  const [showRapidas, setShowRapidas] = useState(false);
+  const [novoTitulo, setNovoTitulo] = useState("");
+  const [novoTexto, setNovoTexto] = useState("");
+
+  const threadRef = useRef<HTMLDivElement>(null);
   const selecionada = conversas.find((c) => c.jid === selJid) || null;
 
-  // Lista de conversas (polling)
   const carregarConversas = async () => {
     try {
       const r = await fetch(`${apiUrl}/api/conversas`);
       const data = await r.json();
       setConversas(Array.isArray(data.conversas) ? data.conversas : []);
     } catch {
-      /* mantém a lista anterior */
+      /* mantém anterior */
     }
   };
 
-  // Mensagens da conversa aberta (polling)
   const carregarMensagens = async (jid: string) => {
     try {
       const r = await fetch(`${apiUrl}/api/conversas/${encodeURIComponent(jid)}/mensagens`);
@@ -63,8 +88,19 @@ export default function Inbox() {
     }
   };
 
+  const carregarRapidas = async () => {
+    try {
+      const r = await fetch(`${apiUrl}/api/mensagens-rapidas`);
+      const data = await r.json();
+      setRapidas(Array.isArray(data.itens) ? data.itens : []);
+    } catch {
+      /* ignora */
+    }
+  };
+
   useEffect(() => {
     carregarConversas();
+    carregarRapidas();
     const i = setInterval(carregarConversas, 3000);
     return () => clearInterval(i);
   }, []);
@@ -72,7 +108,6 @@ export default function Inbox() {
   useEffect(() => {
     if (!selJid) return;
     carregarMensagens(selJid);
-    // marca como lida ao abrir
     fetch(`${apiUrl}/api/conversas/${encodeURIComponent(selJid)}/lida`, { method: "POST" }).catch(() => {});
     const i = setInterval(() => carregarMensagens(selJid), 2500);
     return () => clearInterval(i);
@@ -85,7 +120,6 @@ export default function Inbox() {
 
   const mudarStatus = async (status: "bot" | "human") => {
     if (!selJid) return;
-    setErro("");
     try {
       await fetch(`${apiUrl}/api/conversas/${encodeURIComponent(selJid)}/status`, {
         method: "POST",
@@ -109,14 +143,11 @@ export default function Inbox() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text: t }),
       });
-      if (!r.ok) {
-        const d = await r.text();
-        throw new Error(d);
-      }
+      if (!r.ok) throw new Error(await r.text());
       setTexto("");
       await carregarMensagens(selJid);
       await carregarConversas();
-    } catch (e: any) {
+    } catch (e) {
       setErro("Falha ao enviar. O WhatsApp está conectado?");
       console.error(e);
     } finally {
@@ -124,20 +155,47 @@ export default function Inbox() {
     }
   };
 
+  const inserirRapida = (r: Rapida) => {
+    setTexto((prev) => (prev.trim() ? `${prev.trim()} ${r.texto}` : r.texto));
+    setShowRapidas(false);
+  };
+
+  const salvarRapida = async () => {
+    const tx = novoTexto.trim();
+    if (!tx) return;
+    try {
+      await fetch(`${apiUrl}/api/mensagens-rapidas`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ titulo: novoTitulo.trim(), texto: tx }),
+      });
+      setNovoTitulo("");
+      setNovoTexto("");
+      await carregarRapidas();
+    } catch {
+      /* ignora */
+    }
+  };
+
+  const deletarRapida = async (id: string) => {
+    try {
+      await fetch(`${apiUrl}/api/mensagens-rapidas/${id}`, { method: "DELETE" });
+      await carregarRapidas();
+    } catch {
+      /* ignora */
+    }
+  };
+
   return (
     <div className="flex w-full h-[640px] -m-1 rounded-2xl overflow-hidden border border-neutral-200">
-      {/* Lista de conversas */}
-      <aside
-        className={`${selJid ? "hidden md:flex" : "flex"} flex-col w-full md:w-80 border-r border-neutral-200 bg-neutral-50`}
-      >
+      {/* Lista */}
+      <aside className={`${selJid ? "hidden md:flex" : "flex"} flex-col w-full md:w-80 border-r border-neutral-200 bg-neutral-50`}>
         <div className="px-4 py-3 border-b border-neutral-200">
           <h3 className="font-bold text-neutral-900">Conversas</h3>
           <p className="text-xs text-neutral-500">{conversas.length} no total</p>
         </div>
         <div className="flex-1 overflow-y-auto">
-          {conversas.length === 0 && (
-            <p className="text-neutral-400 text-sm text-center mt-8 px-4">Nenhuma conversa ainda.</p>
-          )}
+          {conversas.length === 0 && <p className="text-neutral-400 text-sm text-center mt-8 px-4">Nenhuma conversa ainda.</p>}
           {conversas.map((c) => {
             const ativo = c.jid === selJid;
             const humano = c.status === "human";
@@ -145,30 +203,27 @@ export default function Inbox() {
               <button
                 key={c.id}
                 onClick={() => setSelJid(c.jid)}
-                className={`w-full text-left px-4 py-3 border-b border-neutral-100 transition-colors ${
-                  ativo ? "bg-white" : "hover:bg-white"
-                }`}
+                className={`w-full text-left px-3 py-3 border-b border-neutral-100 transition-colors flex gap-3 ${ativo ? "bg-white" : "hover:bg-white"}`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-neutral-900 truncate">{nomeConversa(c)}</span>
-                  <span className="text-[10px] text-neutral-400 shrink-0">{hora(c.lastMessageAt)}</span>
+                <Avatar name={nomeConversa(c)} photo={c.photo} />
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-neutral-900 truncate">{nomeConversa(c)}</span>
+                    <span className="text-[10px] text-neutral-400 shrink-0">{hora(c.lastMessageAt)}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 mt-0.5">
+                    <span className="text-sm text-neutral-500 truncate">{c.lastMessage || ""}</span>
+                    {c.unread ? (
+                      <span className="shrink-0 min-w-5 h-5 px-1.5 rounded-full bg-neutral-900 text-white text-[11px] font-semibold flex items-center justify-center">
+                        {c.unread}
+                      </span>
+                    ) : null}
+                  </div>
+                  <span className={`inline-flex items-center gap-1 mt-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full ${humano ? "bg-neutral-900 text-white" : "bg-neutral-200 text-neutral-700"}`}>
+                    {humano ? <FaUser size={9} /> : <FaRobot size={9} />}
+                    {humano ? "Humano" : "Bot"}
+                  </span>
                 </div>
-                <div className="flex items-center justify-between gap-2 mt-0.5">
-                  <span className="text-sm text-neutral-500 truncate">{c.lastMessage || ""}</span>
-                  {c.unread ? (
-                    <span className="shrink-0 min-w-5 h-5 px-1.5 rounded-full bg-neutral-900 text-white text-[11px] font-semibold flex items-center justify-center">
-                      {c.unread}
-                    </span>
-                  ) : null}
-                </div>
-                <span
-                  className={`inline-flex items-center gap-1 mt-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full ${
-                    humano ? "bg-neutral-900 text-white" : "bg-neutral-200 text-neutral-700"
-                  }`}
-                >
-                  {humano ? <FaUser size={9} /> : <FaRobot size={9} />}
-                  {humano ? "Humano" : "Bot"}
-                </span>
               </button>
             );
           })}
@@ -178,38 +233,29 @@ export default function Inbox() {
       {/* Thread */}
       <section className={`${selJid ? "flex" : "hidden md:flex"} flex-col flex-1 bg-white min-w-0`}>
         {!selecionada ? (
-          <div className="flex-1 flex items-center justify-center text-neutral-400">
-            Selecione uma conversa
-          </div>
+          <div className="flex-1 flex items-center justify-center text-neutral-400">Selecione uma conversa</div>
         ) : (
           <>
-            {/* Header */}
             <div className="flex items-center gap-3 px-4 py-3 border-b border-neutral-200">
               <button className="md:hidden text-neutral-500" onClick={() => setSelJid(null)} aria-label="Voltar">
                 <FaArrowLeft />
               </button>
+              <Avatar name={nomeConversa(selecionada)} photo={selecionada.photo} size={38} />
               <div className="flex-1 min-w-0">
                 <div className="font-bold text-neutral-900 truncate">{nomeConversa(selecionada)}</div>
                 <div className="text-xs text-neutral-500">{numero(selecionada.jid)}</div>
               </div>
               {selecionada.status === "human" ? (
-                <button
-                  onClick={() => mudarStatus("bot")}
-                  className="text-sm px-3 py-1.5 rounded-lg border-2 border-neutral-900 text-neutral-900 font-semibold hover:bg-neutral-900 hover:text-white transition-colors"
-                >
+                <button onClick={() => mudarStatus("bot")} className="text-sm px-3 py-1.5 rounded-lg border-2 border-neutral-900 text-neutral-900 font-semibold hover:bg-neutral-900 hover:text-white transition-colors">
                   Devolver ao bot
                 </button>
               ) : (
-                <button
-                  onClick={() => mudarStatus("human")}
-                  className="text-sm px-3 py-1.5 rounded-lg bg-neutral-900 text-white font-semibold hover:bg-neutral-700 transition-colors"
-                >
+                <button onClick={() => mudarStatus("human")} className="text-sm px-3 py-1.5 rounded-lg bg-neutral-900 text-white font-semibold hover:bg-neutral-700 transition-colors">
                   Assumir
                 </button>
               )}
             </div>
 
-            {/* Mensagens */}
             <div ref={threadRef} className="flex-1 overflow-y-auto p-4 bg-neutral-50 space-y-2">
               {mensagens.map((m) => {
                 const meu = m.from === "bot" || m.from === "agent";
@@ -224,27 +270,55 @@ export default function Inbox() {
                           : "bg-neutral-200 text-neutral-800 rounded-br-md"
                       }`}
                     >
-                      {m.from === "bot" && (
-                        <span className="block text-[10px] font-semibold opacity-60 mb-0.5">🤖 Bot</span>
-                      )}
-                      {m.from === "agent" && (
-                        <span className="block text-[10px] font-semibold opacity-70 mb-0.5">Atendente</span>
-                      )}
+                      {m.from === "bot" && <span className="block text-[10px] font-semibold opacity-60 mb-0.5">🤖 Bot</span>}
+                      {m.from === "agent" && <span className="block text-[10px] font-semibold opacity-70 mb-0.5">Atendente</span>}
                       {m.text}
                       <span className="block text-[10px] opacity-50 mt-1 text-right">{hora(m.ts)}</span>
                     </div>
                   </div>
                 );
               })}
-              {mensagens.length === 0 && (
-                <p className="text-neutral-400 text-sm text-center mt-8">Sem mensagens.</p>
-              )}
+              {mensagens.length === 0 && <p className="text-neutral-400 text-sm text-center mt-8">Sem mensagens.</p>}
             </div>
 
-            {/* Input */}
-            <div className="p-3 border-t border-neutral-200">
+            <div className="p-3 border-t border-neutral-200 relative">
+              {/* Popover de mensagens rápidas */}
+              {showRapidas && (
+                <div className="absolute bottom-full left-3 right-3 mb-2 bg-white border border-neutral-200 rounded-xl shadow-2xl p-3 max-h-72 overflow-y-auto z-10">
+                  <p className="text-xs font-semibold text-neutral-700 mb-2">Mensagens rápidas</p>
+                  {rapidas.length === 0 && <p className="text-xs text-neutral-400 mb-2">Nenhuma cadastrada ainda.</p>}
+                  <div className="space-y-1 mb-3">
+                    {rapidas.map((r) => (
+                      <div key={r.id} className="flex items-center gap-2 group">
+                        <button onClick={() => inserirRapida(r)} className="flex-1 text-left px-2 py-1.5 rounded-lg hover:bg-neutral-100 transition-colors">
+                          {r.titulo && <span className="block text-xs font-semibold text-neutral-900">{r.titulo}</span>}
+                          <span className="block text-xs text-neutral-500 truncate">{r.texto}</span>
+                        </button>
+                        <button onClick={() => deletarRapida(r.id)} className="text-neutral-300 hover:text-neutral-700 px-1" aria-label="Excluir">
+                          <FaTrash size={11} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="border-t border-neutral-100 pt-2 space-y-2">
+                    <input value={novoTitulo} onChange={(e) => setNovoTitulo(e.target.value)} placeholder="Título (opcional)" className="w-full text-xs border border-neutral-200 rounded-lg px-2 py-1.5 focus:border-neutral-900 focus:outline-none" />
+                    <textarea value={novoTexto} onChange={(e) => setNovoTexto(e.target.value)} placeholder="Texto da mensagem rápida" className="w-full text-xs border border-neutral-200 rounded-lg px-2 py-1.5 h-14 resize-none focus:border-neutral-900 focus:outline-none" />
+                    <button onClick={salvarRapida} disabled={!novoTexto.trim()} className="w-full text-xs bg-neutral-900 text-white rounded-lg py-1.5 font-semibold hover:bg-neutral-700 disabled:opacity-50 flex items-center justify-center gap-1">
+                      <FaPlus size={10} /> Salvar mensagem rápida
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {erro && <div className="text-xs text-neutral-500 mb-2">{erro}</div>}
               <div className="flex gap-2">
+                <button
+                  onClick={() => setShowRapidas((v) => !v)}
+                  className={`px-3 rounded-xl border-2 transition-colors ${showRapidas ? "border-neutral-900 bg-neutral-900 text-white" : "border-neutral-200 text-neutral-600 hover:border-neutral-900"}`}
+                  title="Mensagens rápidas"
+                >
+                  <FaBolt size={14} />
+                </button>
                 <input
                   value={texto}
                   onChange={(e) => setTexto(e.target.value)}
@@ -260,9 +334,7 @@ export default function Inbox() {
                   <FaPaperPlane size={14} />
                 </button>
               </div>
-              <p className="text-[11px] text-neutral-400 mt-1.5">
-                Ao enviar, você assume a conversa (o bot para de responder este contato).
-              </p>
+              <p className="text-[11px] text-neutral-400 mt-1.5">Ao enviar, você assume a conversa (o bot para de responder este contato).</p>
             </div>
           </>
         )}

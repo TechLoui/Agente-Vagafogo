@@ -48,6 +48,16 @@ async function setStatus(jid, status, extra = {}) {
   }
 }
 
+async function updateMeta(jid, fields = {}) {
+  const c = col();
+  if (!c) return;
+  try {
+    await c.doc(fixId(jid)).set({ jid, ...fields, updatedAt: Date.now() }, { merge: true });
+  } catch (e) {
+    console.error("[conv] updateMeta:", e?.message || e);
+  }
+}
+
 async function addMessage(jid, { from, text, name } = {}) {
   const c = col();
   if (!c) return;
@@ -71,4 +81,4 @@ async function addMessage(jid, { from, text, name } = {}) {
   }
 }
 
-module.exports = { getConversation, setStatus, addMessage };
+module.exports = { getConversation, setStatus, addMessage, updateMeta };

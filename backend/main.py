@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 import firebase_store
 import conversations
+import quick_replies
 
 load_dotenv()
 
@@ -263,6 +264,27 @@ def api_set_status(jid: str, req: StatusRequest) -> Dict[str, Any]:
 @app.post("/api/conversas/{jid}/lida")
 def api_lida(jid: str) -> Dict[str, Any]:
     return {"ok": conversations.mark_read(jid)}
+
+
+class MensagemRapidaRequest(BaseModel):
+    titulo: str = Field("", max_length=60)
+    texto: str = Field(..., min_length=1, max_length=4096)
+
+
+@app.get("/api/mensagens-rapidas")
+def api_mr_listar() -> Dict[str, Any]:
+    return {"itens": quick_replies.listar()}
+
+
+@app.post("/api/mensagens-rapidas")
+def api_mr_criar(req: MensagemRapidaRequest) -> Dict[str, Any]:
+    qid = quick_replies.criar(req.titulo, req.texto)
+    return {"ok": bool(qid), "id": qid}
+
+
+@app.delete("/api/mensagens-rapidas/{qid}")
+def api_mr_deletar(qid: str) -> Dict[str, Any]:
+    return {"ok": quick_replies.deletar(qid)}
 
 
 @app.post("/api/conversas/{jid}/enviar")

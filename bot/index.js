@@ -173,6 +173,22 @@ function seenCallId(id) {
   return false;
 }
 
+// Puxa a foto de perfil do cliente (throttle em memoria) e salva na conversa.
+const photoFetchAt = new Map();
+async function maybeFetchPhoto(jid) {
+  if (!sock || !jid) return;
+  const now = Date.now();
+  if (now - (photoFetchAt.get(jid) || 0) < 6 * 3600 * 1000) return;
+  photoFetchAt.set(jid, now);
+  let url = null;
+  try {
+    url = await sock.profilePictureUrl(jid, "image");
+  } catch {
+    url = null; // sem foto ou privacidade
+  }
+  await conv.updateMeta(jid, { photo: url, photoAt: now });
+}
+
 // Registra na inbox quando um cliente tenta LIGAR (o bot nao atende chamadas).
 async function handleCall(calls) {
   try {
@@ -361,6 +377,9 @@ async function handleIncomingMessage(msg) {
     if (LOG_IGNORED) console.log("[IGNORED]", { reason: "duplicate", from: remoteJid, id: msgId });
     return;
   }
+
+  // Foto de perfil do cliente (throttle interno) -> aparece como avatar na inbox.
+  void maybeFetchPhoto(remoteJid);
 
   const text = getTextFromBaileysMessage(msg.message);
   if (!text) {
