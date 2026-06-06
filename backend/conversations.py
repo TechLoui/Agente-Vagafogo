@@ -82,6 +82,21 @@ def set_status(jid: str, status: str) -> bool:
         return False
 
 
+def get_audio(jid: str, audio_id: str):
+    """Retorna o base64 do audio guardado, ou None."""
+    c = _col()
+    if c is None:
+        return None
+    try:
+        snap = c.document(_fix_id(jid)).collection("audios").document(_fix_id(audio_id)).get()
+        if snap.exists:
+            return (snap.to_dict() or {}).get("data")
+        return None
+    except Exception as e:
+        print(f"[conv] get_audio failed: {e}")
+        return None
+
+
 def mark_read(jid: str) -> bool:
     c = _col()
     if c is None:

@@ -59,7 +59,6 @@ const ALLOW_GROUPS = envFlag("ALLOW_GROUPS", false);
 const ALLOW_FROM_ME = envFlag("ALLOW_FROM_ME", false);
 const AUTH_DIR = stripQuotes(process.env.AUTH_DIR || ".baileys_auth") || ".baileys_auth";
 const AUTH_COLLECTION = stripQuotes(process.env.AUTH_COLLECTION || "atom_whatsapp_auth") || "atom_whatsapp_auth";
-const STORAGE_BUCKET = stripQuotes(process.env.FIREBASE_STORAGE_BUCKET || "agente-vagafogo.firebasestorage.app");
 
 // Atendimento humano: controle 100% EXPLICITO pelo painel (botoes Assumir/Devolver),
 // gravado no status da conversa no Firestore. Sem pausa automatica por fromMe nem
@@ -229,29 +228,26 @@ function realPhone(jid, msg) {
   return null;
 }
 
-// Baixa um audio e sobe no Firebase Storage; retorna { url, error }.
+// Baixa o audio e guarda no Firestore (base64), num doc separado por mensagem.
+// Nao depende do Firebase Storage. Retorna { ok, error }.
+const AUDIO_MAX_RAW = 700 * 1024; // ~933KB em base64, abaixo do limite de 1MB do Firestore
 async function storeAudio(msg, jid, msgId) {
   try {
-    if (!initFirebase()) return { url: null, error: "firebase-off" };
+    if (!initFirebase()) return { ok: false, error: "firebase-off" };
     const buffer = await downloadMediaMessage(
       msg,
       "buffer",
       {},
       { reuploadRequest: sock.updateMediaMessage }
     );
-    const bucket = admin.storage().bucket(STORAGE_BUCKET);
-    const path = `audios/${String(jid).replace(/[/:]/g, "_")}/${msgId}.ogg`;
-    const file = bucket.file(path);
-    await file.save(buffer, { contentType: "audio/ogg; codecs=opus", resumable: false });
-    const [url] = await file.getSignedUrl({
-      action: "read",
-      expires: Date.now() + 7 * 24 * 3600 * 1000,
-    });
-    return { url, error: null };
+    if (!buffer || !buffer.length) return { ok: false, error: "audio vazio" };
+    if (buffer.length > AUDIO_MAX_RAW) return { ok: false, error: "audio muito longo" };
+    await conv.addAudio(jid, msgId, buffer.toString("base64"));
+    return { ok: true, error: null };
   } catch (e) {
     const err = (e && e.message) || String(e);
     console.error("[audio] falha ao salvar:", err);
-    return { url: null, error: err.slice(0, 140) };
+    return { ok: false, error: err.slice(0, 140) };
   }
 }
 
@@ -435,28 +431,28 @@ async function handleIncomingMessage(msg) {
     // Resposta do atendente pelo proprio WhatsApp: registra na inbox, mas NAO pausa
     // o bot automaticamente. O controle de assumir/devolver e feito no painel.
     let aText = getTextFromBaileysMessage(msg.message);
-    let aMediaUrl = null;
+    let aAudioId = null;
     let aMediaType = null;
     if (!aText) {
       const am = unwrapMessageContent(msg.message);
       aText = describeMedia(msg.message);
       if (am && am.audioMessage) {
         const r = await storeAudio(msg, remoteJid, msgId);
-        if (r.url) {
-          aMediaUrl = r.url;
+        if (r.ok) {
+          aAudioId = msgId;
           aMediaType = "audio";
         } else if (r.error) {
           aText = `${aText || "🎤 Mensagem de voz"} ⚠️ (${r.error})`;
         }
       }
     }
-    if (aText || aMediaUrl) {
+    if (aText || aAudioId) {
       await conv.addMessage(remoteJid, {
         from: "agent",
         text: aText || "🎤 Mensagem de voz",
         name: msg.pushName,
-        mediaUrl: aMediaUrl,
         mediaType: aMediaType,
+        audioId: aAudioId,
       });
     }
     return;
@@ -479,19 +475,19 @@ async function handleIncomingMessage(msg) {
     const media = describeMedia(msg.message);
     if (media) {
       const m = unwrapMessageContent(msg.message);
-      let mediaUrl = null;
+      let audioId = null;
       let mediaType = null;
       let label = media;
       if (m && m.audioMessage) {
         const r = await storeAudio(msg, remoteJid, msgId);
-        if (r.url) {
-          mediaUrl = r.url;
+        if (r.ok) {
           mediaType = "audio";
+          audioId = msgId;
         } else if (r.error) {
           label = `${media} ⚠️ (${r.error})`;
         }
       }
-      await conv.addMessage(remoteJid, { from: "client", text: label, name: msg.pushName, mediaUrl, mediaType });
+      await conv.addMessage(remoteJid, { from: "client", text: label, name: msg.pushName, mediaType, audioId });
     }
     return;
   }

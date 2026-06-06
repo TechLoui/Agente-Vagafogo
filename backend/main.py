@@ -1,3 +1,4 @@
+import base64
 import os
 import time
 import uuid
@@ -9,7 +10,7 @@ from zoneinfo import ZoneInfo
 import requests
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -308,6 +309,18 @@ def api_set_status(jid: str, req: StatusRequest) -> Dict[str, Any]:
 @app.post("/api/conversas/{jid}/lida", dependencies=[Depends(require_user)])
 def api_lida(jid: str) -> Dict[str, Any]:
     return {"ok": conversations.mark_read(jid)}
+
+
+@app.get("/api/conversas/{jid}/audio/{audio_id}", dependencies=[Depends(require_user)])
+def api_audio(jid: str, audio_id: str) -> Response:
+    data = conversations.get_audio(jid, audio_id)
+    if not data:
+        raise HTTPException(status_code=404, detail="audio nao encontrado")
+    try:
+        raw = base64.b64decode(data)
+    except Exception:
+        raise HTTPException(status_code=500, detail="audio invalido")
+    return Response(content=raw, media_type="audio/ogg")
 
 
 class MensagemRapidaRequest(BaseModel):

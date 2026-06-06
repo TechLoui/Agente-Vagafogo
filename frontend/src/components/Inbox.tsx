@@ -20,8 +20,8 @@ type Mensagem = {
   from: "client" | "bot" | "agent";
   text: string;
   ts: number;
-  mediaUrl?: string;
   mediaType?: string;
+  audioId?: string;
 };
 
 type Rapida = { id: string; titulo?: string; texto: string };
@@ -56,6 +56,37 @@ function Avatar({ name, photo, size = 40 }: { name: string; photo?: string | nul
       {inicial}
     </div>
   );
+}
+
+function AudioBubble({ jid, audioId }: { jid: string; audioId: string }) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [erro, setErro] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    let obj: string | null = null;
+    (async () => {
+      try {
+        const r = await authedFetch(`${apiUrl}/api/conversas/${encodeURIComponent(jid)}/audio/${encodeURIComponent(audioId)}`);
+        if (!r.ok) {
+          if (alive) setErro(true);
+          return;
+        }
+        const blob = await r.blob();
+        obj = URL.createObjectURL(blob);
+        if (alive) setUrl(obj);
+        else URL.revokeObjectURL(obj);
+      } catch {
+        if (alive) setErro(true);
+      }
+    })();
+    return () => {
+      alive = false;
+      if (obj) URL.revokeObjectURL(obj);
+    };
+  }, [jid, audioId]);
+  if (erro) return <span className="text-xs opacity-70">🎤 áudio indisponível</span>;
+  if (!url) return <span className="text-xs opacity-70">🎤 carregando…</span>;
+  return <audio controls src={url} className="max-w-full mt-1" />;
 }
 
 export default function Inbox() {
@@ -301,8 +332,8 @@ export default function Inbox() {
                     >
                       {m.from === "bot" && <span className="block text-[10px] font-semibold opacity-60 mb-0.5">🤖 Bot</span>}
                       {m.from === "agent" && <span className="block text-[10px] font-semibold opacity-70 mb-0.5">Atendente</span>}
-                      {m.mediaType === "audio" && m.mediaUrl ? (
-                        <audio controls src={m.mediaUrl} className="max-w-full mt-1" />
+                      {m.mediaType === "audio" && m.audioId ? (
+                        <AudioBubble jid={selecionada.jid} audioId={m.audioId} />
                       ) : (
                         m.text
                       )}

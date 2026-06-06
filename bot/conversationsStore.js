@@ -58,7 +58,17 @@ async function updateMeta(jid, fields = {}) {
   }
 }
 
-async function addMessage(jid, { from, text, name, mediaUrl, mediaType } = {}) {
+async function addAudio(jid, audioId, base64) {
+  const c = col();
+  if (!c) return;
+  try {
+    await c.doc(fixId(jid)).collection("audios").doc(fixId(audioId)).set({ data: base64, ts: Date.now() });
+  } catch (e) {
+    console.error("[conv] addAudio:", e?.message || e);
+  }
+}
+
+async function addMessage(jid, { from, text, name, mediaType, audioId } = {}) {
   const c = col();
   if (!c) return;
   const now = Date.now();
@@ -66,8 +76,8 @@ async function addMessage(jid, { from, text, name, mediaUrl, mediaType } = {}) {
   try {
     const ref = c.doc(fixId(jid));
     const doc = { from, text: clean, ts: now };
-    if (mediaUrl) doc.mediaUrl = mediaUrl;
     if (mediaType) doc.mediaType = mediaType;
+    if (audioId) doc.audioId = audioId;
     await ref.collection("mensagens").add(doc);
     const meta = {
       jid,
@@ -84,4 +94,4 @@ async function addMessage(jid, { from, text, name, mediaUrl, mediaType } = {}) {
   }
 }
 
-module.exports = { getConversation, setStatus, addMessage, updateMeta };
+module.exports = { getConversation, setStatus, addMessage, updateMeta, addAudio };
