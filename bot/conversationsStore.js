@@ -58,14 +58,17 @@ async function updateMeta(jid, fields = {}) {
   }
 }
 
-async function addMessage(jid, { from, text, name } = {}) {
+async function addMessage(jid, { from, text, name, mediaUrl, mediaType } = {}) {
   const c = col();
   if (!c) return;
   const now = Date.now();
   const clean = String(text == null ? "" : text);
   try {
     const ref = c.doc(fixId(jid));
-    await ref.collection("mensagens").add({ from, text: clean, ts: now });
+    const doc = { from, text: clean, ts: now };
+    if (mediaUrl) doc.mediaUrl = mediaUrl;
+    if (mediaType) doc.mediaType = mediaType;
+    await ref.collection("mensagens").add(doc);
     const meta = {
       jid,
       lastMessage: clean.replace(/\s+/g, " ").slice(0, 200),

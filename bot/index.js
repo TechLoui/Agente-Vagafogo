@@ -11,6 +11,7 @@ const {
   DisconnectReason,
   fetchLatestBaileysVersion,
   useMultiFileAuthState,
+  downloadMediaMessage,
 } = require("@whiskeysockets/baileys");
 const admin = require("firebase-admin");
 const { firebaseEnabled, useFirestoreAuthState, initFirebase } = require("./firebaseAuthState");
@@ -58,6 +59,7 @@ const ALLOW_GROUPS = envFlag("ALLOW_GROUPS", false);
 const ALLOW_FROM_ME = envFlag("ALLOW_FROM_ME", false);
 const AUTH_DIR = stripQuotes(process.env.AUTH_DIR || ".baileys_auth") || ".baileys_auth";
 const AUTH_COLLECTION = stripQuotes(process.env.AUTH_COLLECTION || "atom_whatsapp_auth") || "atom_whatsapp_auth";
+const STORAGE_BUCKET = stripQuotes(process.env.FIREBASE_STORAGE_BUCKET || "agente-vagafogo.firebasestorage.app");
 
 // Atendimento humano: controle 100% EXPLICITO pelo painel (botoes Assumir/Devolver),
 // gravado no status da conversa no Firestore. Sem pausa automatica por fromMe nem
@@ -216,6 +218,40 @@ async function maybeFetchPhoto(jid) {
     url = null; // sem foto ou privacidade
   }
   await conv.updateMeta(jid, { photo: url, photoAt: now });
+}
+
+// Numero de telefone real do contato. Para @lid (LinkedID) o JID NAO e o numero,
+// entao tentamos o campo de telefone que o Baileys anexa.
+function realPhone(jid, msg) {
+  if (jid && jid.endsWith("@s.whatsapp.net")) return jid.split("@")[0].split(":")[0];
+  const pn = msg?.key?.senderPn || msg?.key?.participantPn || msg?.key?.peerRecipientPn || null;
+  if (pn) return String(pn).split("@")[0].split(":")[0];
+  return null;
+}
+
+// Baixa um audio do cliente e sobe no Firebase Storage; retorna URL assinada (ou null).
+async function storeAudio(msg, jid, msgId) {
+  try {
+    if (!initFirebase()) return null;
+    const buffer = await downloadMediaMessage(
+      msg,
+      "buffer",
+      {},
+      { reuploadRequest: sock.updateMediaMessage }
+    );
+    const bucket = admin.storage().bucket(STORAGE_BUCKET);
+    const path = `audios/${String(jid).replace(/[/:]/g, "_")}/${msgId}.ogg`;
+    const file = bucket.file(path);
+    await file.save(buffer, { contentType: "audio/ogg; codecs=opus", resumable: false });
+    const [url] = await file.getSignedUrl({
+      action: "read",
+      expires: Date.now() + 7 * 24 * 3600 * 1000,
+    });
+    return url;
+  } catch (e) {
+    console.error("[audio] falha ao salvar:", e?.message || e);
+    return null;
+  }
 }
 
 // Registra na inbox quando um cliente tenta LIGAR (o bot nao atende chamadas).
@@ -409,12 +445,24 @@ async function handleIncomingMessage(msg) {
 
   // Foto de perfil do cliente (throttle interno) -> aparece como avatar na inbox.
   void maybeFetchPhoto(remoteJid);
+  // Numero real (corrige contatos @lid que mostravam um id, nao o telefone).
+  const phone = realPhone(remoteJid, msg);
+  if (phone) void conv.updateMeta(remoteJid, { phone });
 
   const text = getTextFromBaileysMessage(msg.message);
   if (!text) {
     // Audio/imagem/etc.: registra na inbox (na ordem certa) mas o bot nao responde midia.
     const media = describeMedia(msg.message);
-    if (media) await conv.addMessage(remoteJid, { from: "client", text: media, name: msg.pushName });
+    if (media) {
+      const m = unwrapMessageContent(msg.message);
+      let mediaUrl = null;
+      let mediaType = null;
+      if (m && m.audioMessage) {
+        mediaUrl = await storeAudio(msg, remoteJid, msgId);
+        if (mediaUrl) mediaType = "audio";
+      }
+      await conv.addMessage(remoteJid, { from: "client", text: media, name: msg.pushName, mediaUrl, mediaType });
+    }
     return;
   }
 

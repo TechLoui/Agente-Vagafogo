@@ -6,6 +6,7 @@ type Conversa = {
   id: string;
   jid: string;
   name?: string;
+  phone?: string;
   photo?: string | null;
   lastMessage?: string;
   lastMessageAt?: number;
@@ -19,14 +20,18 @@ type Mensagem = {
   from: "client" | "bot" | "agent";
   text: string;
   ts: number;
+  mediaUrl?: string;
+  mediaType?: string;
 };
 
 type Rapida = { id: string; titulo?: string; texto: string };
 
 const apiUrl = import.meta.env.VITE_API_URL || "http://localhost:8080";
 
-const numero = (jid: string) => (jid || "").split("@")[0].split(":")[0];
-const nomeConversa = (c: Conversa) => c.name || numero(c.jid) || "—";
+const soWhatsapp = (jid: string) => (jid || "").endsWith("@s.whatsapp.net");
+// Numero real: usa o telefone capturado; para contatos @lid (sem telefone) nao mostra o id interno.
+const numeroDe = (c: Conversa) => c.phone || (soWhatsapp(c.jid) ? (c.jid || "").split("@")[0].split(":")[0] : "");
+const nomeConversa = (c: Conversa) => c.name || numeroDe(c) || "Contato";
 const hora = (ts?: number) => (ts ? new Date(ts).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }) : "");
 
 function Avatar({ name, photo, size = 40 }: { name: string; photo?: string | null; size?: number }) {
@@ -60,6 +65,7 @@ export default function Inbox() {
   const [texto, setTexto] = useState("");
   const [enviando, setEnviando] = useState(false);
   const [erro, setErro] = useState("");
+  const [busca, setBusca] = useState("");
 
   const [rapidas, setRapidas] = useState<Rapida[]>([]);
   const [showRapidas, setShowRapidas] = useState(false);
@@ -68,6 +74,17 @@ export default function Inbox() {
 
   const threadRef = useRef<HTMLDivElement>(null);
   const selecionada = conversas.find((c) => c.jid === selJid) || null;
+  const podeEnviar = selecionada?.status === "human";
+
+  const q = busca.trim().toLowerCase();
+  const lista = q
+    ? conversas.filter(
+        (c) =>
+          nomeConversa(c).toLowerCase().includes(q) ||
+          numeroDe(c).includes(q) ||
+          (c.lastMessage || "").toLowerCase().includes(q)
+      )
+    : conversas;
 
   const carregarConversas = async () => {
     try {
@@ -135,7 +152,7 @@ export default function Inbox() {
 
   const enviar = async () => {
     const t = texto.trim();
-    if (!t || !selJid) return;
+    if (!t || !selJid || !podeEnviar) return;
     setEnviando(true);
     setErro("");
     try {
@@ -191,13 +208,22 @@ export default function Inbox() {
     <div className="flex w-full h-[640px] -m-1 rounded-2xl overflow-hidden border border-neutral-200">
       {/* Lista */}
       <aside className={`${selJid ? "hidden md:flex" : "flex"} flex-col w-full md:w-80 border-r border-neutral-200 bg-neutral-50`}>
-        <div className="px-4 py-3 border-b border-neutral-200">
-          <h3 className="font-bold text-neutral-900">Conversas</h3>
-          <p className="text-xs text-neutral-500">{conversas.length} no total</p>
+        <div className="px-3 py-3 border-b border-neutral-200 space-y-2">
+          <h3 className="font-bold text-neutral-900 px-1">Conversas</h3>
+          <input
+            value={busca}
+            onChange={(e) => setBusca(e.target.value)}
+            placeholder="Pesquisar nome, número ou mensagem..."
+            className="w-full text-sm border border-neutral-200 rounded-lg px-3 py-2 focus:border-neutral-900 focus:outline-none transition-colors"
+          />
         </div>
         <div className="flex-1 overflow-y-auto">
-          {conversas.length === 0 && <p className="text-neutral-400 text-sm text-center mt-8 px-4">Nenhuma conversa ainda.</p>}
-          {conversas.map((c) => {
+          {lista.length === 0 && (
+            <p className="text-neutral-400 text-sm text-center mt-8 px-4">
+              {q ? "Nenhuma conversa encontrada." : "Nenhuma conversa ainda."}
+            </p>
+          )}
+          {lista.map((c) => {
             const ativo = c.jid === selJid;
             const humano = c.status === "human";
             return (
@@ -246,7 +272,7 @@ export default function Inbox() {
               <Avatar name={nomeConversa(selecionada)} photo={selecionada.photo} size={38} />
               <div className="flex-1 min-w-0">
                 <div className="font-bold text-neutral-900 truncate">{nomeConversa(selecionada)}</div>
-                <div className="text-xs text-neutral-500">{numero(selecionada.jid)}</div>
+                <div className="text-xs text-neutral-500">{numeroDe(selecionada)}</div>
               </div>
               {selecionada.status === "human" ? (
                 <button onClick={() => mudarStatus("bot")} className="text-sm px-3 py-1.5 rounded-lg border-2 border-neutral-900 text-neutral-900 font-semibold hover:bg-neutral-900 hover:text-white transition-colors">
@@ -275,7 +301,11 @@ export default function Inbox() {
                     >
                       {m.from === "bot" && <span className="block text-[10px] font-semibold opacity-60 mb-0.5">🤖 Bot</span>}
                       {m.from === "agent" && <span className="block text-[10px] font-semibold opacity-70 mb-0.5">Atendente</span>}
-                      {m.text}
+                      {m.mediaType === "audio" && m.mediaUrl ? (
+                        <audio controls src={m.mediaUrl} className="max-w-full mt-1" />
+                      ) : (
+                        m.text
+                      )}
                       <span className="block text-[10px] opacity-50 mt-1 text-right">{hora(m.ts)}</span>
                     </div>
                   </div>
@@ -286,7 +316,7 @@ export default function Inbox() {
 
             <div className="p-3 border-t border-neutral-200 relative">
               {/* Popover de mensagens rápidas */}
-              {showRapidas && (
+              {showRapidas && podeEnviar && (
                 <div className="absolute bottom-full left-3 right-3 mb-2 bg-white border border-neutral-200 rounded-xl shadow-2xl p-3 max-h-72 overflow-y-auto z-10">
                   <p className="text-xs font-semibold text-neutral-700 mb-2">Mensagens rápidas</p>
                   {rapidas.length === 0 && <p className="text-xs text-neutral-400 mb-2">Nenhuma cadastrada ainda.</p>}
@@ -314,30 +344,49 @@ export default function Inbox() {
               )}
 
               {erro && <div className="text-xs text-neutral-500 mb-2">{erro}</div>}
-              <div className="flex gap-2">
-                <button
-                  onClick={() => setShowRapidas((v) => !v)}
-                  className={`px-3 rounded-xl border-2 transition-colors ${showRapidas ? "border-neutral-900 bg-neutral-900 text-white" : "border-neutral-200 text-neutral-600 hover:border-neutral-900"}`}
-                  title="Mensagens rápidas"
-                >
-                  <FaBolt size={14} />
-                </button>
-                <input
-                  value={texto}
-                  onChange={(e) => setTexto(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && enviar()}
-                  placeholder="Responder como atendente..."
-                  className="flex-1 border-2 border-neutral-200 rounded-xl px-4 py-2.5 text-neutral-900 placeholder-neutral-400 focus:border-neutral-900 focus:outline-none transition-colors"
-                />
-                <button
-                  onClick={enviar}
-                  disabled={enviando || !texto.trim()}
-                  className="px-5 rounded-xl bg-neutral-900 text-white font-semibold hover:bg-neutral-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
-                >
-                  <FaPaperPlane size={14} />
-                </button>
-              </div>
-              <p className="text-[11px] text-neutral-400 mt-1.5">Ao enviar, você assume a conversa (o bot para de responder este contato).</p>
+
+              {!podeEnviar ? (
+                <div className="flex items-center justify-between gap-3 bg-neutral-50 border border-neutral-200 rounded-xl px-4 py-3">
+                  <span className="text-sm text-neutral-600">
+                    O bot está atendendo. <strong className="text-neutral-900">Assuma</strong> para responder pelo site.
+                  </span>
+                  <button
+                    onClick={() => mudarStatus("human")}
+                    className="text-sm px-4 py-2 rounded-lg bg-neutral-900 text-white font-semibold hover:bg-neutral-700 transition-colors shrink-0"
+                  >
+                    Assumir
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div className="flex gap-2">
+                    <button
+                      onClick={() => setShowRapidas((v) => !v)}
+                      className={`px-3 rounded-xl border-2 transition-colors ${showRapidas ? "border-neutral-900 bg-neutral-900 text-white" : "border-neutral-200 text-neutral-600 hover:border-neutral-900"}`}
+                      title="Mensagens rápidas"
+                    >
+                      <FaBolt size={14} />
+                    </button>
+                    <input
+                      value={texto}
+                      onChange={(e) => setTexto(e.target.value)}
+                      onKeyDown={(e) => e.key === "Enter" && enviar()}
+                      placeholder="Responder como atendente..."
+                      className="flex-1 border-2 border-neutral-200 rounded-xl px-4 py-2.5 text-neutral-900 placeholder-neutral-400 focus:border-neutral-900 focus:outline-none transition-colors"
+                    />
+                    <button
+                      onClick={enviar}
+                      disabled={enviando || !texto.trim()}
+                      className="px-5 rounded-xl bg-neutral-900 text-white font-semibold hover:bg-neutral-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
+                    >
+                      <FaPaperPlane size={14} />
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-neutral-400 mt-1.5">
+                    Você assumiu esta conversa. Use <strong>Devolver ao bot</strong> (no topo) para voltar ao automático.
+                  </p>
+                </>
+              )}
             </div>
           </>
         )}
