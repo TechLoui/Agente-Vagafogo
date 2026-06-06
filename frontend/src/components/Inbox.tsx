@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { FaRobot, FaUser, FaArrowLeft, FaPaperPlane, FaBolt, FaTrash, FaPlus } from "react-icons/fa";
+import { authedFetch } from "../api";
 
 type Conversa = {
   id: string;
@@ -70,7 +71,7 @@ export default function Inbox() {
 
   const carregarConversas = async () => {
     try {
-      const r = await fetch(`${apiUrl}/api/conversas`);
+      const r = await authedFetch(`${apiUrl}/api/conversas`);
       const data = await r.json();
       setConversas(Array.isArray(data.conversas) ? data.conversas : []);
     } catch {
@@ -80,7 +81,7 @@ export default function Inbox() {
 
   const carregarMensagens = async (jid: string) => {
     try {
-      const r = await fetch(`${apiUrl}/api/conversas/${encodeURIComponent(jid)}/mensagens`);
+      const r = await authedFetch(`${apiUrl}/api/conversas/${encodeURIComponent(jid)}/mensagens`);
       const data = await r.json();
       setMensagens(Array.isArray(data.mensagens) ? data.mensagens : []);
     } catch {
@@ -90,7 +91,7 @@ export default function Inbox() {
 
   const carregarRapidas = async () => {
     try {
-      const r = await fetch(`${apiUrl}/api/mensagens-rapidas`);
+      const r = await authedFetch(`${apiUrl}/api/mensagens-rapidas`);
       const data = await r.json();
       setRapidas(Array.isArray(data.itens) ? data.itens : []);
     } catch {
@@ -108,7 +109,7 @@ export default function Inbox() {
   useEffect(() => {
     if (!selJid) return;
     carregarMensagens(selJid);
-    fetch(`${apiUrl}/api/conversas/${encodeURIComponent(selJid)}/lida`, { method: "POST" }).catch(() => {});
+    authedFetch(`${apiUrl}/api/conversas/${encodeURIComponent(selJid)}/lida`, { method: "POST" }).catch(() => {});
     const i = setInterval(() => carregarMensagens(selJid), 2500);
     return () => clearInterval(i);
     // eslint-disable-next-line
@@ -121,7 +122,7 @@ export default function Inbox() {
   const mudarStatus = async (status: "bot" | "human") => {
     if (!selJid) return;
     try {
-      await fetch(`${apiUrl}/api/conversas/${encodeURIComponent(selJid)}/status`, {
+      await authedFetch(`${apiUrl}/api/conversas/${encodeURIComponent(selJid)}/status`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status }),
@@ -138,7 +139,7 @@ export default function Inbox() {
     setEnviando(true);
     setErro("");
     try {
-      const r = await fetch(`${apiUrl}/api/conversas/${encodeURIComponent(selJid)}/enviar`, {
+      const r = await authedFetch(`${apiUrl}/api/conversas/${encodeURIComponent(selJid)}/enviar`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text: t }),
@@ -164,7 +165,7 @@ export default function Inbox() {
     const tx = novoTexto.trim();
     if (!tx) return;
     try {
-      await fetch(`${apiUrl}/api/mensagens-rapidas`, {
+      await authedFetch(`${apiUrl}/api/mensagens-rapidas`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ titulo: novoTitulo.trim(), texto: tx }),
@@ -179,7 +180,7 @@ export default function Inbox() {
 
   const deletarRapida = async (id: string) => {
     try {
-      await fetch(`${apiUrl}/api/mensagens-rapidas/${id}`, { method: "DELETE" });
+      await authedFetch(`${apiUrl}/api/mensagens-rapidas/${id}`, { method: "DELETE" });
       await carregarRapidas();
     } catch {
       /* ignora */

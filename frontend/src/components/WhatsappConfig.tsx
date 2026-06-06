@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { FaCheckCircle, FaQrcode, FaPlug, FaUnlink } from "react-icons/fa";
+import { authedFetch } from "../api";
 
 type Status = "loading" | "connected" | "disconnected" | "connecting";
 
@@ -16,7 +17,7 @@ export default function WhatsappConfig() {
     setStatus("loading");
     setQrCode(null);
     try {
-      const resp = await fetch(`${botApiUrl}/api/whatsapp/status`);
+      const resp = await authedFetch(`${botApiUrl}/api/whatsapp/status`);
       const data = await resp.json();
       setStatus(data.connected ? "connected" : "disconnected");
     } catch {
@@ -41,7 +42,7 @@ export default function WhatsappConfig() {
     // Polling para buscar QR code
     const fetchQrCode = async () => {
       try {
-        const resp = await fetch(`${botApiUrl}/api/whatsapp/qrcode`);
+        const resp = await authedFetch(`${botApiUrl}/api/whatsapp/qrcode`);
         if (!resp.ok) return false;
         const data = await resp.json();
         if (data?.qrCode) {
@@ -83,7 +84,7 @@ export default function WhatsappConfig() {
   const disconnect = async () => {
     setMsg("");
     setStatus("loading");
-    const resp = await fetch(`${botApiUrl}/api/whatsapp/logout`, { method: "POST" });
+    const resp = await authedFetch(`${botApiUrl}/api/whatsapp/logout`, { method: "POST" });
     if (resp.ok) {
       setMsg("Desconectado com sucesso.");
       setStatus("disconnected");

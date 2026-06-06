@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 import requests
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -46,6 +46,50 @@ MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "20"))  # user+assi
 
 # URL do servico do bot (para enviar mensagens pelo painel).
 BOT_URL = os.getenv("BOT_URL", "").rstrip("/")
+
+# ----- Autenticacao -----
+# Interruptor: quando "1", as rotas do painel exigem token do Firebase.
+# Padrao desligado para nao quebrar nada ate tudo estar configurado.
+REQUIRE_AUTH = (os.getenv("REQUIRE_AUTH", "") or "").strip().lower() in ("1", "true", "yes", "on")
+# Segredo compartilhado backend<->bot (para chamadas internas, ex.: /ask).
+INTERNAL_API_TOKEN = (os.getenv("INTERNAL_API_TOKEN", "") or "").strip()
+
+
+def _verify_firebase(authorization: Optional[str]) -> Optional[dict]:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        return None
+    token = authorization.split(" ", 1)[1].strip()
+    try:
+        firebase_store.init()  # garante app inicializado
+        from firebase_admin import auth as fb_auth
+        return fb_auth.verify_id_token(token)
+    except Exception:
+        return None
+
+
+def require_user(authorization: Optional[str] = Header(None)):
+    """Exige um ID token valido do Firebase (rotas do painel)."""
+    if not REQUIRE_AUTH:
+        return None
+    user = _verify_firebase(authorization)
+    if not user:
+        raise HTTPException(status_code=401, detail="Nao autenticado")
+    return user
+
+
+def require_user_or_service(
+    authorization: Optional[str] = Header(None),
+    x_internal_token: Optional[str] = Header(None),
+):
+    """Aceita token do Firebase (painel) OU o segredo interno (bot)."""
+    if not REQUIRE_AUTH:
+        return None
+    if INTERNAL_API_TOKEN and x_internal_token and x_internal_token == INTERNAL_API_TOKEN:
+        return {"service": True}
+    user = _verify_firebase(authorization)
+    if not user:
+        raise HTTPException(status_code=401, detail="Nao autenticado")
+    return user
 
 
 def load_prompt_from_disk() -> str:
@@ -213,7 +257,7 @@ def deepseek_balance() -> Dict[str, Any]:
     return info
 
 
-@app.get("/api/diag")
+@app.get("/api/diag", dependencies=[Depends(require_user)])
 def diag() -> Dict[str, Any]:
     return {
         "firebase": firebase_store.diagnostics(),
@@ -221,13 +265,13 @@ def diag() -> Dict[str, Any]:
     }
 
 
-@app.get("/api/prompt")
+@app.get("/api/prompt", dependencies=[Depends(require_user)])
 def get_prompt() -> Dict[str, str]:
     global prompt_in_memory
     return {"prompt": prompt_in_memory}
 
 
-@app.post("/api/prompt")
+@app.post("/api/prompt", dependencies=[Depends(require_user)])
 def set_prompt(req: PromptRequest) -> Dict[str, Any]:
     global prompt_in_memory
     prompt_in_memory = req.prompt.strip()
@@ -246,22 +290,22 @@ class EnviarRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=4096)
 
 
-@app.get("/api/conversas")
+@app.get("/api/conversas", dependencies=[Depends(require_user)])
 def api_conversas() -> Dict[str, Any]:
     return {"conversas": conversations.list_conversations()}
 
 
-@app.get("/api/conversas/{jid}/mensagens")
+@app.get("/api/conversas/{jid}/mensagens", dependencies=[Depends(require_user)])
 def api_mensagens(jid: str) -> Dict[str, Any]:
     return {"mensagens": conversations.get_messages(jid)}
 
 
-@app.post("/api/conversas/{jid}/status")
+@app.post("/api/conversas/{jid}/status", dependencies=[Depends(require_user)])
 def api_set_status(jid: str, req: StatusRequest) -> Dict[str, Any]:
     return {"ok": conversations.set_status(jid, req.status)}
 
 
-@app.post("/api/conversas/{jid}/lida")
+@app.post("/api/conversas/{jid}/lida", dependencies=[Depends(require_user)])
 def api_lida(jid: str) -> Dict[str, Any]:
     return {"ok": conversations.mark_read(jid)}
 
@@ -271,30 +315,32 @@ class MensagemRapidaRequest(BaseModel):
     texto: str = Field(..., min_length=1, max_length=4096)
 
 
-@app.get("/api/mensagens-rapidas")
+@app.get("/api/mensagens-rapidas", dependencies=[Depends(require_user)])
 def api_mr_listar() -> Dict[str, Any]:
     return {"itens": quick_replies.listar()}
 
 
-@app.post("/api/mensagens-rapidas")
+@app.post("/api/mensagens-rapidas", dependencies=[Depends(require_user)])
 def api_mr_criar(req: MensagemRapidaRequest) -> Dict[str, Any]:
     qid = quick_replies.criar(req.titulo, req.texto)
     return {"ok": bool(qid), "id": qid}
 
 
-@app.delete("/api/mensagens-rapidas/{qid}")
+@app.delete("/api/mensagens-rapidas/{qid}", dependencies=[Depends(require_user)])
 def api_mr_deletar(qid: str) -> Dict[str, Any]:
     return {"ok": quick_replies.deletar(qid)}
 
 
-@app.post("/api/conversas/{jid}/enviar")
+@app.post("/api/conversas/{jid}/enviar", dependencies=[Depends(require_user)])
 def api_enviar(jid: str, req: EnviarRequest) -> Dict[str, Any]:
     if not BOT_URL:
         raise HTTPException(status_code=500, detail="BOT_URL nao configurado no backend")
+    headers = {"X-Internal-Token": INTERNAL_API_TOKEN} if INTERNAL_API_TOKEN else {}
     try:
         r = requests.post(
             f"{BOT_URL}/api/whatsapp/send",
             json={"jid": jid, "text": req.text},
+            headers=headers,
             timeout=25,
         )
     except requests.RequestException as e:
@@ -306,7 +352,7 @@ def api_enviar(jid: str, req: EnviarRequest) -> Dict[str, Any]:
     return {"ok": True}
 
 
-@app.post("/ask", response_model=AskResponse)
+@app.post("/ask", response_model=AskResponse, dependencies=[Depends(require_user_or_service)])
 def ask(req: AskRequest) -> AskResponse:
     cleanup_sessions_if_needed()
 

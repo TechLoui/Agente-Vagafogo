@@ -12,7 +12,8 @@ const {
   fetchLatestBaileysVersion,
   useMultiFileAuthState,
 } = require("@whiskeysockets/baileys");
-const { firebaseEnabled, useFirestoreAuthState } = require("./firebaseAuthState");
+const admin = require("firebase-admin");
+const { firebaseEnabled, useFirestoreAuthState, initFirebase } = require("./firebaseAuthState");
 const conv = require("./conversationsStore");
 
 require("dotenv").config();
@@ -69,6 +70,34 @@ const BOT_ECHO_GRACE_MS = envNumber("BOT_ECHO_GRACE_MS", 8000);
 // antigas re-sincronizadas pelo WhatsApp (historico, ao reabrir o celular)
 // NAO devem disparar takeover em outros contatos.
 const TAKEOVER_FRESH_MS = envNumber("TAKEOVER_FRESH_SECONDS", 90) * 1000;
+
+// ----- Autenticacao das rotas do painel -----
+const REQUIRE_AUTH = envFlag("REQUIRE_AUTH", false);
+const INTERNAL_API_TOKEN = stripQuotes(process.env.INTERNAL_API_TOKEN || "");
+
+// Exige um ID token valido do Firebase (rotas do painel).
+async function requireUser(req, res, next) {
+  if (!REQUIRE_AUTH) return next();
+  try {
+    const h = req.headers.authorization || "";
+    if (!h.toLowerCase().startsWith("bearer ")) {
+      return res.status(401).json({ error: "Nao autenticado" });
+    }
+    initFirebase();
+    await admin.auth().verifyIdToken(h.slice(7).trim());
+    return next();
+  } catch {
+    return res.status(401).json({ error: "Token invalido" });
+  }
+}
+
+// Exige o segredo interno (chamadas vindas do backend, ex.: enviar mensagem).
+function requireService(req, res, next) {
+  if (!REQUIRE_AUTH) return next();
+  const t = req.headers["x-internal-token"];
+  if (INTERNAL_API_TOKEN && t === INTERNAL_API_TOKEN) return next();
+  return res.status(401).json({ error: "Nao autorizado" });
+}
 
 const axiosClient = axios.create({ timeout: BACKEND_TIMEOUT_MS });
 
@@ -416,10 +445,11 @@ async function handleIncomingMessage(msg) {
   }
 
   try {
-    const response = await axiosClient.post(`${BACKEND_URL}/ask`, {
-      pergunta: text,
-      session_id: `whatsapp_${remoteJid}`,
-    });
+    const response = await axiosClient.post(
+      `${BACKEND_URL}/ask`,
+      { pergunta: text, session_id: `whatsapp_${remoteJid}` },
+      INTERNAL_API_TOKEN ? { headers: { "X-Internal-Token": INTERNAL_API_TOKEN } } : undefined
+    );
 
     const reply = String(response?.data?.resposta || "").trim();
     if (!reply) {
@@ -643,7 +673,7 @@ app.get("/", (req, res) => {
   res.json({ ok: true, service: "bot", connected, ready, lastState, lastStateAt });
 });
 
-app.get("/api/whatsapp/status", (req, res) => {
+app.get("/api/whatsapp/status", requireUser, (req, res) => {
   res.json({
     connected,
     ready,
@@ -667,7 +697,7 @@ app.get("/api/whatsapp/status", (req, res) => {
 });
 
 // Enviar mensagem pelo site (atendente). Assume a conversa (status humano).
-app.post("/api/whatsapp/send", async (req, res) => {
+app.post("/api/whatsapp/send", requireService, async (req, res) => {
   try {
     const jid = stripQuotes((req.body && req.body.jid) || "");
     const text = String((req.body && req.body.text) || "").trim();
@@ -686,7 +716,7 @@ app.post("/api/whatsapp/send", async (req, res) => {
   }
 });
 
-app.get("/api/whatsapp/qrcode", async (req, res) => {
+app.get("/api/whatsapp/qrcode", requireUser, async (req, res) => {
   if (ready) {
     res.status(400).json({ message: "Ja conectado." });
     return;
@@ -702,7 +732,7 @@ app.get("/api/whatsapp/qrcode", async (req, res) => {
   res.status(202).json({ message: "Gerando QR code, aguarde..." });
 });
 
-app.post("/api/whatsapp/logout", async (req, res) => {
+app.post("/api/whatsapp/logout", requireUser, async (req, res) => {
   try {
     if (!sock) return res.status(500).json({ ok: false, error: "Socket not initialized" });
     await sock.logout();
@@ -715,7 +745,7 @@ app.post("/api/whatsapp/logout", async (req, res) => {
   }
 });
 
-app.post("/api/whatsapp/reset", async (req, res) => {
+app.post("/api/whatsapp/reset", requireUser, async (req, res) => {
   try {
     if (sock) {
       try {

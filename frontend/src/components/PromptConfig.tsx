@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { authedFetch } from "../api";
 
 export default function PromptConfig() {
   const [prompt, setPrompt] = useState("");
@@ -16,7 +17,7 @@ export default function PromptConfig() {
 
   // Carregar prompt atual
   useEffect(() => {
-    fetch(`${apiUrl}/api/prompt`)
+    authedFetch(`${apiUrl}/api/prompt`)
       .then(res => res.json())
       .then(data => {
         const p = decodeEscapes(data.prompt || "");
@@ -31,7 +32,7 @@ export default function PromptConfig() {
     setMsg("");
     setSaving(true);
     try {
-      const resp = await fetch(`${apiUrl}/api/prompt`, {
+      const resp = await authedFetch(`${apiUrl}/api/prompt`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ prompt: novoPrompt })

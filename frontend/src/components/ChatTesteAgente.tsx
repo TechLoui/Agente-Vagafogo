@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect } from "react";
+import { authedFetch } from "../api";
 
 type Mensagem = {
   autor: "user" | "bot";
@@ -30,7 +31,7 @@ export default function ChatTesteAgente() {
     setErro(null);
 
     try {
-      const res = await fetch(`${apiUrl}/ask`, {
+      const res = await authedFetch(`${apiUrl}/ask`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
