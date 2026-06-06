@@ -229,10 +229,10 @@ function realPhone(jid, msg) {
   return null;
 }
 
-// Baixa um audio do cliente e sobe no Firebase Storage; retorna URL assinada (ou null).
+// Baixa um audio e sobe no Firebase Storage; retorna { url, error }.
 async function storeAudio(msg, jid, msgId) {
   try {
-    if (!initFirebase()) return null;
+    if (!initFirebase()) return { url: null, error: "firebase-off" };
     const buffer = await downloadMediaMessage(
       msg,
       "buffer",
@@ -247,10 +247,11 @@ async function storeAudio(msg, jid, msgId) {
       action: "read",
       expires: Date.now() + 7 * 24 * 3600 * 1000,
     });
-    return url;
+    return { url, error: null };
   } catch (e) {
-    console.error("[audio] falha ao salvar:", e?.message || e);
-    return null;
+    const err = (e && e.message) || String(e);
+    console.error("[audio] falha ao salvar:", err);
+    return { url: null, error: err.slice(0, 140) };
   }
 }
 
@@ -433,8 +434,31 @@ async function handleIncomingMessage(msg) {
 
     // Resposta do atendente pelo proprio WhatsApp: registra na inbox, mas NAO pausa
     // o bot automaticamente. O controle de assumir/devolver e feito no painel.
-    const aText = getTextFromBaileysMessage(msg.message) || describeMedia(msg.message);
-    if (aText) await conv.addMessage(remoteJid, { from: "agent", text: aText, name: msg.pushName });
+    let aText = getTextFromBaileysMessage(msg.message);
+    let aMediaUrl = null;
+    let aMediaType = null;
+    if (!aText) {
+      const am = unwrapMessageContent(msg.message);
+      aText = describeMedia(msg.message);
+      if (am && am.audioMessage) {
+        const r = await storeAudio(msg, remoteJid, msgId);
+        if (r.url) {
+          aMediaUrl = r.url;
+          aMediaType = "audio";
+        } else if (r.error) {
+          aText = `${aText || "🎤 Mensagem de voz"} ⚠️ (${r.error})`;
+        }
+      }
+    }
+    if (aText || aMediaUrl) {
+      await conv.addMessage(remoteJid, {
+        from: "agent",
+        text: aText || "🎤 Mensagem de voz",
+        name: msg.pushName,
+        mediaUrl: aMediaUrl,
+        mediaType: aMediaType,
+      });
+    }
     return;
   }
 
@@ -457,11 +481,17 @@ async function handleIncomingMessage(msg) {
       const m = unwrapMessageContent(msg.message);
       let mediaUrl = null;
       let mediaType = null;
+      let label = media;
       if (m && m.audioMessage) {
-        mediaUrl = await storeAudio(msg, remoteJid, msgId);
-        if (mediaUrl) mediaType = "audio";
+        const r = await storeAudio(msg, remoteJid, msgId);
+        if (r.url) {
+          mediaUrl = r.url;
+          mediaType = "audio";
+        } else if (r.error) {
+          label = `${media} ⚠️ (${r.error})`;
+        }
       }
-      await conv.addMessage(remoteJid, { from: "client", text: media, name: msg.pushName, mediaUrl, mediaType });
+      await conv.addMessage(remoteJid, { from: "client", text: label, name: msg.pushName, mediaUrl, mediaType });
     }
     return;
   }
