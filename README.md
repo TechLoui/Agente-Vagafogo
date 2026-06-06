@@ -112,33 +112,26 @@ Variaveis especificas:
 Para conferir se ligou: o backend em `GET /` retorna `"firebase_enabled": true`,
 e o log do bot mostra `[WA] Auth state: Firestore collection ...`.
 
-## Atendimento humano (handover automatico)
+## Atendimento humano (caixa de entrada)
 
-Quando um **atendente responde manualmente** pelo numero do WhatsApp conectado
-(pelo celular ou WhatsApp Web do mesmo numero), o bot entende que o humano
-**assumiu o atendimento** e para de responder aquele contato.
+O atendimento e feito pela aba **Atendimentos** do painel (estilo Digisac):
 
-A pausa vale **somente para aquele contato** — os demais continuam sendo
-respondidos normalmente.
+- Toda conversa aparece em tempo real (cliente / bot / atendente).
+- Botao **Assumir**: o bot para de responder **somente aquela** conversa.
+- O atendente **responde pelo proprio site**.
+- Botao **Devolver ao bot**: volta para o automatico.
 
-Regra de retomada (so para o contato pausado):
-- O bot so volta a responder quando a conversa ficar **10 minutos sem nenhuma
-  mensagem dos dois lados** (cliente e atendente) **E** o **cliente** mandar uma
-  nova mensagem.
-- Mensagem do atendente **nunca** reativa o bot (so reinicia a contagem de
-  inatividade).
+O controle e **100% manual e explicito** (status `bot`/`human` por conversa no
+Firestore). **Nao ha mais pausa automatica** por deteccao de mensagem nem
+retomada por inatividade — essa logica automatica causava travamentos e foi
+removida. Responder pelo WhatsApp do celular registra a mensagem na inbox, mas
+**nao** pausa o bot (use o botao Assumir).
 
-Config (env do `bot/`):
+Para responder pelo site, o **backend** precisa saber a URL do bot:
 
 ```env
-HUMAN_TAKEOVER=1               # liga/desliga o recurso (1/0)
-HUMAN_TAKEOVER_IDLE_MINUTES=10 # janela de inatividade para o bot reassumir
-HANDOVER_COLLECTION=atom_handover  # colecao Firestore (opcional)
+BOT_URL=https://SEU-BOT.up.railway.app   # no servico do backend
 ```
-
-Com Firebase ligado, os contatos em atendimento humano ficam salvos no Firestore,
-entao a pausa **sobrevive a redeploys**. O estado atual aparece em
-`GET /api/whatsapp/status` no campo `humanTakeover`.
 
 > Observacao: o "assumir" e detectado automaticamente pela resposta manual do
 > atendente. Nao ha botao no painel — se quiser um controle manual (assumir/

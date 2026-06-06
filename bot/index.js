@@ -58,13 +58,9 @@ const ALLOW_FROM_ME = envFlag("ALLOW_FROM_ME", false);
 const AUTH_DIR = stripQuotes(process.env.AUTH_DIR || ".baileys_auth") || ".baileys_auth";
 const AUTH_COLLECTION = stripQuotes(process.env.AUTH_COLLECTION || "atom_whatsapp_auth") || "atom_whatsapp_auth";
 
-// Atendimento humano (handover): quando um atendente responde manualmente pelo
-// numero conectado, o bot para de responder aquele contato. So volta quando a
-// conversa ficar inativa (dos dois lados) pela janela abaixo E o cliente mandar
-// uma nova mensagem.
-const HUMAN_TAKEOVER = envFlag("HUMAN_TAKEOVER", true);
-const HUMAN_TAKEOVER_IDLE_MS =
-  Math.max(1, envNumber("HUMAN_TAKEOVER_IDLE_MINUTES", 10)) * 60 * 1000;
+// Atendimento humano: controle 100% EXPLICITO pelo painel (botoes Assumir/Devolver),
+// gravado no status da conversa no Firestore. Sem pausa automatica por fromMe nem
+// retomada por inatividade (essa logica automatica era a fonte dos travamentos).
 // Janela de seguranca: um fromMe que chega logo apos o bot enviar para o MESMO
 // contato e o eco da propria mensagem do bot (corrida de evento do Baileys),
 // nao um atendente humano. Evita o bot "assumir" as proprias respostas.
@@ -210,6 +206,23 @@ function msgAgeMs(msg) {
   return Date.now() - sec * 1000;
 }
 
+// Rotulo curto para mensagens sem texto (audio/imagem/etc.), para aparecerem na inbox.
+function describeMedia(message) {
+  const m = unwrapMessageContent(message);
+  if (!m) return null;
+  if (m.audioMessage) return m.audioMessage.ptt ? "🎤 Mensagem de voz" : "🎵 Áudio";
+  if (m.imageMessage) return "🖼️ Imagem";
+  if (m.videoMessage) return "🎬 Vídeo";
+  if (m.stickerMessage) return "🟡 Figurinha";
+  if (m.documentMessage) {
+    const fn = m.documentMessage.fileName ? `: ${m.documentMessage.fileName}` : "";
+    return `📎 Documento${fn}`;
+  }
+  if (m.locationMessage) return "📍 Localização";
+  if (m.contactMessage || m.contactsArrayMessage) return "👤 Contato";
+  return null;
+}
+
 // True quando a mensagem carrega conteudo real de usuario (texto/midia),
 // ignorando recibos, reacoes e mensagens de protocolo.
 function isRealUserMessage(message) {
@@ -307,11 +320,10 @@ async function handleIncomingMessage(msg) {
     if (!isRealUserMessage(msg.message)) return;
     if (seenMessageId(msgId)) return;
 
-    // Atendente respondeu manualmente pelo WhatsApp -> registra na inbox e assume SO este contato.
-    const aText = getTextFromBaileysMessage(msg.message);
+    // Resposta do atendente pelo proprio WhatsApp: registra na inbox, mas NAO pausa
+    // o bot automaticamente. O controle de assumir/devolver e feito no painel.
+    const aText = getTextFromBaileysMessage(msg.message) || describeMedia(msg.message);
     if (aText) await conv.addMessage(remoteJid, { from: "agent", text: aText, name: msg.pushName });
-    await conv.setStatus(remoteJid, "human", { lastActivityAt: Date.now() });
-    if (LOG_LIFECYCLE) console.log("[TAKEOVER] Atendente assumiu pelo WhatsApp:", remoteJid);
     return;
   }
 
@@ -321,7 +333,12 @@ async function handleIncomingMessage(msg) {
   }
 
   const text = getTextFromBaileysMessage(msg.message);
-  if (!text) return;
+  if (!text) {
+    // Audio/imagem/etc.: registra na inbox (na ordem certa) mas o bot nao responde midia.
+    const media = describeMedia(msg.message);
+    if (media) await conv.addMessage(remoteJid, { from: "client", text: media, name: msg.pushName });
+    return;
+  }
 
   if (LOG_INCOMING) {
     const preview = text.replace(/\s+/g, " ").slice(0, 160);
@@ -331,24 +348,15 @@ async function handleIncomingMessage(msg) {
   lastMessageAt = new Date().toISOString();
   lastMessageFrom = remoteJid;
 
-  // Registra a mensagem do cliente na inbox e decide pelo status da conversa.
+  // Registra a mensagem do cliente na inbox.
   const convo = await conv.getConversation(remoteJid);
   await conv.addMessage(remoteJid, { from: "client", text, name: msg.pushName });
 
-  const status = (convo && convo.status) || "bot";
-  if (status === "human") {
-    const now = Date.now();
-    const idle = now - ((convo && convo.lastActivityAt) || 0);
-    if (HUMAN_TAKEOVER && idle >= HUMAN_TAKEOVER_IDLE_MS) {
-      // Conversa ficou inativa pela janela -> bot reassume e responde.
-      await conv.setStatus(remoteJid, "bot", { lastActivityAt: now });
-      if (LOG_LIFECYCLE) console.log("[TAKEOVER] Bot reassumiu apos inatividade:", remoteJid);
-    } else {
-      // Em atendimento humano -> bot fica em silencio (so registra a mensagem).
-      await conv.setStatus(remoteJid, "human", { lastActivityAt: now });
-      if (LOG_LIFECYCLE) console.log("[PAUSED] Conversa em atendimento humano:", remoteJid);
-      return;
-    }
+  // Em atendimento humano (assumido no painel) -> bot nao responde este contato.
+  // (Sem mais pausa automatica nem retomada por inatividade: era o que travava.)
+  if (convo && convo.status === "human") {
+    if (LOG_LIFECYCLE) console.log("[PAUSED] Conversa em atendimento humano:", remoteJid);
+    return;
   }
 
   if (!BACKEND_URL) {
@@ -604,10 +612,7 @@ app.get("/api/whatsapp/status", (req, res) => {
     lastReplyTo,
     lastReplyPreview,
     lastReplyError,
-    humanTakeover: {
-      enabled: HUMAN_TAKEOVER,
-      idleMinutes: Math.round(HUMAN_TAKEOVER_IDLE_MS / 60000),
-    },
+    handover: { modo: "manual" },
   });
 });
 
