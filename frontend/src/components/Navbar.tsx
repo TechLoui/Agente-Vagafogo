@@ -1,7 +1,7 @@
 import { useState } from "react";
-import { FaUserCircle, FaWhatsapp, FaEdit, FaBars, FaComments, FaSignOutAlt } from "react-icons/fa";
+import { FaUserCircle, FaWhatsapp, FaEdit, FaBars, FaComments, FaHeadset, FaSignOutAlt } from "react-icons/fa";
 
-type TabKey = "whatsapp" | "prompt" | "agente";
+type TabKey = "atendimentos" | "whatsapp" | "prompt" | "agente";
 
 type Props = {
   onLogout: () => void;
@@ -14,6 +14,7 @@ export default function Navbar({ onLogout, tab, onTabChange }: Props) {
   const [menuMobile, setMenuMobile] = useState(false);
 
   const menus = [
+    { key: "atendimentos", label: "Atendimentos", icon: <FaHeadset />, description: "Caixa de entrada" },
     { key: "prompt", label: "Prompt do Assistente", icon: <FaEdit />, description: "Configurar comportamento" },
     { key: "whatsapp", label: "Configurar WhatsApp", icon: <FaWhatsapp />, description: "Integração WhatsApp" },
     { key: "agente", label: "Teste do Agente", icon: <FaComments />, description: "Testar conversas" },

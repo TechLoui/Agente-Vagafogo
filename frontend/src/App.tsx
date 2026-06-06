@@ -5,14 +5,15 @@ import Navbar from "./components/Navbar";
 import WhatsappConfig from "./components/WhatsappConfig";
 import PromptConfig from "./components/PromptConfig";
 import ChatTesteAgente from "./components/ChatTesteAgente";
+import Inbox from "./components/Inbox";
 import "./App.css";
 
 // TabKey para as abas disponíveis
-type TabKey = "whatsapp" | "prompt" | "agente";
+type TabKey = "atendimentos" | "whatsapp" | "prompt" | "agente";
 
 function App() {
   const [token, setToken] = useState(localStorage.getItem("token") || "");
-  const [tab, setTab] = useState<TabKey>("prompt");
+  const [tab, setTab] = useState<TabKey>("atendimentos");
 
   const handleLogin = (tk: string) => {
     setToken(tk);
@@ -30,6 +31,7 @@ function App() {
 
   const getTabTitle = () => {
     switch (tab) {
+      case "atendimentos": return "Atendimentos";
       case "whatsapp": return "Configurar WhatsApp";
       case "prompt": return "Prompt do Assistente";
       case "agente": return "Teste do Agente";
@@ -39,6 +41,7 @@ function App() {
 
   const getTabDescription = () => {
     switch (tab) {
+      case "atendimentos": return "Acompanhe as conversas e assuma o atendimento quando quiser";
       case "whatsapp": return "Conecte e gerencie a integração com o WhatsApp";
       case "prompt": return "Defina o comportamento e a personalidade do assistente";
       case "agente": return "Teste as conversas do seu chatbot";
@@ -65,6 +68,7 @@ function App() {
         {/* Container do conteúdo */}
         <div className="flex-1 animate-slide-up">
           <div className="bg-white rounded-3xl shadow-soft border border-neutral-200 p-6 md:p-8 min-h-[600px] transition-all duration-300">
+            {tab === "atendimentos" && <Inbox />}
             {tab === "whatsapp" && <WhatsappConfig />}
             {tab === "prompt" && <PromptConfig />}
             {tab === "agente" && <ChatTesteAgente />}

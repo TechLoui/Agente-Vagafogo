@@ -14,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 import firebase_store
+import conversations
 
 load_dotenv()
 
@@ -41,6 +42,9 @@ DEEPSEEK_TEMPERATURE = float(os.getenv("DEEPSEEK_TEMPERATURE", "0.7"))
 
 SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_SECONDS", "7200"))  # 2h
 MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "20"))  # user+assistant
+
+# URL do servico do bot (para enviar mensagens pelo painel).
+BOT_URL = os.getenv("BOT_URL", "").rstrip("/")
 
 
 def load_prompt_from_disk() -> str:
@@ -229,6 +233,55 @@ def set_prompt(req: PromptRequest) -> Dict[str, Any]:
     persist_prompt(prompt_in_memory)
     sessions.clear()
     return {"ok": True, "saved_length": len(prompt_in_memory)}
+
+
+# ----- Caixa de entrada (atendimentos) -----
+
+class StatusRequest(BaseModel):
+    status: str = Field(..., pattern="^(bot|human)$")
+
+
+class EnviarRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=4096)
+
+
+@app.get("/api/conversas")
+def api_conversas() -> Dict[str, Any]:
+    return {"conversas": conversations.list_conversations()}
+
+
+@app.get("/api/conversas/{jid}/mensagens")
+def api_mensagens(jid: str) -> Dict[str, Any]:
+    return {"mensagens": conversations.get_messages(jid)}
+
+
+@app.post("/api/conversas/{jid}/status")
+def api_set_status(jid: str, req: StatusRequest) -> Dict[str, Any]:
+    return {"ok": conversations.set_status(jid, req.status)}
+
+
+@app.post("/api/conversas/{jid}/lida")
+def api_lida(jid: str) -> Dict[str, Any]:
+    return {"ok": conversations.mark_read(jid)}
+
+
+@app.post("/api/conversas/{jid}/enviar")
+def api_enviar(jid: str, req: EnviarRequest) -> Dict[str, Any]:
+    if not BOT_URL:
+        raise HTTPException(status_code=500, detail="BOT_URL nao configurado no backend")
+    try:
+        r = requests.post(
+            f"{BOT_URL}/api/whatsapp/send",
+            json={"jid": jid, "text": req.text},
+            timeout=25,
+        )
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"Falha ao falar com o bot: {e}") from e
+    if r.status_code != 200:
+        raise HTTPException(status_code=502, detail=f"Bot HTTP {r.status_code}: {r.text[:300]}")
+    # Marca como lida ja que o atendente esta respondendo.
+    conversations.mark_read(jid)
+    return {"ok": True}
 
 
 @app.post("/ask", response_model=AskResponse)

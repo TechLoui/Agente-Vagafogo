@@ -13,7 +13,7 @@ const {
   useMultiFileAuthState,
 } = require("@whiskeysockets/baileys");
 const { firebaseEnabled, useFirestoreAuthState } = require("./firebaseAuthState");
-const handover = require("./handoverStore");
+const conv = require("./conversationsStore");
 
 require("dotenv").config();
 
@@ -289,39 +289,30 @@ async function handleIncomingMessage(msg) {
   }
 
   if (fromMe) {
-    if (HUMAN_TAKEOVER) {
-      const c = getContact(remoteJid);
-      // 1) Mensagem que NOS enviamos (id conhecido) -> eco do proprio bot, nao takeover.
-      if (botSentIds.has(msgId)) {
-        c.lastActivityAt = Date.now();
-        return;
-      }
-      // 2) fromMe logo apos o bot enviar para o mesmo contato -> eco (corrida de evento), nao takeover.
-      if (c.lastBotSendAt && Date.now() - c.lastBotSendAt < BOT_ECHO_GRACE_MS) {
-        c.lastActivityAt = Date.now();
-        return;
-      }
-      // 3) fromMe antiga (re-sincronizada pelo WhatsApp) -> nao e atendente ao vivo. Ignora.
-      if (msgAgeMs(msg) > TAKEOVER_FRESH_MS) {
-        if (LOG_IGNORED) console.log("[IGNORED]", { reason: "fromMe_resync", from: remoteJid, id: msgId });
-        return;
-      }
-      // 4) Recibos/reacoes/protocolo nao contam como atendimento humano.
-      if (!isRealUserMessage(msg.message)) return;
+    const c = getContact(remoteJid);
+    // 1) Mensagem que NOS enviamos (id conhecido) -> eco do proprio bot/envio pelo site.
+    if (botSentIds.has(msgId)) {
+      c.lastBotSendAt = Date.now();
+      return;
+    }
+    // 2) fromMe logo apos o bot enviar para o mesmo contato -> eco (corrida de evento).
+    if (c.lastBotSendAt && Date.now() - c.lastBotSendAt < BOT_ECHO_GRACE_MS) {
+      return;
+    }
+    // 3) fromMe antiga (re-sincronizada pelo WhatsApp) -> nao e atendente ao vivo. Ignora.
+    if (msgAgeMs(msg) > TAKEOVER_FRESH_MS) {
+      if (LOG_IGNORED) console.log("[IGNORED]", { reason: "fromMe_resync", from: remoteJid, id: msgId });
+      return;
+    }
+    if (!isRealUserMessage(msg.message)) return;
+    if (seenMessageId(msgId)) return;
 
-      // 5) Atendente respondeu manualmente pelo numero conectado -> assume SO este contato.
-      c.lastActivityAt = Date.now();
-      if (!c.paused) {
-        c.paused = true;
-        if (LOG_LIFECYCLE) console.log("[TAKEOVER] Atendente assumiu o contato:", remoteJid);
-      }
-      void handover.save(remoteJid, c);
-      return;
-    }
-    if (!ALLOW_FROM_ME) {
-      if (LOG_IGNORED) console.log("[IGNORED]", { reason: "from_me", from: remoteJid, id: msgId });
-      return;
-    }
+    // Atendente respondeu manualmente pelo WhatsApp -> registra na inbox e assume SO este contato.
+    const aText = getTextFromBaileysMessage(msg.message);
+    if (aText) await conv.addMessage(remoteJid, { from: "agent", text: aText, name: msg.pushName });
+    await conv.setStatus(remoteJid, "human", { lastActivityAt: Date.now() });
+    if (LOG_LIFECYCLE) console.log("[TAKEOVER] Atendente assumiu pelo WhatsApp:", remoteJid);
+    return;
   }
 
   if (seenMessageId(msgId)) {
@@ -340,27 +331,23 @@ async function handleIncomingMessage(msg) {
   lastMessageAt = new Date().toISOString();
   lastMessageFrom = remoteJid;
 
-  // ----- Atendimento humano: respeita a pausa do contato -----
-  if (HUMAN_TAKEOVER) {
-    const c = getContact(remoteJid);
+  // Registra a mensagem do cliente na inbox e decide pelo status da conversa.
+  const convo = await conv.getConversation(remoteJid);
+  await conv.addMessage(remoteJid, { from: "client", text, name: msg.pushName });
+
+  const status = (convo && convo.status) || "bot";
+  if (status === "human") {
     const now = Date.now();
-    if (c.paused) {
-      const idleMs = now - (c.lastActivityAt || 0);
-      if (idleMs >= HUMAN_TAKEOVER_IDLE_MS) {
-        // 30+ min sem mensagem dos dois lados e o cliente voltou -> bot reassume.
-        c.paused = false;
-        c.lastActivityAt = now;
-        if (LOG_LIFECYCLE) console.log("[TAKEOVER] Bot reassumiu apos inatividade:", remoteJid);
-        void handover.remove(remoteJid);
-      } else {
-        // Atendente ainda no atendimento -> bot permanece em silencio.
-        c.lastActivityAt = now;
-        if (LOG_LIFECYCLE) console.log("[PAUSED] Atendimento humano ativo, bot em silencio:", remoteJid);
-        void handover.save(remoteJid, c);
-        return;
-      }
+    const idle = now - ((convo && convo.lastActivityAt) || 0);
+    if (HUMAN_TAKEOVER && idle >= HUMAN_TAKEOVER_IDLE_MS) {
+      // Conversa ficou inativa pela janela -> bot reassume e responde.
+      await conv.setStatus(remoteJid, "bot", { lastActivityAt: now });
+      if (LOG_LIFECYCLE) console.log("[TAKEOVER] Bot reassumiu apos inatividade:", remoteJid);
     } else {
-      c.lastActivityAt = now;
+      // Em atendimento humano -> bot fica em silencio (so registra a mensagem).
+      await conv.setStatus(remoteJid, "human", { lastActivityAt: now });
+      if (LOG_LIFECYCLE) console.log("[PAUSED] Conversa em atendimento humano:", remoteJid);
+      return;
     }
   }
 
@@ -385,6 +372,8 @@ async function handleIncomingMessage(msg) {
 
     lastError = null;
     await safeSendText(remoteJid, reply);
+    await conv.addMessage(remoteJid, { from: "bot", text: reply });
+    await conv.setStatus(remoteJid, "bot", { lastActivityAt: Date.now() });
   } catch (err) {
     lastError =
       err?.response?.data?.detail ||
@@ -618,11 +607,28 @@ app.get("/api/whatsapp/status", (req, res) => {
     humanTakeover: {
       enabled: HUMAN_TAKEOVER,
       idleMinutes: Math.round(HUMAN_TAKEOVER_IDLE_MS / 60000),
-      paused: [...contacts.entries()]
-        .filter(([, c]) => c.paused)
-        .map(([jid, c]) => ({ jid, lastActivityAt: c.lastActivityAt })),
     },
   });
+});
+
+// Enviar mensagem pelo site (atendente). Assume a conversa (status humano).
+app.post("/api/whatsapp/send", async (req, res) => {
+  try {
+    const jid = stripQuotes((req.body && req.body.jid) || "");
+    const text = String((req.body && req.body.text) || "").trim();
+    if (!jid || !text) {
+      return res.status(400).json({ ok: false, error: "jid e text sao obrigatorios" });
+    }
+    if (!sock || !ready) {
+      return res.status(409).json({ ok: false, error: "WhatsApp nao conectado" });
+    }
+    await safeSendText(jid, text);
+    await conv.addMessage(jid, { from: "agent", text });
+    await conv.setStatus(jid, "human", { lastActivityAt: Date.now() });
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e?.message || String(e) });
+  }
 });
 
 app.get("/api/whatsapp/qrcode", async (req, res) => {
@@ -685,26 +691,7 @@ process.on("uncaughtException", (err) => {
   console.error("[BOT] UncaughtException:", msg);
 });
 
-async function restoreHandoverState() {
-  if (!HUMAN_TAKEOVER) return;
-  try {
-    const saved = await handover.loadAll();
-    for (const s of saved) {
-      contacts.set(s.jid, {
-        paused: !!s.paused,
-        lastActivityAt: s.lastActivityAt || 0,
-      });
-    }
-    if (saved.length && LOG_LIFECYCLE) {
-      console.log(`[TAKEOVER] Restaurados ${saved.length} contato(s) em atendimento humano.`);
-    }
-  } catch (e) {
-    console.error("[TAKEOVER] Falha ao restaurar estado:", e?.message || e);
-  }
-}
-
-app.listen(PORT, async () => {
+app.listen(PORT, () => {
   console.log(`[BOT] HTTP listening on :${PORT}`);
-  await restoreHandoverState();
   void startWhatsApp();
 });
