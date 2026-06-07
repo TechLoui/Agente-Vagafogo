@@ -230,7 +230,7 @@ function realPhone(jid, msg) {
 
 // Baixa o audio e guarda no Firestore (base64), num doc separado por mensagem.
 // Nao depende do Firebase Storage. Retorna { ok, error }.
-const AUDIO_MAX_RAW = 700 * 1024; // ~933KB em base64, abaixo do limite de 1MB do Firestore
+const AUDIO_MAX_RAW = 16 * 1024 * 1024; // 16MB (limite de midia do WhatsApp); guardado em pedacos
 async function storeAudio(msg, jid, msgId) {
   try {
     if (!initFirebase()) return { ok: false, error: "firebase-off" };

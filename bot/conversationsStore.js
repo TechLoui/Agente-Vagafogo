@@ -58,11 +58,23 @@ async function updateMeta(jid, fields = {}) {
   }
 }
 
+// Guarda o audio em pedaços (cada doc do Firestore tem teto de 1MB), para
+// suportar audios grandes. Doc "meta" guarda a contagem; os pedaços vao na
+// subcolecao "chunks".
+const AUDIO_CHUNK = 900000; // chars de base64 por documento (~900KB)
 async function addAudio(jid, audioId, base64) {
   const c = col();
   if (!c) return;
   try {
-    await c.doc(fixId(jid)).collection("audios").doc(fixId(audioId)).set({ data: base64, ts: Date.now() });
+    const ref = c.doc(fixId(jid)).collection("audios").doc(fixId(audioId));
+    const total = Math.max(1, Math.ceil(base64.length / AUDIO_CHUNK));
+    const writes = [];
+    for (let i = 0; i < total; i++) {
+      const part = base64.slice(i * AUDIO_CHUNK, (i + 1) * AUDIO_CHUNK);
+      writes.push(ref.collection("chunks").doc(String(i)).set({ data: part }));
+    }
+    await Promise.all(writes);
+    await ref.set({ count: total, ts: Date.now() });
   } catch (e) {
     console.error("[conv] addAudio:", e?.message || e);
   }

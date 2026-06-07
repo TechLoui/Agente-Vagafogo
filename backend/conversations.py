@@ -83,15 +83,26 @@ def set_status(jid: str, status: str) -> bool:
 
 
 def get_audio(jid: str, audio_id: str):
-    """Retorna o base64 do audio guardado, ou None."""
+    """Retorna o base64 do audio (remontando os pedaços), ou None."""
     c = _col()
     if c is None:
         return None
     try:
-        snap = c.document(_fix_id(jid)).collection("audios").document(_fix_id(audio_id)).get()
-        if snap.exists:
-            return (snap.to_dict() or {}).get("data")
-        return None
+        ref = c.document(_fix_id(jid)).collection("audios").document(_fix_id(audio_id))
+        meta = ref.get()
+        if not meta.exists:
+            return None
+        data = meta.to_dict() or {}
+        count = data.get("count")
+        if not count:
+            # Compatibilidade: formato antigo (campo unico "data").
+            return data.get("data")
+        parts = []
+        for i in range(int(count)):
+            ch = ref.collection("chunks").document(str(i)).get()
+            if ch.exists:
+                parts.append((ch.to_dict() or {}).get("data", ""))
+        return "".join(parts) if parts else None
     except Exception as e:
         print(f"[conv] get_audio failed: {e}")
         return None
