@@ -104,6 +104,7 @@ export default function Inbox() {
   const [novoTexto, setNovoTexto] = useState("");
 
   const threadRef = useRef<HTMLDivElement>(null);
+  const lastTsRef = useRef(0); // cursor da ultima mensagem carregada (para buscar so as novas)
   const selecionada = conversas.find((c) => c.jid === selJid) || null;
   const podeEnviar = selecionada?.status === "human";
 
@@ -127,11 +128,22 @@ export default function Inbox() {
     }
   };
 
-  const carregarMensagens = async (jid: string) => {
+  // reset=true: carga inicial (substitui). reset=false: busca so as novas (incremental).
+  const carregarMensagens = async (jid: string, reset = false) => {
     try {
-      const r = await authedFetch(`${apiUrl}/api/conversas/${encodeURIComponent(jid)}/mensagens`);
+      const after = reset ? 0 : lastTsRef.current;
+      const r = await authedFetch(`${apiUrl}/api/conversas/${encodeURIComponent(jid)}/mensagens?after=${after}`);
       const data = await r.json();
-      setMensagens(Array.isArray(data.mensagens) ? data.mensagens : []);
+      const novas: Mensagem[] = Array.isArray(data.mensagens) ? data.mensagens : [];
+      if (novas.length) {
+        lastTsRef.current = novas.reduce((m, x) => Math.max(m, x.ts || 0), lastTsRef.current);
+      }
+      setMensagens((prev) => {
+        const base = reset ? [] : prev;
+        if (!novas.length) return base;
+        const ids = new Set(base.map((m) => m.id));
+        return [...base, ...novas.filter((m) => !ids.has(m.id))];
+      });
     } catch {
       /* ignora */
     }
@@ -156,9 +168,11 @@ export default function Inbox() {
 
   useEffect(() => {
     if (!selJid) return;
-    carregarMensagens(selJid);
+    lastTsRef.current = 0; // troca de conversa -> recomeca o cursor
+    setMensagens([]);
+    carregarMensagens(selJid, true);
     authedFetch(`${apiUrl}/api/conversas/${encodeURIComponent(selJid)}/lida`, { method: "POST" }).catch(() => {});
-    const i = setInterval(() => carregarMensagens(selJid), 2500);
+    const i = setInterval(() => carregarMensagens(selJid, false), 3000);
     return () => clearInterval(i);
     // eslint-disable-next-line
   }, [selJid]);

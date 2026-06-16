@@ -59,6 +59,10 @@ const ALLOW_GROUPS = envFlag("ALLOW_GROUPS", false);
 const ALLOW_FROM_ME = envFlag("ALLOW_FROM_ME", false);
 const AUTH_DIR = stripQuotes(process.env.AUTH_DIR || ".baileys_auth") || ".baileys_auth";
 const AUTH_COLLECTION = stripQuotes(process.env.AUTH_COLLECTION || "atom_whatsapp_auth") || "atom_whatsapp_auth";
+// Quando 1: guarda a sessao do WhatsApp em DISCO (AUTH_DIR, idealmente um volume
+// do Railway) em vez do Firestore. Para de escrever no Firestore a cada mensagem
+// e deixa o bot conectar mesmo se o Firestore estiver indisponivel.
+const AUTH_ON_DISK = envFlag("AUTH_ON_DISK", false);
 
 // Atendimento humano: controle 100% EXPLICITO pelo painel (botoes Assumir/Devolver),
 // gravado no status da conversa no Firestore. Sem pausa automatica por fromMe nem
@@ -635,7 +639,7 @@ async function startWhatsApp() {
       const authPath = path.resolve(AUTH_DIR);
       let state;
       let saveCreds;
-      if (firebaseEnabled()) {
+      if (!AUTH_ON_DISK && firebaseEnabled()) {
         const fbAuth = await useFirestoreAuthState(AUTH_COLLECTION);
         state = fbAuth.state;
         saveCreds = fbAuth.saveCreds;

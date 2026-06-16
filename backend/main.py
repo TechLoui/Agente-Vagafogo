@@ -111,19 +111,17 @@ def save_prompt_to_disk(prompt: str) -> None:
 
 
 def load_prompt() -> str:
-    """Prefer Firestore (survives redeploys); fall back to local disk.
+    """Prefere o Firestore (sobrevive a redeploy); cai no disco como ultimo recurso.
 
-    On first run with Firebase enabled but no stored prompt yet, seed Firestore
-    with whatever is on disk so both stay in sync.
+    IMPORTANTE: NUNCA grava o disco de volta no Firestore. Se a leitura do
+    Firestore falhar (ex.: 429) ou vier vazia, usamos o disco apenas em memoria,
+    sem sobrescrever o prompt salvo no banco. So o salvamento explicito no painel
+    (persist_prompt) grava no Firestore.
     """
     remote = firebase_store.get_prompt()
     if remote is not None:
         return remote
-
-    disk_value = load_prompt_from_disk()
-    if firebase_store.enabled():
-        firebase_store.set_prompt(disk_value)
-    return disk_value
+    return load_prompt_from_disk()
 
 
 def persist_prompt(prompt: str) -> None:
@@ -297,8 +295,8 @@ def api_conversas() -> Dict[str, Any]:
 
 
 @app.get("/api/conversas/{jid}/mensagens", dependencies=[Depends(require_user)])
-def api_mensagens(jid: str) -> Dict[str, Any]:
-    return {"mensagens": conversations.get_messages(jid)}
+def api_mensagens(jid: str, after: int = 0) -> Dict[str, Any]:
+    return {"mensagens": conversations.get_messages(jid, after=after)}
 
 
 @app.post("/api/conversas/{jid}/status", dependencies=[Depends(require_user)])
