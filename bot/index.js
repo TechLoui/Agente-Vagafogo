@@ -59,9 +59,6 @@ const ALLOW_GROUPS = envFlag("ALLOW_GROUPS", false);
 const ALLOW_FROM_ME = envFlag("ALLOW_FROM_ME", false);
 const AUTH_DIR = stripQuotes(process.env.AUTH_DIR || ".baileys_auth") || ".baileys_auth";
 const AUTH_COLLECTION = stripQuotes(process.env.AUTH_COLLECTION || "atom_whatsapp_auth") || "atom_whatsapp_auth";
-// Quando ligado, o bot SO responde contatos salvos na agenda; os nao salvos vao
-// direto para a central de atendimento (status humano). Padrao desligado.
-const BOT_ONLY_SAVED = envFlag("BOT_ONLY_SAVED", false);
 
 // Atendimento humano: controle 100% EXPLICITO pelo painel (botoes Assumir/Devolver),
 // gravado no status da conversa no Firestore. Sem pausa automatica por fromMe nem
@@ -220,22 +217,6 @@ async function maybeFetchPhoto(jid) {
     url = null; // sem foto ou privacidade
   }
   await conv.updateMeta(jid, { photo: url, photoAt: now });
-}
-
-// Telefones salvos na agenda do numero conectado (vindos da sincronizacao do WhatsApp).
-const savedNumbers = new Set();
-function ingestContacts(list) {
-  try {
-    for (const ct of list || []) {
-      // "name" = nome salvo na agenda. "notify"/"verifiedName" NAO contam como salvo.
-      if (ct && ct.id && ct.name) {
-        const num = String(ct.id).split("@")[0].split(":")[0];
-        if (num) savedNumbers.add(num);
-      }
-    }
-  } catch {
-    /* ignora */
-  }
 }
 
 // Numero de telefone real do contato. Para @lid (LinkedID) o JID NAO e o numero,
@@ -488,17 +469,10 @@ async function handleIncomingMessage(msg) {
   const phone = realPhone(remoteJid, msg);
   if (phone) void conv.updateMeta(remoteJid, { phone });
 
-  // Estado da conversa + roteamento de contato NAO salvo para a central (humano).
+  // O bot responde TODOS os contatos (salvos ou nao). So para de responder uma
+  // conversa quando um humano assume o atendimento (status "human") pelo painel.
   const convo = await conv.getConversation(remoteJid);
-  let humano = !!(convo && convo.status === "human");
-  if (BOT_ONLY_SAVED && !convo && savedNumbers.size > 0) {
-    const saved = phone && savedNumbers.has(phone);
-    if (!saved) {
-      humano = true;
-      await conv.setStatus(remoteJid, "human");
-      if (LOG_LIFECYCLE) console.log("[ROTEAMENTO] Contato nao salvo -> central de atendimento:", remoteJid);
-    }
-  }
+  const humano = !!(convo && convo.status === "human");
 
   const text = getTextFromBaileysMessage(msg.message);
   if (!text) {
@@ -720,10 +694,6 @@ async function startWhatsApp() {
       sock.ev.on("creds.update", saveCreds);
       sock.ev.on("connection.update", (u) => void onConnectionUpdate(u));
       sock.ev.on("call", (calls) => void handleCall(calls));
-      // Sincronizacao de contatos salvos (para o roteamento de nao salvos).
-      sock.ev.on("contacts.upsert", (c) => ingestContacts(c));
-      sock.ev.on("contacts.set", (c) => ingestContacts((c && c.contacts) || c));
-      sock.ev.on("messaging-history.set", (h) => ingestContacts(h && h.contacts));
 
       sock.ev.on("messages.upsert", async (upsert) => {
         if (!upsert?.messages?.length) return;
