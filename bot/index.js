@@ -59,6 +59,9 @@ const ALLOW_GROUPS = envFlag("ALLOW_GROUPS", false);
 const ALLOW_FROM_ME = envFlag("ALLOW_FROM_ME", false);
 const AUTH_DIR = stripQuotes(process.env.AUTH_DIR || ".baileys_auth") || ".baileys_auth";
 const AUTH_COLLECTION = stripQuotes(process.env.AUTH_COLLECTION || "atom_whatsapp_auth") || "atom_whatsapp_auth";
+// Quando ligado, o bot SO responde contatos salvos na agenda; os nao salvos vao
+// direto para a central de atendimento (status humano). Padrao desligado.
+const BOT_ONLY_SAVED = envFlag("BOT_ONLY_SAVED", false);
 
 // Atendimento humano: controle 100% EXPLICITO pelo painel (botoes Assumir/Devolver),
 // gravado no status da conversa no Firestore. Sem pausa automatica por fromMe nem
@@ -219,6 +222,22 @@ async function maybeFetchPhoto(jid) {
   await conv.updateMeta(jid, { photo: url, photoAt: now });
 }
 
+// Telefones salvos na agenda do numero conectado (vindos da sincronizacao do WhatsApp).
+const savedNumbers = new Set();
+function ingestContacts(list) {
+  try {
+    for (const ct of list || []) {
+      // "name" = nome salvo na agenda. "notify"/"verifiedName" NAO contam como salvo.
+      if (ct && ct.id && ct.name) {
+        const num = String(ct.id).split("@")[0].split(":")[0];
+        if (num) savedNumbers.add(num);
+      }
+    }
+  } catch {
+    /* ignora */
+  }
+}
+
 // Numero de telefone real do contato. Para @lid (LinkedID) o JID NAO e o numero,
 // entao tentamos o campo de telefone que o Baileys anexa.
 function realPhone(jid, msg) {
@@ -262,7 +281,7 @@ async function handleCall(calls) {
       if (seenCallId(call.id)) continue;
       const label = call.isVideo ? "📞 Chamada de vídeo recebida" : "📞 Ligação recebida";
       if (LOG_LIFECYCLE) console.log("[CALL]", { from: jid, video: !!call.isVideo, id: call.id });
-      await conv.addMessage(jid, { from: "client", text: label });
+      await conv.addMessage(jid, { from: "client", text: label, incUnread: true });
     }
   } catch (e) {
     console.error("[CALL] erro:", e?.message || e);
@@ -469,9 +488,22 @@ async function handleIncomingMessage(msg) {
   const phone = realPhone(remoteJid, msg);
   if (phone) void conv.updateMeta(remoteJid, { phone });
 
+  // Estado da conversa + roteamento de contato NAO salvo para a central (humano).
+  const convo = await conv.getConversation(remoteJid);
+  let humano = !!(convo && convo.status === "human");
+  if (BOT_ONLY_SAVED && !convo && savedNumbers.size > 0) {
+    const saved = phone && savedNumbers.has(phone);
+    if (!saved) {
+      humano = true;
+      await conv.setStatus(remoteJid, "human");
+      if (LOG_LIFECYCLE) console.log("[ROTEAMENTO] Contato nao salvo -> central de atendimento:", remoteJid);
+    }
+  }
+
   const text = getTextFromBaileysMessage(msg.message);
   if (!text) {
     // Audio/imagem/etc.: registra na inbox (na ordem certa) mas o bot nao responde midia.
+    // Midia sempre notifica (o bot nao responde midia, entao precisa de humano).
     const media = describeMedia(msg.message);
     if (media) {
       const m = unwrapMessageContent(msg.message);
@@ -487,7 +519,7 @@ async function handleIncomingMessage(msg) {
           label = `${media} ⚠️ (${r.error})`;
         }
       }
-      await conv.addMessage(remoteJid, { from: "client", text: label, name: msg.pushName, mediaType, audioId });
+      await conv.addMessage(remoteJid, { from: "client", text: label, name: msg.pushName, mediaType, audioId, incUnread: true });
     }
     return;
   }
@@ -500,13 +532,10 @@ async function handleIncomingMessage(msg) {
   lastMessageAt = new Date().toISOString();
   lastMessageFrom = remoteJid;
 
-  // Registra a mensagem do cliente na inbox.
-  const convo = await conv.getConversation(remoteJid);
-  await conv.addMessage(remoteJid, { from: "client", text, name: msg.pushName });
+  // Notifica (bolinha) so quando precisa de humano. Se o bot vai responder, nao notifica.
+  await conv.addMessage(remoteJid, { from: "client", text, name: msg.pushName, incUnread: humano });
 
-  // Em atendimento humano (assumido no painel) -> bot nao responde este contato.
-  // (Sem mais pausa automatica nem retomada por inatividade: era o que travava.)
-  if (convo && convo.status === "human") {
+  if (humano) {
     if (LOG_LIFECYCLE) console.log("[PAUSED] Conversa em atendimento humano:", remoteJid);
     return;
   }
@@ -534,7 +563,8 @@ async function handleIncomingMessage(msg) {
     lastError = null;
     await safeSendText(remoteJid, reply);
     await conv.addMessage(remoteJid, { from: "bot", text: reply });
-    await conv.setStatus(remoteJid, "bot", { lastActivityAt: Date.now() });
+    // Bot respondeu -> sem bolinha de notificacao nesta conversa.
+    await conv.setStatus(remoteJid, "bot", { lastActivityAt: Date.now(), unread: 0 });
   } catch (err) {
     lastError =
       err?.response?.data?.detail ||
@@ -690,6 +720,10 @@ async function startWhatsApp() {
       sock.ev.on("creds.update", saveCreds);
       sock.ev.on("connection.update", (u) => void onConnectionUpdate(u));
       sock.ev.on("call", (calls) => void handleCall(calls));
+      // Sincronizacao de contatos salvos (para o roteamento de nao salvos).
+      sock.ev.on("contacts.upsert", (c) => ingestContacts(c));
+      sock.ev.on("contacts.set", (c) => ingestContacts((c && c.contacts) || c));
+      sock.ev.on("messaging-history.set", (h) => ingestContacts(h && h.contacts));
 
       sock.ev.on("messages.upsert", async (upsert) => {
         if (!upsert?.messages?.length) return;

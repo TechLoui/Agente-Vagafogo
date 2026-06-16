@@ -80,7 +80,7 @@ async function addAudio(jid, audioId, base64) {
   }
 }
 
-async function addMessage(jid, { from, text, name, mediaType, audioId } = {}) {
+async function addMessage(jid, { from, text, name, mediaType, audioId, incUnread } = {}) {
   const c = col();
   if (!c) return;
   const now = Date.now();
@@ -99,7 +99,8 @@ async function addMessage(jid, { from, text, name, mediaType, audioId } = {}) {
       updatedAt: now,
     };
     if (name) meta.name = name;
-    if (from === "client") meta.unread = admin.firestore.FieldValue.increment(1);
+    // Bolinha de notificacao so quando a conversa precisa de humano.
+    if (incUnread) meta.unread = admin.firestore.FieldValue.increment(1);
     await ref.set(meta, { merge: true });
   } catch (e) {
     console.error("[conv] addMessage:", e?.message || e);
