@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 import firebase_store
 import conversations
 import quick_replies
+import bot_config
 
 load_dotenv()
 
@@ -319,6 +320,26 @@ def api_audio(jid: str, audio_id: str) -> Response:
     except Exception:
         raise HTTPException(status_code=500, detail="audio invalido")
     return Response(content=raw, media_type="audio/ogg")
+
+
+class ConfigRequest(BaseModel):
+    typingEnabled: Optional[bool] = None
+    replyDelayMs: Optional[int] = Field(None, ge=0, le=60000)
+    typingMsPerChar: Optional[int] = Field(None, ge=0, le=2000)
+    typingMinMs: Optional[int] = Field(None, ge=0, le=60000)
+    typingMaxMs: Optional[int] = Field(None, ge=0, le=120000)
+
+
+@app.get("/api/config", dependencies=[Depends(require_user)])
+def api_get_config() -> Dict[str, Any]:
+    return bot_config.get_config()
+
+
+@app.post("/api/config", dependencies=[Depends(require_user)])
+def api_set_config(req: ConfigRequest) -> Dict[str, Any]:
+    data = {k: v for k, v in req.dict().items() if v is not None}
+    ok = bot_config.set_config(data)
+    return {"ok": ok, "config": bot_config.get_config()}
 
 
 class MensagemRapidaRequest(BaseModel):

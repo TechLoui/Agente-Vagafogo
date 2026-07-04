@@ -1,10 +1,10 @@
 import { useState } from "react";
 import {
   FaUserCircle, FaWhatsapp, FaEdit, FaBars, FaComments, FaHeadset, FaSignOutAlt,
-  FaChevronLeft, FaChevronRight,
+  FaChevronLeft, FaChevronRight, FaSlidersH,
 } from "react-icons/fa";
 
-type TabKey = "atendimentos" | "whatsapp" | "prompt" | "agente";
+type TabKey = "atendimentos" | "whatsapp" | "prompt" | "agente" | "config";
 
 type Props = {
   onLogout: () => void;
@@ -23,6 +23,7 @@ export default function Navbar({ onLogout, tab, onTabChange, collapsed, onToggle
     { key: "prompt", label: "Prompt do Assistente", icon: <FaEdit />, description: "Configurar comportamento" },
     { key: "whatsapp", label: "Configurar WhatsApp", icon: <FaWhatsapp />, description: "Integração WhatsApp" },
     { key: "agente", label: "Teste do Agente", icon: <FaComments />, description: "Testar conversas" },
+    { key: "config", label: "Configurações", icon: <FaSlidersH />, description: "Tempo de resposta" },
   ];
 
   return (

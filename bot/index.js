@@ -63,6 +63,9 @@ const AUTH_COLLECTION = stripQuotes(process.env.AUTH_COLLECTION || "atom_whatsap
 // do Railway) em vez do Firestore. Para de escrever no Firestore a cada mensagem
 // e deixa o bot conectar mesmo se o Firestore estiver indisponivel.
 const AUTH_ON_DISK = envFlag("AUTH_ON_DISK", false);
+// Config ajustavel pelo painel (tempo de resposta / digitacao), no Firestore.
+const CONFIG_COLLECTION = stripQuotes(process.env.CONFIG_COLLECTION || "atom_chatbot") || "atom_chatbot";
+const CONFIG_DOC = stripQuotes(process.env.CONFIG_DOC || "config") || "config";
 
 // Atendimento humano: controle 100% EXPLICITO pelo painel (botoes Assumir/Devolver),
 // gravado no status da conversa no Firestore. Sem pausa automatica por fromMe nem
@@ -357,6 +360,62 @@ function isRealUserMessage(message) {
   );
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Config do bot (tempo de resposta / digitacao), lida do Firestore com cache de 60s.
+const CONFIG_DEFAULTS = {
+  typingEnabled: true,
+  replyDelayMs: 0,       // atraso fixo antes de comecar a responder
+  typingMsPerChar: 45,   // velocidade da "digitacao"
+  typingMinMs: 1500,
+  typingMaxMs: 9000,
+};
+let _cfg = null;
+let _cfgAt = 0;
+async function getBotConfig() {
+  const now = Date.now();
+  if (_cfg && now - _cfgAt < 60000) return _cfg;
+  _cfgAt = now;
+  try {
+    const db = initFirebase();
+    if (db) {
+      const snap = await db.collection(CONFIG_COLLECTION).doc(CONFIG_DOC).get();
+      const d = (snap.exists && snap.data()) || {};
+      _cfg = {
+        typingEnabled: d.typingEnabled !== undefined ? !!d.typingEnabled : CONFIG_DEFAULTS.typingEnabled,
+        replyDelayMs: Number.isFinite(d.replyDelayMs) ? d.replyDelayMs : CONFIG_DEFAULTS.replyDelayMs,
+        typingMsPerChar: Number.isFinite(d.typingMsPerChar) ? d.typingMsPerChar : CONFIG_DEFAULTS.typingMsPerChar,
+        typingMinMs: Number.isFinite(d.typingMinMs) ? d.typingMinMs : CONFIG_DEFAULTS.typingMinMs,
+        typingMaxMs: Number.isFinite(d.typingMaxMs) ? d.typingMaxMs : CONFIG_DEFAULTS.typingMaxMs,
+      };
+    }
+  } catch {
+    /* usa cache/defaults */
+  }
+  if (!_cfg) _cfg = { ...CONFIG_DEFAULTS };
+  return _cfg;
+}
+
+// Envia a resposta do bot simulando "digitando..." e respeitando o atraso configurado.
+async function humanizedSend(remoteJid, text) {
+  const cfg = await getBotConfig();
+  if (cfg.replyDelayMs > 0) await sleep(Math.min(cfg.replyDelayMs, 30000));
+  if (cfg.typingEnabled && sock) {
+    try {
+      await sock.sendPresenceUpdate("composing", remoteJid);
+    } catch {}
+    const dur = Math.min(
+      cfg.typingMaxMs,
+      Math.max(cfg.typingMinMs, Math.round(String(text).length * cfg.typingMsPerChar))
+    );
+    await sleep(dur);
+    try {
+      await sock.sendPresenceUpdate("paused", remoteJid);
+    } catch {}
+  }
+  await safeSendText(remoteJid, text);
+}
+
 async function safeSendText(remoteJid, text) {
   if (!sock) throw new Error("WhatsApp socket not initialized");
   if (!text) return;
@@ -539,7 +598,7 @@ async function handleIncomingMessage(msg) {
     }
 
     lastError = null;
-    await safeSendText(remoteJid, reply);
+    await humanizedSend(remoteJid, reply);
     await conv.addMessage(remoteJid, { from: "bot", text: reply });
     // Bot respondeu -> sem bolinha de notificacao nesta conversa.
     await conv.setStatus(remoteJid, "bot", { lastActivityAt: Date.now(), unread: 0 });

@@ -8,10 +8,11 @@ import WhatsappConfig from "./components/WhatsappConfig";
 import PromptConfig from "./components/PromptConfig";
 import ChatTesteAgente from "./components/ChatTesteAgente";
 import Inbox from "./components/Inbox";
+import Configuracoes from "./components/Configuracoes";
 import "./App.css";
 
 // TabKey para as abas disponíveis
-type TabKey = "atendimentos" | "whatsapp" | "prompt" | "agente";
+type TabKey = "atendimentos" | "whatsapp" | "prompt" | "agente" | "config";
 
 function App() {
   const [user, setUser] = useState<User | null>(null);
@@ -49,6 +50,7 @@ function App() {
       case "whatsapp": return "Configurar WhatsApp";
       case "prompt": return "Prompt do Assistente";
       case "agente": return "Teste do Agente";
+      case "config": return "Configurações";
       default: return "Painel";
     }
   };
@@ -59,6 +61,7 @@ function App() {
       case "whatsapp": return "Conecte e gerencie a integração com o WhatsApp";
       case "prompt": return "Defina o comportamento e a personalidade do assistente";
       case "agente": return "Teste as conversas do seu chatbot";
+      case "config": return "Ajuste o tempo de resposta e a digitação do bot";
       default: return "Bem-vindo ao painel administrativo";
     }
   };
@@ -88,6 +91,7 @@ function App() {
             {tab === "whatsapp" && <WhatsappConfig />}
             {tab === "prompt" && <PromptConfig />}
             {tab === "agente" && <ChatTesteAgente />}
+            {tab === "config" && <Configuracoes />}
           </div>
         </div>
 
