@@ -78,6 +78,27 @@ const BOT_ECHO_GRACE_MS = envNumber("BOT_ECHO_GRACE_MS", 8000);
 // antigas re-sincronizadas pelo WhatsApp (historico, ao reabrir o celular)
 // NAO devem disparar takeover em outros contatos.
 const TAKEOVER_FRESH_MS = envNumber("TAKEOVER_FRESH_SECONDS", 90) * 1000;
+// FALLBACK quando um audio nao pode ser transcrito (sem GROQ_API_KEY, erro na
+// API, audio longo demais). Enviado no maximo 1x por contato a cada
+// AUDIO_NOTICE_COOLDOWN_MS, para nao repetir quando vierem varios audios.
+const AUDIO_NOTICE_TEXT =
+  stripQuotes(process.env.AUDIO_NOTICE_TEXT || "") ||
+  "Desculpe, infelizmente eu não consegui entender o seu áudio. 🙏 Se puder, me envie sua dúvida por texto. Caso prefira falar com um atendente humano, você pode ligar para este número diretamente aqui pelo WhatsApp. 📞";
+const AUDIO_NOTICE_COOLDOWN_MS = envNumber("AUDIO_NOTICE_COOLDOWN_MS", 10 * 60 * 1000);
+// Transcricao de audio (Groq / Whisper). Com GROQ_API_KEY configurada, o bot
+// transcreve mensagens de voz e responde como se fosse texto; sem chave (ou em
+// falha), cai no aviso AUDIO_NOTICE_TEXT acima.
+const GROQ_API_KEY = stripQuotes(process.env.GROQ_API_KEY || "");
+const GROQ_STT_MODEL = stripQuotes(process.env.GROQ_STT_MODEL || "") || "whisper-large-v3-turbo";
+// Fixar o idioma melhora a precisao e evita transcricao em lingua errada.
+const GROQ_STT_LANGUAGE = stripQuotes(process.env.GROQ_STT_LANGUAGE || "") || "pt";
+// Audios mais longos que isso nao sao transcritos (controle de custo/latencia).
+const GROQ_STT_MAX_SECONDS = envNumber("GROQ_STT_MAX_SECONDS", 600);
+const GROQ_STT_TIMEOUT_MS = envNumber("GROQ_STT_TIMEOUT_MS", 45000);
+// Janela de agrupamento: o bot espera o cliente terminar de digitar (X ms apos a
+// ULTIMA mensagem) e responde TUDO de uma vez. Sem isso, 3 mensagens seguidas
+// viravam 3 respostas separadas (flood sem sentido).
+const REPLY_DEBOUNCE_MS = envNumber("REPLY_DEBOUNCE_MS", 8000);
 
 // ----- Autenticacao das rotas do painel -----
 const REQUIRE_AUTH = envFlag("REQUIRE_AUTH", false);
@@ -235,26 +256,69 @@ function realPhone(jid, msg) {
   return null;
 }
 
-// Baixa o audio e guarda no Firestore (base64), num doc separado por mensagem.
-// Nao depende do Firebase Storage. Retorna { ok, error }.
-const AUDIO_MAX_RAW = 16 * 1024 * 1024; // 16MB (limite de midia do WhatsApp); guardado em pedacos
-async function storeAudio(msg, jid, msgId) {
+// Baixa o audio da mensagem em memoria. Retorna { buffer, error }.
+const AUDIO_MAX_RAW = 16 * 1024 * 1024; // 16MB (limite de midia do WhatsApp)
+async function downloadAudioBuffer(msg) {
   try {
-    if (!initFirebase()) return { ok: false, error: "firebase-off" };
     const buffer = await downloadMediaMessage(
       msg,
       "buffer",
       {},
       { reuploadRequest: sock.updateMediaMessage }
     );
-    if (!buffer || !buffer.length) return { ok: false, error: "audio vazio" };
-    if (buffer.length > AUDIO_MAX_RAW) return { ok: false, error: "audio muito longo" };
+    if (!buffer || !buffer.length) return { buffer: null, error: "audio vazio" };
+    if (buffer.length > AUDIO_MAX_RAW) return { buffer: null, error: "audio muito longo" };
+    return { buffer, error: null };
+  } catch (e) {
+    const err = (e && e.message) || String(e);
+    console.error("[audio] falha ao baixar:", err);
+    return { buffer: null, error: err.slice(0, 140) };
+  }
+}
+
+// Guarda o audio ja baixado no Firestore (base64), num doc separado por
+// mensagem. Nao depende do Firebase Storage. Retorna { ok, error }.
+async function storeAudio(buffer, jid, msgId) {
+  try {
+    if (!initFirebase()) return { ok: false, error: "firebase-off" };
     await conv.addAudio(jid, msgId, buffer.toString("base64"));
     return { ok: true, error: null };
   } catch (e) {
     const err = (e && e.message) || String(e);
     console.error("[audio] falha ao salvar:", err);
     return { ok: false, error: err.slice(0, 140) };
+  }
+}
+
+// Transcreve o audio na API do Groq (Whisper). Retorna o texto ou null em
+// falha (sem chave, erro de rede/HTTP, transcricao vazia).
+async function transcribeAudio(buffer, mimetype) {
+  if (!GROQ_API_KEY || !buffer || !buffer.length) return null;
+  try {
+    const mt = String(mimetype || "");
+    const ext = /mp4|m4a/.test(mt) ? "m4a" : /mpeg|mp3/.test(mt) ? "mp3" : "ogg";
+    const form = new FormData();
+    form.append("file", new Blob([buffer], { type: mt || "audio/ogg" }), `audio.${ext}`);
+    form.append("model", GROQ_STT_MODEL);
+    if (GROQ_STT_LANGUAGE) form.append("language", GROQ_STT_LANGUAGE);
+    form.append("temperature", "0");
+    const resp = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${GROQ_API_KEY}` },
+      body: form,
+      signal: AbortSignal.timeout(GROQ_STT_TIMEOUT_MS),
+    });
+    if (!resp.ok) {
+      const detail = (await resp.text().catch(() => "")).slice(0, 200);
+      console.error("[stt] Groq HTTP", resp.status, detail);
+      return null;
+    }
+    const data = await resp.json();
+    const text = String(data?.text || "").trim();
+    return text || null;
+  } catch (e) {
+    console.error("[stt] transcricao falhou:", e?.message || e);
+    return null;
   }
 }
 
@@ -437,6 +501,90 @@ async function safeSendText(remoteJid, text) {
   }
 }
 
+// Chama o backend (IA) com a(s) pergunta(s) e envia UMA resposta ao contato.
+async function answerWithBackend(remoteJid, pergunta) {
+  if (!BACKEND_URL) {
+    lastError = "BACKEND_URL is not configured";
+    if (LOG_LIFECYCLE) console.error("[BOT] Missing BACKEND_URL env var.");
+    await safeSendText(remoteJid, "Desculpe, o servidor esta sem configuracao (BACKEND_URL).");
+    return;
+  }
+
+  try {
+    const response = await axiosClient.post(
+      `${BACKEND_URL}/ask`,
+      { pergunta, session_id: `whatsapp_${remoteJid}` },
+      INTERNAL_API_TOKEN ? { headers: { "X-Internal-Token": INTERNAL_API_TOKEN } } : undefined
+    );
+
+    const reply = String(response?.data?.resposta || "").trim();
+    if (!reply) {
+      await safeSendText(remoteJid, "Desculpe, nao consegui gerar uma resposta agora.");
+      return;
+    }
+
+    lastError = null;
+    await humanizedSend(remoteJid, reply);
+    await conv.addMessage(remoteJid, { from: "bot", text: reply });
+    // Bot respondeu -> sem bolinha de notificacao nesta conversa.
+    await conv.setStatus(remoteJid, "bot", { lastActivityAt: Date.now(), unread: 0 });
+  } catch (err) {
+    lastError =
+      err?.response?.data?.detail ||
+      err?.response?.data ||
+      err?.message ||
+      String(err);
+    console.error("[BOT] Error calling backend:", lastError);
+    await safeSendText(remoteJid, "Desculpe, ocorreu um erro ao buscar a resposta.");
+  }
+}
+
+// Fila de mensagens por contato aguardando resposta. Cada mensagem nova reinicia
+// o timer; quando o cliente para de mandar, o lote inteiro vira UMA pergunta.
+const pendingReplies = new Map(); // jid -> { texts: [], timer, processing }
+
+function scheduleFlush(jid, p) {
+  if (p.timer) clearTimeout(p.timer);
+  p.timer = setTimeout(() => {
+    p.timer = null;
+    void flushPendingReplies(jid);
+  }, REPLY_DEBOUNCE_MS);
+}
+
+function queueForReply(jid, text) {
+  let p = pendingReplies.get(jid);
+  if (!p) {
+    p = { texts: [], timer: null, processing: false };
+    pendingReplies.set(jid, p);
+  }
+  p.texts.push(text);
+  scheduleFlush(jid, p);
+}
+
+async function flushPendingReplies(jid) {
+  const p = pendingReplies.get(jid);
+  if (!p || p.processing || !p.texts.length) return;
+  p.processing = true;
+  const texts = p.texts.splice(0);
+  try {
+    // Um humano pode ter assumido a conversa enquanto o lote aguardava.
+    const convo = await conv.getConversation(jid);
+    if (convo && convo.status === "human") {
+      if (LOG_LIFECYCLE) console.log("[PAUSED] Conversa assumida durante a espera:", jid);
+      return;
+    }
+    await answerWithBackend(jid, texts.join("\n"));
+  } finally {
+    p.processing = false;
+    if (p.texts.length) {
+      // Chegaram mensagens novas enquanto o bot respondia -> nova rodada.
+      scheduleFlush(jid, p);
+    } else if (!p.timer) {
+      pendingReplies.delete(jid);
+    }
+  }
+}
+
 async function handleIncomingMessage(msg) {
   const remoteJid = msg?.key?.remoteJid || null;
   const fromMe = !!msg?.key?.fromMe;
@@ -500,7 +648,8 @@ async function handleIncomingMessage(msg) {
       const am = unwrapMessageContent(msg.message);
       aText = describeMedia(msg.message);
       if (am && am.audioMessage) {
-        const r = await storeAudio(msg, remoteJid, msgId);
+        const dl = await downloadAudioBuffer(msg);
+        const r = dl.buffer ? await storeAudio(dl.buffer, remoteJid, msgId) : { ok: false, error: dl.error };
         if (r.ok) {
           aAudioId = msgId;
           aMediaType = "audio";
@@ -547,16 +696,50 @@ async function handleIncomingMessage(msg) {
       let audioId = null;
       let mediaType = null;
       let label = media;
+      let transcript = null;
       if (m && m.audioMessage) {
-        const r = await storeAudio(msg, remoteJid, msgId);
+        const dl = await downloadAudioBuffer(msg);
+        const r = dl.buffer ? await storeAudio(dl.buffer, remoteJid, msgId) : { ok: false, error: dl.error };
         if (r.ok) {
           mediaType = "audio";
           audioId = msgId;
         } else if (r.error) {
           label = `${media} ⚠️ (${r.error})`;
         }
+        // Transcricao (Groq/Whisper): o audio vira texto e o bot responde normal.
+        const seconds = Number(m.audioMessage.seconds || 0);
+        if (dl.buffer && !humano && GROQ_API_KEY && (!seconds || seconds <= GROQ_STT_MAX_SECONDS)) {
+          transcript = await transcribeAudio(dl.buffer, m.audioMessage.mimetype);
+          if (transcript && LOG_INCOMING) {
+            console.log("[STT]", { from: remoteJid, id: msgId, preview: transcript.replace(/\s+/g, " ").slice(0, 160) });
+          }
+        }
+        if (transcript) label = `${media}: “${transcript}”`;
       }
-      await conv.addMessage(remoteJid, { from: "client", text: label, name: msg.pushName, mediaType, audioId, incUnread: true });
+      // Sem transcricao o bot nao responde a midia -> notifica humano (bolinha).
+      await conv.addMessage(remoteJid, {
+        from: "client",
+        text: label,
+        name: msg.pushName,
+        mediaType,
+        audioId,
+        incUnread: humano || !transcript,
+      });
+
+      if (transcript) {
+        // Audio transcrito entra na MESMA fila das mensagens de texto: se vier
+        // junto de outras mensagens, tudo vira uma unica resposta.
+        queueForReply(remoteJid, `[Mensagem de voz transcrita] ${transcript}`);
+      } else if (m && m.audioMessage && !humano) {
+        // Fallback: nao deu para transcrever -> avisa e orienta a ligar para
+        // falar com um humano. Cooldown por contato para nao repetir a cada audio.
+        const c = getContact(remoteJid);
+        if (Date.now() - (c.lastAudioNoticeAt || 0) >= AUDIO_NOTICE_COOLDOWN_MS) {
+          c.lastAudioNoticeAt = Date.now();
+          await humanizedSend(remoteJid, AUDIO_NOTICE_TEXT);
+          await conv.addMessage(remoteJid, { from: "bot", text: AUDIO_NOTICE_TEXT });
+        }
+      }
     }
     return;
   }
@@ -577,40 +760,9 @@ async function handleIncomingMessage(msg) {
     return;
   }
 
-  if (!BACKEND_URL) {
-    lastError = "BACKEND_URL is not configured";
-    if (LOG_LIFECYCLE) console.error("[BOT] Missing BACKEND_URL env var.");
-    await safeSendText(remoteJid, "Desculpe, o servidor esta sem configuracao (BACKEND_URL).");
-    return;
-  }
-
-  try {
-    const response = await axiosClient.post(
-      `${BACKEND_URL}/ask`,
-      { pergunta: text, session_id: `whatsapp_${remoteJid}` },
-      INTERNAL_API_TOKEN ? { headers: { "X-Internal-Token": INTERNAL_API_TOKEN } } : undefined
-    );
-
-    const reply = String(response?.data?.resposta || "").trim();
-    if (!reply) {
-      await safeSendText(remoteJid, "Desculpe, nao consegui gerar uma resposta agora.");
-      return;
-    }
-
-    lastError = null;
-    await humanizedSend(remoteJid, reply);
-    await conv.addMessage(remoteJid, { from: "bot", text: reply });
-    // Bot respondeu -> sem bolinha de notificacao nesta conversa.
-    await conv.setStatus(remoteJid, "bot", { lastActivityAt: Date.now(), unread: 0 });
-  } catch (err) {
-    lastError =
-      err?.response?.data?.detail ||
-      err?.response?.data ||
-      err?.message ||
-      String(err);
-    console.error("[BOT] Error calling backend:", lastError);
-    await safeSendText(remoteJid, "Desculpe, ocorreu um erro ao buscar a resposta.");
-  }
+  // Nao responde na hora: entra na fila e espera o cliente terminar de digitar.
+  // Mensagens em sequencia sao agrupadas numa UNICA resposta (sem flood).
+  queueForReply(remoteJid, text);
 }
 
 async function onConnectionUpdate(update) {
