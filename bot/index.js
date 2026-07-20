@@ -461,6 +461,7 @@ async function getBotConfig() {
 }
 
 // Envia a resposta do bot simulando "digitando..." e respeitando o atraso configurado.
+// Retorna { ok, error } -- NUNCA assuma que foi entregue so por nao ter lancado excecao.
 async function humanizedSend(remoteJid, text) {
   const cfg = await getBotConfig();
   if (cfg.replyDelayMs > 0) await sleep(Math.min(cfg.replyDelayMs, 30000));
@@ -477,12 +478,19 @@ async function humanizedSend(remoteJid, text) {
       await sock.sendPresenceUpdate("paused", remoteJid);
     } catch {}
   }
-  await safeSendText(remoteJid, text);
+  return safeSendText(remoteJid, text);
 }
 
+// Retorna { ok, error }. Erros (timeout, sessao invalida, desconexao) NAO sao
+// lancados: quem chama decide o que fazer (ex.: nao gravar como enviado no painel).
 async function safeSendText(remoteJid, text) {
-  if (!sock) throw new Error("WhatsApp socket not initialized");
-  if (!text) return;
+  if (!text) return { ok: false, error: "texto vazio" };
+  if (!sock) {
+    const error = "WhatsApp socket not initialized";
+    lastError = `sendMessage failed: ${error}`;
+    lastReplyError = error;
+    return { ok: false, error };
+  }
   try {
     // Marca ANTES de enviar: fecha a corrida entre o eco do Baileys e o registro do id.
     getContact(remoteJid).lastBotSendAt = Date.now();
@@ -493,11 +501,13 @@ async function safeSendText(remoteJid, text) {
     lastReplyTo = remoteJid;
     lastReplyPreview = String(text).replace(/\s+/g, " ").slice(0, 160);
     lastReplyError = null;
+    return { ok: true, error: null };
   } catch (e) {
     const msg = e?.message || String(e);
     lastError = `sendMessage failed: ${msg}`;
     lastReplyError = msg;
     console.error("[WA] sendMessage failed:", msg);
+    return { ok: false, error: msg };
   }
 }
 
@@ -524,10 +534,21 @@ async function answerWithBackend(remoteJid, pergunta) {
     }
 
     lastError = null;
-    await humanizedSend(remoteJid, reply);
-    await conv.addMessage(remoteJid, { from: "bot", text: reply });
-    // Bot respondeu -> sem bolinha de notificacao nesta conversa.
-    await conv.setStatus(remoteJid, "bot", { lastActivityAt: Date.now(), unread: 0 });
+    const sent = await humanizedSend(remoteJid, reply);
+    if (sent.ok) {
+      await conv.addMessage(remoteJid, { from: "bot", text: reply });
+      // Bot respondeu -> sem bolinha de notificacao nesta conversa.
+      await conv.setStatus(remoteJid, "bot", { lastActivityAt: Date.now(), unread: 0 });
+    } else {
+      // NAO grava como se tivesse enviado: o cliente nao recebeu nada no WhatsApp.
+      // Acende a bolinha para um humano ver e responder manualmente.
+      console.error("[BOT] Falha ao entregar resposta no WhatsApp:", sent.error);
+      await conv.addMessage(remoteJid, {
+        from: "bot",
+        text: `⚠️ Falha ao enviar esta resposta pelo WhatsApp (${sent.error}). Resposta pronta: ${reply}`,
+        incUnread: true,
+      });
+    }
   } catch (err) {
     lastError =
       err?.response?.data?.detail ||
@@ -1000,7 +1021,10 @@ app.post("/api/whatsapp/send", requireService, async (req, res) => {
     if (!sock || !ready) {
       return res.status(409).json({ ok: false, error: "WhatsApp nao conectado" });
     }
-    await safeSendText(jid, text);
+    const sent = await safeSendText(jid, text);
+    if (!sent.ok) {
+      return res.status(502).json({ ok: false, error: sent.error });
+    }
     await conv.addMessage(jid, { from: "agent", text });
     await conv.setStatus(jid, "human", { lastActivityAt: Date.now() });
     res.json({ ok: true });
