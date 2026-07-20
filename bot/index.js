@@ -513,12 +513,27 @@ async function safeSendText(remoteJid, text) {
   }
 }
 
+// Qualquer falha em responder (backend fora, DeepSeek fora, resposta vazia,
+// envio no WhatsApp falhou) passa por aqui: tenta avisar o cliente com um
+// texto generico E SEMPRE grava no painel com a bolinha, para um humano ver.
+// Sem isso, falhas antes do envio (ex.: erro no DeepSeek) ficavam invisiveis
+// no painel -- o cliente recebia o aviso generico, mas ninguem na equipe sabia.
+async function notifyReplyFailure(remoteJid, reason, fallbackText) {
+  console.error("[BOT] Falha ao responder:", reason);
+  const sent = await safeSendText(remoteJid, fallbackText);
+  const sendNote = sent.ok ? "" : ` | aviso tambem falhou ao enviar: ${sent.error}`;
+  await conv.addMessage(remoteJid, {
+    from: "bot",
+    text: `⚠️ O bot não conseguiu responder normalmente (${reason})${sendNote}. Pode precisar de atendimento manual.`,
+    incUnread: true,
+  });
+}
+
 // Chama o backend (IA) com a(s) pergunta(s) e envia UMA resposta ao contato.
 async function answerWithBackend(remoteJid, pergunta) {
   if (!BACKEND_URL) {
     lastError = "BACKEND_URL is not configured";
-    if (LOG_LIFECYCLE) console.error("[BOT] Missing BACKEND_URL env var.");
-    await safeSendText(remoteJid, "Desculpe, o servidor esta sem configuracao (BACKEND_URL).");
+    await notifyReplyFailure(remoteJid, "BACKEND_URL nao configurado", "Desculpe, o servidor esta sem configuracao (BACKEND_URL).");
     return;
   }
 
@@ -531,7 +546,7 @@ async function answerWithBackend(remoteJid, pergunta) {
 
     const reply = String(response?.data?.resposta || "").trim();
     if (!reply) {
-      await safeSendText(remoteJid, "Desculpe, nao consegui gerar uma resposta agora.");
+      await notifyReplyFailure(remoteJid, "resposta vazia do backend", "Desculpe, nao consegui gerar uma resposta agora.");
       return;
     }
 
@@ -557,8 +572,7 @@ async function answerWithBackend(remoteJid, pergunta) {
       err?.response?.data ||
       err?.message ||
       String(err);
-    console.error("[BOT] Error calling backend:", lastError);
-    await safeSendText(remoteJid, "Desculpe, ocorreu um erro ao buscar a resposta.");
+    await notifyReplyFailure(remoteJid, String(lastError).slice(0, 200), "Desculpe, ocorreu um erro ao buscar a resposta.");
   }
 }
 
