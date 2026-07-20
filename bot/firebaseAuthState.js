@@ -96,6 +96,25 @@ function firebaseEnabled() {
 // Firestore document ids cannot contain "/".
 const fixId = (id) => String(id).replace(/\//g, "__").replace(/:/g, "-");
 
+// Serializa escritas por CHAVE (docId): duas escritas concorrentes para a
+// MESMA chave de sessao (ex.: dois eventos do Baileys atualizando a sessao do
+// mesmo contato quase ao mesmo tempo) podiam completar fora de ordem por
+// causa de latencia de rede -- a escrita mais antiga terminando DEPOIS da
+// mais nova e sobrescrevendo o estado atual com um desatualizado. Isso
+// corrompe a sessao Signal daquele contato especifico (ele fica sem
+// resposta, sem erro visivel). Encadear as escritas por id garante que
+// completam na MESMA ordem em que foram emitidas.
+const writeQueues = new Map(); // docId -> promise da ultima escrita pendente
+function enqueueWrite(docId, fn) {
+  const prev = writeQueues.get(docId) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  writeQueues.set(docId, next);
+  next.finally(() => {
+    if (writeQueues.get(docId) === next) writeQueues.delete(docId);
+  });
+  return next;
+}
+
 /**
  * @param {string} collectionName Firestore collection holding this session's keys.
  * @returns {Promise<{state: object, saveCreds: Function, clearAll: Function}>}
@@ -107,7 +126,8 @@ async function useFirestoreAuthState(collectionName) {
 
   const writeData = async (id, data) => {
     const value = JSON.stringify(data, BufferJSON.replacer);
-    await col.doc(fixId(id)).set({ value });
+    const docId = fixId(id);
+    await enqueueWrite(docId, () => col.doc(docId).set({ value }));
   };
   const readData = async (id) => {
     const snap = await col.doc(fixId(id)).get();
@@ -117,11 +137,8 @@ async function useFirestoreAuthState(collectionName) {
     return JSON.parse(raw, BufferJSON.reviver);
   };
   const removeData = async (id) => {
-    try {
-      await col.doc(fixId(id)).delete();
-    } catch {
-      /* ignore */
-    }
+    const docId = fixId(id);
+    await enqueueWrite(docId, () => col.doc(docId).delete().catch(() => {}));
   };
 
   const creds = (await readData("creds")) || initAuthCreds();
