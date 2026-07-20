@@ -503,6 +503,9 @@ async function safeSendText(remoteJid, text) {
     lastReplyTo = remoteJid;
     lastReplyPreview = String(text).replace(/\s+/g, " ").slice(0, 160);
     lastReplyError = null;
+    if (LOG_LIFECYCLE) {
+      console.log("[WA] Mensagem enviada:", { to: remoteJid, id: sent?.key?.id, preview: lastReplyPreview });
+    }
     return { ok: true, error: null };
   } catch (e) {
     const msg = e?.message || String(e);
@@ -596,6 +599,9 @@ function queueForReply(jid, text) {
   }
   p.texts.push(text);
   scheduleFlush(jid, p);
+  if (LOG_LIFECYCLE) {
+    console.log("[QUEUE] Mensagem enfileirada:", { from: jid, aguardando: `${REPLY_DEBOUNCE_MS}ms`, total: p.texts.length });
+  }
 }
 
 async function flushPendingReplies(jid) {
@@ -603,6 +609,7 @@ async function flushPendingReplies(jid) {
   if (!p || p.processing || !p.texts.length) return;
   p.processing = true;
   const texts = p.texts.splice(0);
+  if (LOG_LIFECYCLE) console.log("[QUEUE] Processando lote:", { from: jid, mensagens: texts.length });
   try {
     // Um humano pode ter assumido a conversa enquanto o lote aguardava.
     const convo = await conv.getConversation(jid);
