@@ -328,6 +328,24 @@ async function transcribeAudio(buffer, mimetype) {
   }
 }
 
+// Status real de entrega (ticks do WhatsApp), so para mensagens QUE NOS enviamos.
+// sendMessage() resolve quando o SERVIDOR aceita (1 tick); isso aqui mostra se
+// a mensagem realmente chegou ao aparelho do destinatario (2 ticks) ou nao.
+const WA_STATUS_LABEL = { 0: "ERROR", 1: "PENDING", 2: "SERVER_ACK (1 tick)", 3: "DELIVERY_ACK (2 ticks)", 4: "READ", 5: "PLAYED" };
+function handleMessageStatusUpdate(updates) {
+  for (const u of updates || []) {
+    const id = u?.key?.id;
+    if (!id || !botSentIds.has(id) || u.update?.status === undefined) continue;
+    if (LOG_LIFECYCLE) {
+      console.log("[WA] Status da mensagem:", {
+        to: u.key.remoteJid,
+        id,
+        status: WA_STATUS_LABEL[u.update.status] || u.update.status,
+      });
+    }
+  }
+}
+
 // Registra na inbox quando um cliente tenta LIGAR (o bot nao atende chamadas).
 async function handleCall(calls) {
   try {
@@ -957,6 +975,7 @@ async function startWhatsApp() {
       sock.ev.on("creds.update", saveCreds);
       sock.ev.on("connection.update", (u) => void onConnectionUpdate(u));
       sock.ev.on("call", (calls) => void handleCall(calls));
+      sock.ev.on("messages.update", (updates) => handleMessageStatusUpdate(updates));
 
       sock.ev.on("messages.upsert", async (upsert) => {
         if (!upsert?.messages?.length) return;
