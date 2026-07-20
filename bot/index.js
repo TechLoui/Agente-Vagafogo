@@ -1109,6 +1109,28 @@ process.on("uncaughtException", (err) => {
   console.error("[BOT] UncaughtException:", msg);
 });
 
+// Encerramento limpo (Railway manda SIGTERM em todo redeploy/restart). Sem
+// isso, o processo podia ser morto NO MEIO de uma reconexao com o WhatsApp,
+// deixando a sessao em estado inconsistente e causando "conexao substituida"
+// (reason 440) / mensagens que o Baileys reporta como enviadas mas nunca
+// chegam ao destinatario.
+let shuttingDown = false;
+function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[BOT] Recebido ${signal}, fechando conexao do WhatsApp antes de sair...`);
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  try {
+    if (sock) sock.end(new Error("Shutting down"));
+  } catch {}
+  setTimeout(() => process.exit(0), 300);
+}
+process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+process.on("SIGINT", () => gracefulShutdown("SIGINT"));
+
 app.listen(PORT, () => {
   console.log(`[BOT] HTTP listening on :${PORT}`);
   void startWhatsApp();
