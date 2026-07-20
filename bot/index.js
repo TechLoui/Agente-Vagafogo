@@ -43,6 +43,10 @@ function envFlag(name, defaultValue) {
 
 function envNumber(name, defaultValue) {
   const raw = stripQuotes(process.env[name] || "");
+  // Number("") === 0 (nao NaN): sem essa guarda, toda env var NAO DEFINIDA
+  // virava 0 em vez de cair no default -- derrubava REPLY_DEBOUNCE_MS,
+  // GROQ_STT_TIMEOUT_MS, etc. silenciosamente quando nao configuradas no Railway.
+  if (!raw) return defaultValue;
   const n = Number(raw);
   return Number.isFinite(n) ? n : defaultValue;
 }
