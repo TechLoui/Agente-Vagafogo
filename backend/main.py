@@ -166,18 +166,30 @@ def deepseek_chat(system_prompt: str, history_messages: List[Dict[str, str]]) ->
         "temperature": DEEPSEEK_TEMPERATURE,
     }
 
-    try:
-        r = requests.post(
-            f"{DEEPSEEK_BASE_URL}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-            timeout=DEEPSEEK_TIMEOUT_S,
-        )
-    except requests.RequestException as e:
-        raise HTTPException(status_code=502, detail=f"DeepSeek request failed: {e}") from e
+    headers = {
+        "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    url = f"{DEEPSEEK_BASE_URL}/chat/completions"
+
+    # requests reaproveita conexoes (keep-alive); de vez em quando o servidor
+    # remoto fecha uma conexao ociosa sem avisar e a proxima chamada cai numa
+    # conexao morta (RemoteDisconnected). Uma unica tentativa nova basta.
+    r = None
+    last_exc: Optional[requests.exceptions.ConnectionError] = None
+    for attempt in range(2):
+        try:
+            r = requests.post(url, headers=headers, json=payload, timeout=DEEPSEEK_TIMEOUT_S)
+            break
+        except requests.exceptions.ConnectionError as e:
+            last_exc = e
+            if attempt == 0:
+                continue
+            raise HTTPException(status_code=502, detail=f"DeepSeek request failed: {e}") from e
+        except requests.RequestException as e:
+            raise HTTPException(status_code=502, detail=f"DeepSeek request failed: {e}") from e
+    if r is None:
+        raise HTTPException(status_code=502, detail=f"DeepSeek request failed: {last_exc}")
 
     if r.status_code != 200:
         detail = r.text[:400]

@@ -49,7 +49,9 @@ function envNumber(name, defaultValue) {
 
 const PORT = envNumber("PORT", 8080);
 const BACKEND_URL = stripQuotes(process.env.BACKEND_URL || "");
-const BACKEND_TIMEOUT_MS = envNumber("BACKEND_TIMEOUT_MS", 15000);
+// Deve ficar ACIMA do timeout do DeepSeek no backend (default 30s + 1 retry de
+// conexao): senao o bot desiste e manda "erro" antes do backend sequer terminar.
+const BACKEND_TIMEOUT_MS = envNumber("BACKEND_TIMEOUT_MS", 35000);
 const LOG_INCOMING = envFlag("LOG_INCOMING", true);
 const LOG_LIFECYCLE = envFlag("LOG_LIFECYCLE", true);
 const LOG_IGNORED = envFlag("LOG_IGNORED", false);
