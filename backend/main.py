@@ -40,7 +40,7 @@ DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "").strip()
 DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/")
 DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-v4-flash")
 DEEPSEEK_TIMEOUT_S = float(os.getenv("DEEPSEEK_TIMEOUT_S", "30"))
-DEEPSEEK_MAX_TOKENS = int(os.getenv("DEEPSEEK_MAX_TOKENS", "500"))
+DEEPSEEK_MAX_TOKENS = int(os.getenv("DEEPSEEK_MAX_TOKENS", "1000"))
 DEEPSEEK_TEMPERATURE = float(os.getenv("DEEPSEEK_TEMPERATURE", "0.7"))
 
 SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_SECONDS", "7200"))  # 2h
@@ -172,34 +172,41 @@ def deepseek_chat(system_prompt: str, history_messages: List[Dict[str, str]]) ->
     }
     url = f"{DEEPSEEK_BASE_URL}/chat/completions"
 
-    # requests reaproveita conexoes (keep-alive); de vez em quando o servidor
-    # remoto fecha uma conexao ociosa sem avisar e a proxima chamada cai numa
-    # conexao morta (RemoteDisconnected). Uma unica tentativa nova basta.
-    r = None
-    last_exc: Optional[requests.exceptions.ConnectionError] = None
+    # Ate 2 tentativas no total, cobrindo dois casos transitorios:
+    # - conexao reaproveitada (keep-alive) que o servidor remoto ja fechou
+    #   (ConnectionError / RemoteDisconnected);
+    # - resposta HTTP 200 mas com conteudo vazio (acontece de vez em quando;
+    #   sem retry, o bot desistia na hora e respondia "nao consegui gerar uma
+    #   resposta agora" ao cliente, so respondendo de verdade se ele perguntasse
+    #   de novo).
+    # Erros deterministicos (HTTP 4xx, formato invalido) NAO sao retentados --
+    # tentar de novo so repetiria o mesmo erro.
+    last_error: Optional[str] = None
     for attempt in range(2):
         try:
             r = requests.post(url, headers=headers, json=payload, timeout=DEEPSEEK_TIMEOUT_S)
-            break
         except requests.exceptions.ConnectionError as e:
-            last_exc = e
+            last_error = str(e)
             if attempt == 0:
                 continue
-            raise HTTPException(status_code=502, detail=f"DeepSeek request failed: {e}") from e
+            raise HTTPException(status_code=502, detail=f"DeepSeek request failed: {last_error}") from e
         except requests.RequestException as e:
             raise HTTPException(status_code=502, detail=f"DeepSeek request failed: {e}") from e
-    if r is None:
-        raise HTTPException(status_code=502, detail=f"DeepSeek request failed: {last_exc}")
 
-    if r.status_code != 200:
-        detail = r.text[:400]
-        raise HTTPException(status_code=502, detail=f"DeepSeek HTTP {r.status_code}: {detail}")
+        if r.status_code != 200:
+            raise HTTPException(status_code=502, detail=f"DeepSeek HTTP {r.status_code}: {r.text[:400]}")
 
-    data: Dict[str, Any] = r.json()
-    try:
-        return str(data["choices"][0]["message"]["content"]).strip()
-    except Exception:
-        raise HTTPException(status_code=502, detail="Invalid DeepSeek response format")
+        data: Dict[str, Any] = r.json()
+        try:
+            content = str(data["choices"][0]["message"]["content"]).strip()
+        except Exception:
+            raise HTTPException(status_code=502, detail="Invalid DeepSeek response format")
+
+        if content:
+            return content
+        last_error = "DeepSeek retornou conteudo vazio"
+
+    raise HTTPException(status_code=502, detail=f"DeepSeek request failed: {last_error}")
 
 
 def build_system_prompt(user_prompt: str) -> str:
