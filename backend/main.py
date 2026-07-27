@@ -159,30 +159,33 @@ def deepseek_chat(system_prompt: str, history_messages: List[Dict[str, str]]) ->
     if not DEEPSEEK_API_KEY:
         raise HTTPException(status_code=500, detail="DEEPSEEK_API_KEY not configured")
 
-    payload = {
-        "model": DEEPSEEK_MODEL,
-        "messages": [{"role": "system", "content": system_prompt}] + history_messages,
-        "max_tokens": DEEPSEEK_MAX_TOKENS,
-        "temperature": DEEPSEEK_TEMPERATURE,
-    }
-
     headers = {
         "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
         "Content-Type": "application/json",
     }
     url = f"{DEEPSEEK_BASE_URL}/chat/completions"
+    messages = [{"role": "system", "content": system_prompt}] + history_messages
 
-    # Ate 2 tentativas no total, cobrindo dois casos transitorios:
+    # Ate 2 tentativas no total, cobrindo tres casos transitorios:
     # - conexao reaproveitada (keep-alive) que o servidor remoto ja fechou
     #   (ConnectionError / RemoteDisconnected);
-    # - resposta HTTP 200 mas com conteudo vazio (acontece de vez em quando;
-    #   sem retry, o bot desistia na hora e respondia "nao consegui gerar uma
-    #   resposta agora" ao cliente, so respondendo de verdade se ele perguntasse
-    #   de novo).
+    # - resposta HTTP 200 mas com conteudo vazio;
+    # - resposta CORTADA por estourar o limite de tokens (finish_reason ==
+    #   "length" -- o sinal oficial da API, mais confiavel que so olhar o
+    #   texto). Nesse caso tenta de novo com o DOBRO de tokens, em vez de
+    #   mandar frase pela metade pro cliente (ex.: link cortado no meio).
     # Erros deterministicos (HTTP 4xx, formato invalido) NAO sao retentados --
     # tentar de novo so repetiria o mesmo erro.
+    max_tokens = DEEPSEEK_MAX_TOKENS
+    content = ""
     last_error: Optional[str] = None
     for attempt in range(2):
+        payload = {
+            "model": DEEPSEEK_MODEL,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": DEEPSEEK_TEMPERATURE,
+        }
         try:
             r = requests.post(url, headers=headers, json=payload, timeout=DEEPSEEK_TIMEOUT_S)
         except requests.exceptions.ConnectionError as e:
@@ -198,14 +201,26 @@ def deepseek_chat(system_prompt: str, history_messages: List[Dict[str, str]]) ->
 
         data: Dict[str, Any] = r.json()
         try:
-            content = str(data["choices"][0]["message"]["content"]).strip()
+            choice = data["choices"][0]
+            content = str(choice["message"]["content"]).strip()
+            finish_reason = choice.get("finish_reason")
         except Exception:
             raise HTTPException(status_code=502, detail="Invalid DeepSeek response format")
 
-        if content:
+        if content and finish_reason != "length":
             return content
-        last_error = "DeepSeek retornou conteudo vazio"
 
+        if finish_reason == "length":
+            last_error = f"resposta cortada por limite de tokens (max_tokens={max_tokens})"
+            max_tokens = min(max_tokens * 2, 4000)
+            print(f"[deepseek] {last_error}, tentando de novo com max_tokens={max_tokens}")
+        else:
+            last_error = "DeepSeek retornou conteudo vazio"
+
+    # Segunda tentativa tambem veio cortada/vazia: prefere devolver o texto
+    # (mesmo truncado) a um erro, se houver algum conteudo.
+    if content:
+        return content
     raise HTTPException(status_code=502, detail=f"DeepSeek request failed: {last_error}")
 
 
@@ -281,6 +296,12 @@ def diag() -> Dict[str, Any]:
     return {
         "firebase": firebase_store.diagnostics(),
         "deepseek": deepseek_balance(),
+        "config": {
+            "model": DEEPSEEK_MODEL,
+            "max_tokens": DEEPSEEK_MAX_TOKENS,
+            "temperature": DEEPSEEK_TEMPERATURE,
+            "timeout_s": DEEPSEEK_TIMEOUT_S,
+        },
     }
 
 

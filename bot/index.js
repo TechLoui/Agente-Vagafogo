@@ -545,7 +545,10 @@ async function safeSendText(remoteJid, text) {
 // no painel -- o cliente recebia o aviso generico, mas ninguem na equipe sabia.
 async function notifyReplyFailure(remoteJid, reason, fallbackText) {
   console.error("[BOT] Falha ao responder:", reason);
-  const sent = await safeSendText(remoteJid, fallbackText);
+  // Usa humanizedSend (nao safeSendText direto): respeita o mesmo atraso e
+  // simulacao de digitacao configurados no painel para QUALQUER mensagem do
+  // bot, em vez do aviso de erro sair na hora, fora do ritmo configurado.
+  const sent = await humanizedSend(remoteJid, fallbackText);
   const sendNote = sent.ok ? "" : ` | aviso tambem falhou ao enviar: ${sent.error}`;
   await conv.addMessage(remoteJid, {
     from: "bot",
