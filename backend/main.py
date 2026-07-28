@@ -40,7 +40,7 @@ DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "").strip()
 DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/")
 DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-v4-flash")
 DEEPSEEK_TIMEOUT_S = float(os.getenv("DEEPSEEK_TIMEOUT_S", "30"))
-DEEPSEEK_MAX_TOKENS = int(os.getenv("DEEPSEEK_MAX_TOKENS", "4000"))
+DEEPSEEK_MAX_TOKENS = int(os.getenv("DEEPSEEK_MAX_TOKENS", "8000"))
 DEEPSEEK_TEMPERATURE = float(os.getenv("DEEPSEEK_TEMPERATURE", "0.7"))
 
 SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_SECONDS", "7200"))  # 2h
@@ -174,9 +174,11 @@ def deepseek_chat(system_prompt: str, history_messages: List[Dict[str, str]]) ->
     #   "length" -- o sinal oficial da API, mais confiavel que so olhar o
     #   texto). Nesse caso tenta de novo com o DOBRO de tokens, em vez de
     #   mandar frase pela metade pro cliente (ex.: link cortado no meio).
-    #   Ja aconteceu de vir vazio com finish_reason=="length" mesmo em
-    #   max_tokens=2000 -- por isso o default subiu pra 4000 e o teto de
-    #   retry vai ate 12000, com uma 3a tentativa.
+    #   Ja aconteceu de vir cortada mesmo em max_tokens=2000 -- por isso o
+    #   default ja comeca alto (8000): a IA e cobrada pelo que GERA de fato,
+    #   nao pelo teto, entao nao ha custo em dar folga desde a 1a tentativa.
+    #   O retry (ate 16000) fica so como rede de seguranca para o caso raro
+    #   de precisar de ainda mais.
     # Erros deterministicos (HTTP 4xx, formato invalido) NAO sao retentados --
     # tentar de novo so repetiria o mesmo erro.
     max_tokens = DEEPSEEK_MAX_TOKENS
@@ -216,7 +218,7 @@ def deepseek_chat(system_prompt: str, history_messages: List[Dict[str, str]]) ->
 
         if finish_reason == "length":
             last_error = f"resposta cortada por limite de tokens (max_tokens={max_tokens})"
-            max_tokens = min(max_tokens * 2, 12000)
+            max_tokens = min(max_tokens * 2, 16000)
             print(f"[deepseek] {last_error}, tentando de novo com max_tokens={max_tokens}")
         else:
             last_error = "DeepSeek retornou conteudo vazio"
