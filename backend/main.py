@@ -40,7 +40,7 @@ DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "").strip()
 DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/")
 DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-v4-flash")
 DEEPSEEK_TIMEOUT_S = float(os.getenv("DEEPSEEK_TIMEOUT_S", "30"))
-DEEPSEEK_MAX_TOKENS = int(os.getenv("DEEPSEEK_MAX_TOKENS", "1000"))
+DEEPSEEK_MAX_TOKENS = int(os.getenv("DEEPSEEK_MAX_TOKENS", "4000"))
 DEEPSEEK_TEMPERATURE = float(os.getenv("DEEPSEEK_TEMPERATURE", "0.7"))
 
 SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_SECONDS", "7200"))  # 2h
@@ -166,7 +166,7 @@ def deepseek_chat(system_prompt: str, history_messages: List[Dict[str, str]]) ->
     url = f"{DEEPSEEK_BASE_URL}/chat/completions"
     messages = [{"role": "system", "content": system_prompt}] + history_messages
 
-    # Ate 2 tentativas no total, cobrindo tres casos transitorios:
+    # Ate 3 tentativas no total, cobrindo tres casos transitorios:
     # - conexao reaproveitada (keep-alive) que o servidor remoto ja fechou
     #   (ConnectionError / RemoteDisconnected);
     # - resposta HTTP 200 mas com conteudo vazio;
@@ -174,12 +174,16 @@ def deepseek_chat(system_prompt: str, history_messages: List[Dict[str, str]]) ->
     #   "length" -- o sinal oficial da API, mais confiavel que so olhar o
     #   texto). Nesse caso tenta de novo com o DOBRO de tokens, em vez de
     #   mandar frase pela metade pro cliente (ex.: link cortado no meio).
+    #   Ja aconteceu de vir vazio com finish_reason=="length" mesmo em
+    #   max_tokens=2000 -- por isso o default subiu pra 4000 e o teto de
+    #   retry vai ate 12000, com uma 3a tentativa.
     # Erros deterministicos (HTTP 4xx, formato invalido) NAO sao retentados --
     # tentar de novo so repetiria o mesmo erro.
     max_tokens = DEEPSEEK_MAX_TOKENS
     content = ""
     last_error: Optional[str] = None
-    for attempt in range(2):
+    attempts = 3
+    for attempt in range(attempts):
         payload = {
             "model": DEEPSEEK_MODEL,
             "messages": messages,
@@ -190,7 +194,7 @@ def deepseek_chat(system_prompt: str, history_messages: List[Dict[str, str]]) ->
             r = requests.post(url, headers=headers, json=payload, timeout=DEEPSEEK_TIMEOUT_S)
         except requests.exceptions.ConnectionError as e:
             last_error = str(e)
-            if attempt == 0:
+            if attempt < attempts - 1:
                 continue
             raise HTTPException(status_code=502, detail=f"DeepSeek request failed: {last_error}") from e
         except requests.RequestException as e:
@@ -212,12 +216,12 @@ def deepseek_chat(system_prompt: str, history_messages: List[Dict[str, str]]) ->
 
         if finish_reason == "length":
             last_error = f"resposta cortada por limite de tokens (max_tokens={max_tokens})"
-            max_tokens = min(max_tokens * 2, 4000)
+            max_tokens = min(max_tokens * 2, 12000)
             print(f"[deepseek] {last_error}, tentando de novo com max_tokens={max_tokens}")
         else:
             last_error = "DeepSeek retornou conteudo vazio"
 
-    # Segunda tentativa tambem veio cortada/vazia: prefere devolver o texto
+    # Ultima tentativa tambem veio cortada/vazia: prefere devolver o texto
     # (mesmo truncado) a um erro, se houver algum conteudo.
     if content:
         return content
