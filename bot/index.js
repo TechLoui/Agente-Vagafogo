@@ -712,6 +712,17 @@ async function handleDecryptFailure(msg) {
   const user = signalUser(peer);
   if (!user) return;
 
+  // Chega aqui sem passar por handleIncomingMessage: registra a atividade para
+  // o painel nao parecer parado durante uma tempestade de falha de decifragem.
+  lastEventAt = new Date().toISOString();
+  lastEventFrom = jid;
+  lastEventType = "decrypt_failed";
+  lastEventFromMe = !!msg?.key?.fromMe;
+
+  // "Bad MAC" = sessao dessincronizada. "Key used already or never filled" =
+  // contador do ratchet fora de ordem (mensagem repetida ou pulada).
+  const motivo = String(msg?.messageStubParameters?.[0] || "desconhecido").slice(0, 120);
+
   const now = Date.now();
   let f = decryptFailures.get(user);
   if (!f || now - f.firstAt > 5 * 60 * 1000) {
@@ -724,9 +735,10 @@ async function handleDecryptFailure(msg) {
     }
   }
   f.count += 1;
+  f.motivo = motivo;
   const isSelf = connectedNumber && user === connectedNumber;
-  lastError = `falha ao decifrar mensagem de ${user}${isSelf ? " (aparelho principal)" : ""}`;
-  console.error("[WA] Falha ao decifrar:", { de: peer, tentativas: f.count, proprioAparelho: !!isSelf });
+  lastError = `falha ao decifrar mensagem de ${user}${isSelf ? " (aparelho principal)" : ""}: ${motivo}`;
+  console.error("[WA] Falha ao decifrar:", { de: peer, tentativas: f.count, motivo, proprioAparelho: !!isSelf });
 
   if (f.count < DECRYPT_FAIL_THRESHOLD) return;
   if (now - f.resetAt < DECRYPT_RESET_COOLDOWN_MS) return;
@@ -756,14 +768,6 @@ async function handleIncomingMessage(msg) {
   const isUser = remoteJid.endsWith("@s.whatsapp.net");
   const isLidUser = remoteJid.endsWith("@lid");
   const isNewsletter = remoteJid.endsWith("@newsletter");
-
-  // O Baileys entrega a mensagem com este stub quando NAO conseguiu decifrar.
-  // Sem tratar aqui, o bot ficava mudo: a mensagem chegava, falhava no Signal e
-  // era descartada silenciosamente como "sem texto".
-  if (msg.messageStubType === CIPHERTEXT_STUB) {
-    if (!isStatus) await handleDecryptFailure(msg);
-    return;
-  }
 
   // Ignore statuses and channels/newsletters by default (they are not normal customer chats).
   if (isStatus || isNewsletter) {
@@ -1134,10 +1138,21 @@ async function startWhatsApp() {
       sock.ev.on("messages.upsert", async (upsert) => {
         if (!isCurrent()) return;
         if (!upsert?.messages?.length) return;
-        // "notify" indicates new incoming messages.
-        if (upsert.type && upsert.type !== "notify") return;
+        // "notify" = mensagem nova ao vivo. O que estava na fila enquanto o bot
+        // esteve fora chega como "append" -- o bot NAO responde essas (evita
+        // disparar um monte de resposta atrasada de uma vez).
+        const isNotify = !upsert.type || upsert.type === "notify";
         for (const msg of upsert.messages) {
           try {
+            // Falha de decifragem conta em QUALQUER tipo. E justamente no
+            // backlog pos-reconexao ("append") que a sessao quebrada aparece;
+            // filtrar por "notify" antes escondia exatamente o sintoma que
+            // precisamos detectar para disparar a renegociacao.
+            if (msg.messageStubType === CIPHERTEXT_STUB) {
+              if (msg?.key?.remoteJid !== "status@broadcast") await handleDecryptFailure(msg);
+              continue;
+            }
+            if (!isNotify) continue;
             await handleIncomingMessage(msg);
           } catch (e) {
             const msgErr = e?.message || String(e);
@@ -1213,7 +1228,7 @@ app.get("/api/whatsapp/status", requireUser, (req, res) => {
     // Contatos cuja sessao Signal esta falhando agora (diagnostico de "Bad MAC").
     decryptFailures: [...decryptFailures.entries()]
       .filter(([, f]) => f.count > 0)
-      .map(([user, f]) => ({ user, count: f.count, since: new Date(f.firstAt).toISOString() })),
+      .map(([user, f]) => ({ user, count: f.count, motivo: f.motivo || null, since: new Date(f.firstAt).toISOString() })),
   });
 });
 
