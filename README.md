@@ -148,10 +148,22 @@ BOT_URL=https://SEU-BOT.up.railway.app   # no servico do backend
   um derruba o outro (`Reason: 440` / connection replaced) e, enquanto isso, os
   dois gravam estado de sessao na mesma colecao do Firestore — e assim que a
   sessao Signal corrompe (`Bad MAC` em loop, bot para de receber).
-  No painel do Railway, servico do **bot** > **Settings** > **Deploy**:
-  - `Overlap` / "Overlap Seconds" = **0**
-  - `Replicas` = **1**
-  - `Serverless` / "Scale to zero" = **desligado**
+  O `bot/railway.json` ja fixa `overlapSeconds: 0` e `numReplicas: 1`. Se
+  preferir pelo painel: servico do **bot** > **Settings** > **Deploy** >
+  `Overlap` = **0**, `Replicas` = **1**, `Serverless`/"Scale to zero" =
+  **desligado**.
+
+### Deploy falhando com `##FORBIDDEN## repository forbidden`
+
+Falha na etapa **Initialization > Snapshot code**, antes do build. Nao e o
+codigo: o Railway perdeu acesso ao repositorio no GitHub. Para religar:
+
+1. GitHub > **Settings** > **Applications** > **Installed GitHub Apps** >
+   **Railway** > **Configure** — confirme que `Agente-Vagafogo` esta na lista
+   de repositorios permitidos (ou marque "All repositories").
+2. Se continuar, no Railway: servico > **Settings** > **Source** — desconecte
+   e reconecte o repositorio.
+3. Depois refaca o deploy do ultimo commit (**Redeploy** no painel).
 - Com **Firebase** configurado, a sessao fica no Firestore (recomendado) — nao precisa de volume.
   Sem Firebase, monte um volume persistente e aponte `AUTH_DIR` para ele.
 
