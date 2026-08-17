@@ -53,6 +53,11 @@ function envNumber(name, defaultValue) {
   return Number.isFinite(n) ? n : defaultValue;
 }
 
+// Marcador de build: sem isso nao da para saber, olhando so o /status, qual
+// versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
+const BUILD = "2026-08-17.4-idade-substitui-filtro-append";
+const STARTED_AT = new Date().toISOString();
+
 const PORT = envNumber("PORT", 8080);
 const BACKEND_URL = stripQuotes(process.env.BACKEND_URL || "");
 // Deve ficar ACIMA do pior caso do backend: DEEPSEEK_TIMEOUT_S (default 30s)
@@ -109,6 +114,13 @@ const GROQ_STT_TIMEOUT_MS = envNumber("GROQ_STT_TIMEOUT_MS", 45000);
 // ULTIMA mensagem) e responde TUDO de uma vez. Sem isso, 3 mensagens seguidas
 // viravam 3 respostas separadas (flood sem sentido).
 const REPLY_DEBOUNCE_MS = envNumber("REPLY_DEBOUNCE_MS", 8000);
+// Idade maxima para o bot AINDA responder. Toda mensagem e registrada na inbox,
+// mas uma que ficou horas parada na fila do WhatsApp nao deve gerar resposta
+// automatica agora -- responder um lote atrasado de uma vez e pior que o bug.
+// Isto substitui o filtro por tipo de upsert ("notify"/"append"), que era
+// errado: uma mensagem RECEM-ENVIADA tambem chega como "append" quando existe
+// fila acumulada, e era descartada em silencio, sem nem aparecer no log.
+const REPLY_MAX_AGE_MS = envNumber("REPLY_MAX_AGE_SECONDS", 300) * 1000;
 
 // ----- Autenticacao das rotas do painel -----
 const REQUIRE_AUTH = envFlag("REQUIRE_AUTH", false);
@@ -857,6 +869,19 @@ async function handleIncomingMessage(msg) {
   const convo = await conv.getConversation(remoteJid);
   const humano = !!(convo && convo.status === "human");
 
+  // Mensagem velha (fila acumulada durante uma queda): entra na inbox e acende
+  // a bolinha para um humano ver, mas o bot NAO responde automaticamente.
+  const idadeMs = msgAgeMs(msg);
+  const velha = idadeMs > REPLY_MAX_AGE_MS;
+  if (velha && LOG_LIFECYCLE) {
+    console.log("[ANTIGA] Registrada sem resposta automatica:", {
+      from: remoteJid,
+      id: msgId,
+      idadeMin: Math.round(idadeMs / 60000),
+    });
+  }
+  const podeResponder = !humano && !velha;
+
   const text = getTextFromBaileysMessage(msg.message);
   if (!text) {
     // Audio/imagem/etc.: registra na inbox (na ordem certa) mas o bot nao responde midia.
@@ -879,7 +904,7 @@ async function handleIncomingMessage(msg) {
         }
         // Transcricao (Groq/Whisper): o audio vira texto e o bot responde normal.
         const seconds = Number(m.audioMessage.seconds || 0);
-        if (dl.buffer && !humano && GROQ_API_KEY && (!seconds || seconds <= GROQ_STT_MAX_SECONDS)) {
+        if (dl.buffer && podeResponder && GROQ_API_KEY && (!seconds || seconds <= GROQ_STT_MAX_SECONDS)) {
           transcript = await transcribeAudio(dl.buffer, m.audioMessage.mimetype);
           if (transcript && LOG_INCOMING) {
             console.log("[STT]", { from: remoteJid, id: msgId, preview: transcript.replace(/\s+/g, " ").slice(0, 160) });
@@ -894,14 +919,14 @@ async function handleIncomingMessage(msg) {
         name: msg.pushName,
         mediaType,
         audioId,
-        incUnread: humano || !transcript,
+        incUnread: humano || velha || !transcript,
       });
 
       if (transcript) {
         // Audio transcrito entra na MESMA fila das mensagens de texto: se vier
         // junto de outras mensagens, tudo vira uma unica resposta.
         queueForReply(remoteJid, `[Mensagem de voz transcrita] ${transcript}`);
-      } else if (m && m.audioMessage && !humano) {
+      } else if (m && m.audioMessage && podeResponder) {
         // Fallback: nao deu para transcrever -> avisa e orienta a ligar para
         // falar com um humano. Cooldown por contato para nao repetir a cada audio.
         const c = getContact(remoteJid);
@@ -924,10 +949,10 @@ async function handleIncomingMessage(msg) {
   lastMessageFrom = remoteJid;
 
   // Notifica (bolinha) so quando precisa de humano. Se o bot vai responder, nao notifica.
-  await conv.addMessage(remoteJid, { from: "client", text, name: msg.pushName, incUnread: humano });
+  await conv.addMessage(remoteJid, { from: "client", text, name: msg.pushName, incUnread: !podeResponder });
 
-  if (humano) {
-    if (LOG_LIFECYCLE) console.log("[PAUSED] Conversa em atendimento humano:", remoteJid);
+  if (!podeResponder) {
+    if (humano && LOG_LIFECYCLE) console.log("[PAUSED] Conversa em atendimento humano:", remoteJid);
     return;
   }
 
@@ -1138,21 +1163,21 @@ async function startWhatsApp() {
       sock.ev.on("messages.upsert", async (upsert) => {
         if (!isCurrent()) return;
         if (!upsert?.messages?.length) return;
-        // "notify" = mensagem nova ao vivo. O que estava na fila enquanto o bot
-        // esteve fora chega como "append" -- o bot NAO responde essas (evita
-        // disparar um monte de resposta atrasada de uma vez).
-        const isNotify = !upsert.type || upsert.type === "notify";
+        // NAO filtra por upsert.type. Quando existe fila acumulada no WhatsApp,
+        // ate a mensagem RECEM-ENVIADA chega marcada como "append" -- descartar
+        // por tipo fazia a mensagem sumir sem UMA linha de log sequer, que foi
+        // exatamente o sintoma de "mando msg e nao aparece nada". Quem decide
+        // se responde e a IDADE da mensagem, dentro de handleIncomingMessage.
+        if (LOG_LIFECYCLE) {
+          console.log("[UPSERT]", { tipo: upsert.type || "(sem tipo)", qtd: upsert.messages.length });
+        }
         for (const msg of upsert.messages) {
           try {
-            // Falha de decifragem conta em QUALQUER tipo. E justamente no
-            // backlog pos-reconexao ("append") que a sessao quebrada aparece;
-            // filtrar por "notify" antes escondia exatamente o sintoma que
-            // precisamos detectar para disparar a renegociacao.
+            // Falha de decifragem: trata e nao segue adiante (nao ha conteudo).
             if (msg.messageStubType === CIPHERTEXT_STUB) {
               if (msg?.key?.remoteJid !== "status@broadcast") await handleDecryptFailure(msg);
               continue;
             }
-            if (!isNotify) continue;
             await handleIncomingMessage(msg);
           } catch (e) {
             const msgErr = e?.message || String(e);
@@ -1202,11 +1227,24 @@ function resetMemoryState() {
 }
 
 app.get("/", (req, res) => {
-  res.json({ ok: true, service: "bot", connected, ready, lastState, lastStateAt });
+  res.json({
+    ok: true,
+    service: "bot",
+    build: BUILD,
+    startedAt: STARTED_AT,
+    uptimeSec: Math.round(process.uptime()),
+    connected,
+    ready,
+    lastState,
+    lastStateAt,
+  });
 });
 
 app.get("/api/whatsapp/status", requireUser, (req, res) => {
   res.json({
+    build: BUILD,
+    startedAt: STARTED_AT,
+    uptimeSec: Math.round(process.uptime()),
     connected,
     ready,
     lastState,
