@@ -143,11 +143,15 @@ BOT_URL=https://SEU-BOT.up.railway.app   # no servico do backend
 ### Bot (Railway)
 - Desative "Serverless / Scale to zero" (o WhatsApp precisa ficar sempre ligado).
 - Use apenas 1 replica.
-- **Sem sobreposicao de deploy.** Por padrao o Railway sobe o container novo
-  ANTES de derrubar o velho. Os dois conectam com a MESMA sessao, um derruba o
-  outro (`Reason: 440` / connection replaced) e, enquanto isso, os dois gravam
-  estado de sessao na mesma colecao do Firestore — e assim que a sessao Signal
-  corrompe. O `bot/railway.json` ja fixa `overlapSeconds: 0` e `numReplicas: 1`.
+- **Sem sobreposicao de deploy** (importante). Por padrao o Railway sobe o
+  container novo ANTES de derrubar o velho. Os dois conectam com a MESMA sessao,
+  um derruba o outro (`Reason: 440` / connection replaced) e, enquanto isso, os
+  dois gravam estado de sessao na mesma colecao do Firestore — e assim que a
+  sessao Signal corrompe (`Bad MAC` em loop, bot para de receber).
+  No painel do Railway, servico do **bot** > **Settings** > **Deploy**:
+  - `Overlap` / "Overlap Seconds" = **0**
+  - `Replicas` = **1**
+  - `Serverless` / "Scale to zero" = **desligado**
 - Com **Firebase** configurado, a sessao fica no Firestore (recomendado) — nao precisa de volume.
   Sem Firebase, monte um volume persistente e aponte `AUTH_DIR` para ele.
 
