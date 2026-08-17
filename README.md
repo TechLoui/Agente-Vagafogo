@@ -155,15 +155,26 @@ BOT_URL=https://SEU-BOT.up.railway.app   # no servico do backend
 
 ### Deploy falhando com `##FORBIDDEN## repository forbidden`
 
-Falha na etapa **Initialization > Snapshot code**, antes do build. Nao e o
-codigo: o Railway perdeu acesso ao repositorio no GitHub. Para religar:
+Falha na etapa **Initialization > Snapshot code**, antes do build — o Railway
+nao conseguiu baixar o repositorio. Nao e o codigo do projeto.
 
-1. GitHub > **Settings** > **Applications** > **Installed GitHub Apps** >
-   **Railway** > **Configure** — confirme que `Agente-Vagafogo` esta na lista
-   de repositorios permitidos (ou marque "All repositories").
-2. Se continuar, no Railway: servico > **Settings** > **Source** — desconecte
-   e reconecte o repositorio.
-3. Depois refaca o deploy do ultimo commit (**Redeploy** no painel).
+**Cheque PRIMEIRO se o GitHub esta com problema**, antes de mexer em qualquer
+configuracao: https://www.githubstatus.com
+
+```bash
+curl -s https://www.githubstatus.com/api/v2/status.json
+curl -s https://www.githubstatus.com/api/v2/components.json | grep -B2 degraded
+```
+
+Se **Webhooks** ou **API Requests** estiverem degradados, e do lado do GitHub:
+o Railway falha o snapshot e para de receber os pushes (nem cria deployment
+novo). Nao adianta reconectar nada — espere normalizar e clique **Redeploy**
+no painel do Railway. Foi exatamente o que aconteceu em 17/08/2026.
+
+So se o GitHub estiver 100% operacional e o erro persistir e que vale checar
+acesso: GitHub > **Settings** > **Applications** > **Installed GitHub Apps** >
+**Railway** > **Configure** (repositorio na lista de permitidos) e, no Railway,
+servico > **Settings** > **Source**.
 - Com **Firebase** configurado, a sessao fica no Firestore (recomendado) — nao precisa de volume.
   Sem Firebase, monte um volume persistente e aponte `AUTH_DIR` para ele.
 
