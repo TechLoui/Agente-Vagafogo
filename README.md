@@ -21,6 +21,7 @@ Repositorio dividido em 3 apps:
   - `GET /api/whatsapp/qrcode`
   - `POST /api/whatsapp/logout`
   - `POST /api/whatsapp/reset`
+  - `POST /api/whatsapp/reset-sessions` (renegocia sessoes Signal **sem** deslogar)
 - Env principal: `BACKEND_URL`
 
 **2) backend (AI + Prompt)**
@@ -166,6 +167,40 @@ FIREBASE_SERVICE_ACCOUNT=...   # mesma chave do bot (JSON ou base64)
 1) Configure `VITE_API_URL` e `VITE_BOT_API_URL` no build
 2) `npm run build`
 3) Suba `frontend/dist/` na Hostinger
+
+## Bot conectado mas nao responde ("Bad MAC" nos logs)
+
+Sintoma: o painel mostra **conectado**, o envio pelo site funciona, mas nenhuma
+mensagem de cliente e processada. Nos logs, repetindo sem parar:
+
+```
+Session error:Error: Bad MAC Error: Bad MAC
+Failed to decrypt message with any known session...
+```
+
+Causa: o registro da sessao **Signal** guardado saiu de sincronia com o ratchet
+do remetente. O Baileys tenta decifrar sempre com o MESMO registro quebrado, e
+nunca converge sozinho. Quando o contato afetado e o **proprio aparelho**
+(`<numero-do-bot>.0`), a retentativa vira um loop que entope a fila de
+recebimento e o bot fica mudo para todo mundo.
+
+Correcao imediata (nao precisa reescanear o QR — `creds` e preservado):
+
+```bash
+# todas as sessoes
+curl -X POST https://SEU-BOT.up.railway.app/api/whatsapp/reset-sessions
+
+# ou apenas um contato
+curl -X POST https://SEU-BOT.up.railway.app/api/whatsapp/reset-sessions \
+  -H "Content-Type: application/json" \
+  -d '{"jid":"5562XXXXXXXX@s.whatsapp.net"}'
+```
+
+As sessoes sao renegociadas sozinhas na proxima mensagem de cada contato.
+Fora isso o bot ja se recupera automaticamente: apos
+`DECRYPT_FAIL_THRESHOLD` (default 3) falhas seguidas de um mesmo contato, ele
+invalida aquela sessao sozinho. Para acompanhar, `GET /api/whatsapp/status`
+agora traz o campo `decryptFailures`.
 
 ## Login do painel
 

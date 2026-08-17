@@ -96,6 +96,35 @@ function firebaseEnabled() {
 // Firestore document ids cannot contain "/".
 const fixId = (id) => String(id).replace(/\//g, "__").replace(/:/g, "-");
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// UMA escrita perdida aqui = sessao Signal corrompida PARA SEMPRE naquele
+// contato. O libsignal avanca o ratchet ao decifrar e SO DEPOIS manda salvar;
+// se o salvamento estourar excecao, o estado novo se perde enquanto o remetente
+// ja avancou -- e toda mensagem seguinte daquele contato falha com "Bad MAC",
+// em loop, sem se recuperar sozinho. Entao: tenta varias vezes e, no pior caso,
+// registra o erro em vez de propagar a excecao para o libsignal.
+const WRITE_ATTEMPTS = 5;
+async function persist(run, label) {
+  let delay = 250;
+  for (let attempt = 1; attempt <= WRITE_ATTEMPTS; attempt++) {
+    try {
+      await run();
+      if (attempt > 1) console.warn(`[firebase] escrita OK na tentativa ${attempt} (${label}).`);
+      return true;
+    } catch (e) {
+      const msg = (e && e.message) || String(e);
+      if (attempt === WRITE_ATTEMPTS) {
+        console.error(`[firebase] ESCRITA PERDIDA apos ${attempt} tentativas (${label}):`, msg);
+        return false;
+      }
+      await sleep(delay);
+      delay = Math.min(delay * 3, 8000);
+    }
+  }
+  return false;
+}
+
 // Serializa escritas por CHAVE (docId): duas escritas concorrentes para a
 // MESMA chave de sessao (ex.: dois eventos do Baileys atualizando a sessao do
 // mesmo contato quase ao mesmo tempo) podiam completar fora de ordem por
@@ -105,11 +134,13 @@ const fixId = (id) => String(id).replace(/\//g, "__").replace(/:/g, "-");
 // resposta, sem erro visivel). Encadear as escritas por id garante que
 // completam na MESMA ordem em que foram emitidas.
 const writeQueues = new Map(); // docId -> promise da ultima escrita pendente
-function enqueueWrite(docId, fn) {
+function enqueueWrite(docId, run, label) {
   const prev = writeQueues.get(docId) || Promise.resolve();
-  const next = prev.then(fn, fn);
+  // persist() nunca rejeita -> a corrente nunca fica com promise rejeitada
+  // solta (antes, o .finally() orfao virava UnhandledRejection a cada falha).
+  const next = prev.then(() => persist(run, label));
   writeQueues.set(docId, next);
-  next.finally(() => {
+  next.then(() => {
     if (writeQueues.get(docId) === next) writeQueues.delete(docId);
   });
   return next;
@@ -117,17 +148,24 @@ function enqueueWrite(docId, fn) {
 
 /**
  * @param {string} collectionName Firestore collection holding this session's keys.
- * @returns {Promise<{state: object, saveCreds: Function, clearAll: Function}>}
+ * @returns {Promise<{state, saveCreds, clearAll, clearSessions, listSessionIds, revoke}>}
  */
 async function useFirestoreAuthState(collectionName) {
   const db = initFirebase();
   if (!db) throw new Error("Firestore not initialized");
   const col = db.collection(collectionName);
 
+  // Quando um socket antigo e substituido (reconexao/redeploy), ele ainda pode
+  // ter jobs de decrypt em voo que tentam gravar sessao. Essas escritas sao
+  // ESTADO VELHO e sobrescreviam o estado do socket novo -> "Bad MAC". Depois
+  // de revoke() este state vira somente-leitura.
+  let revoked = false;
+
   const writeData = async (id, data) => {
+    if (revoked) return;
     const value = JSON.stringify(data, BufferJSON.replacer);
     const docId = fixId(id);
-    await enqueueWrite(docId, () => col.doc(docId).set({ value }));
+    await enqueueWrite(docId, () => col.doc(docId).set({ value }), `set ${docId}`);
   };
   const readData = async (id) => {
     const snap = await col.doc(fixId(id)).get();
@@ -137,8 +175,9 @@ async function useFirestoreAuthState(collectionName) {
     return JSON.parse(raw, BufferJSON.reviver);
   };
   const removeData = async (id) => {
+    if (revoked) return;
     const docId = fixId(id);
-    await enqueueWrite(docId, () => col.doc(docId).delete().catch(() => {}));
+    await enqueueWrite(docId, () => col.doc(docId).delete(), `delete ${docId}`);
   };
 
   const creds = (await readData("creds")) || initAuthCreds();
@@ -175,6 +214,15 @@ async function useFirestoreAuthState(collectionName) {
 
   const saveCreds = () => writeData("creds", state.creds);
 
+  const deleteRefs = async (refs) => {
+    for (let i = 0; i < refs.length; i += 400) {
+      const batch = db.batch();
+      refs.slice(i, i + 400).forEach((r) => batch.delete(r));
+      await batch.commit();
+    }
+    return refs.length;
+  };
+
   // Delete every stored key/cred for this session (used on logout/reset).
   const clearAll = async () => {
     while (true) {
@@ -187,7 +235,29 @@ async function useFirestoreAuthState(collectionName) {
     }
   };
 
-  return { state, saveCreds, clearAll };
+  // Ids das sessoes Signal guardadas (sem o prefixo "session-"). Com `user`,
+  // filtra so as daquele contato -- um contato tem uma sessao POR APARELHO
+  // ("<user>.0", "<user>.1", ...), e todas precisam cair juntas.
+  const listSessionIds = async (user) => {
+    const prefix = user ? fixId(`session-${user}.`) : "session-";
+    const refs = await col.listDocuments();
+    return refs.filter((r) => r.id.startsWith(prefix)).map((r) => r.id.slice("session-".length));
+  };
+
+  // Apaga SO as sessoes Signal, preservando `creds` -- o par continua valido e
+  // o cliente NAO precisa reescanear o QR. As sessoes sao renegociadas sozinhas
+  // na proxima mensagem de cada contato.
+  const clearSessions = async (user) => {
+    const prefix = user ? fixId(`session-${user}.`) : "session-";
+    const refs = (await col.listDocuments()).filter((r) => r.id.startsWith(prefix));
+    return deleteRefs(refs);
+  };
+
+  const revoke = () => {
+    revoked = true;
+  };
+
+  return { state, saveCreds, clearAll, clearSessions, listSessionIds, revoke };
 }
 
 module.exports = { initFirebase, firebaseEnabled, useFirestoreAuthState };

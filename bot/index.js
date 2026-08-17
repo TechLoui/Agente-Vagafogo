@@ -11,7 +11,9 @@ const {
   DisconnectReason,
   fetchLatestBaileysVersion,
   useMultiFileAuthState,
+  makeCacheableSignalKeyStore,
   downloadMediaMessage,
+  proto,
 } = require("@whiskeysockets/baileys");
 const admin = require("firebase-admin");
 const { firebaseEnabled, useFirestoreAuthState, initFirebase } = require("./firebaseAuthState");
@@ -142,6 +144,20 @@ let sock = null;
 let startInFlight = null;
 // Clears the persisted WhatsApp session (Firestore docs or local-disk folder).
 let clearAuthFn = null;
+// Apaga SO as sessoes Signal (preserva creds -> nao precisa reescanear o QR).
+let clearSessionsFn = null;
+// Lista os ids de sessao Signal guardados (para invalidar via keys.set(null)).
+let listSessionIdsFn = null;
+// Congela o auth state do socket anterior (ver comentario em firebaseAuthState).
+let revokeAuthFn = null;
+// Store de chaves JA ENTREGUE ao socket (com cache). Precisa ser este objeto ao
+// invalidar sessao: escrever direto no Firestore deixaria o cache servindo o
+// registro velho e a recuperacao nao aconteceria.
+let authKeys = null;
+// Cada socket recebe uma geracao. Handlers de sockets antigos viram no-op, para
+// um socket morto nao mexer em estado global (nem agendar reconexao) por cima
+// do socket atual.
+let socketGeneration = 0;
 // So conecta/gera QR quando ja existe sessao salva OU quando o painel pede o QR.
 // Evita ficar gerando QR (e gastando memoria/log) sem ninguem ter clicado em conectar.
 let qrRequested = false;
@@ -238,6 +254,9 @@ function seenCallId(id) {
   }
   return false;
 }
+
+// Ultimo telefone ja gravado por jid (evita reescrever o mesmo valor).
+const knownPhones = new Map();
 
 // Puxa a foto de perfil do cliente (throttle em memoria) e salva na conversa.
 const photoFetchAt = new Map();
@@ -656,6 +675,70 @@ async function flushPendingReplies(jid) {
   }
 }
 
+// ----- Recuperacao de sessao Signal corrompida ("Bad MAC") -----
+// Quando o registro de sessao guardado sai de sincronia com o ratchet do
+// remetente, TODA mensagem daquele contato falha a decifragem, para sempre: o
+// Baileys tenta de novo com o MESMO registro quebrado e nunca converge. A saida
+// e apagar o registro -- ai o par manda um `pkmsg` e a sessao e renegociada do
+// zero. `creds` continua intacto, entao ninguem precisa reescanear o QR.
+// Tolerante a renomeacao no WAProto: o valor do enum e estavel (2).
+const CIPHERTEXT_STUB = proto?.WebMessageInfo?.StubType?.CIPHERTEXT ?? 2;
+const signalUser = (jid) => String(jid || "").split("@")[0].split(":")[0];
+
+// Falhas de decifragem por contato + trava para nao resetar em duplicidade.
+const decryptFailures = new Map(); // user -> { count, firstAt, resetAt }
+const DECRYPT_FAIL_THRESHOLD = envNumber("DECRYPT_FAIL_THRESHOLD", 3);
+// Nao reseta a mesma sessao repetidamente: apos um reset, o par precisa de um
+// tempo para mandar o pkmsg novo.
+const DECRYPT_RESET_COOLDOWN_MS = envNumber("DECRYPT_RESET_COOLDOWN_MS", 120000);
+
+// Invalida as sessoes de `user` (ou TODAS quando omitido) passando por
+// keys.set(null): isso limpa o cache em memoria do Baileys E o armazenamento.
+async function resetSignalSessions(user) {
+  if (!authKeys || !listSessionIdsFn) return 0;
+  const ids = await listSessionIdsFn(user);
+  if (!ids.length) return 0;
+  const session = {};
+  for (const id of ids) session[id] = null;
+  await authKeys.set({ session });
+  console.warn("[WA] Sessoes Signal invalidadas (renegociacao automatica):", { user: user || "TODAS", total: ids.length });
+  return ids.length;
+}
+
+async function handleDecryptFailure(msg) {
+  const jid = msg?.key?.remoteJid || null;
+  // Em grupo quem cifra e o participante, nao o grupo.
+  const peer = msg?.key?.participant || jid;
+  const user = signalUser(peer);
+  if (!user) return;
+
+  const now = Date.now();
+  let f = decryptFailures.get(user);
+  if (!f || now - f.firstAt > 5 * 60 * 1000) {
+    f = { count: 0, firstAt: now, resetAt: 0 };
+    decryptFailures.set(user, f);
+  }
+  if (decryptFailures.size > 500) {
+    for (const [k, v] of decryptFailures) {
+      if (now - v.firstAt > 5 * 60 * 1000) decryptFailures.delete(k);
+    }
+  }
+  f.count += 1;
+  const isSelf = connectedNumber && user === connectedNumber;
+  lastError = `falha ao decifrar mensagem de ${user}${isSelf ? " (aparelho principal)" : ""}`;
+  console.error("[WA] Falha ao decifrar:", { de: peer, tentativas: f.count, proprioAparelho: !!isSelf });
+
+  if (f.count < DECRYPT_FAIL_THRESHOLD) return;
+  if (now - f.resetAt < DECRYPT_RESET_COOLDOWN_MS) return;
+  f.resetAt = now;
+  f.count = 0;
+  try {
+    await resetSignalSessions(user);
+  } catch (e) {
+    console.error("[WA] Falha ao invalidar sessao:", e?.message || e);
+  }
+}
+
 async function handleIncomingMessage(msg) {
   const remoteJid = msg?.key?.remoteJid || null;
   const fromMe = !!msg?.key?.fromMe;
@@ -673,6 +756,14 @@ async function handleIncomingMessage(msg) {
   const isUser = remoteJid.endsWith("@s.whatsapp.net");
   const isLidUser = remoteJid.endsWith("@lid");
   const isNewsletter = remoteJid.endsWith("@newsletter");
+
+  // O Baileys entrega a mensagem com este stub quando NAO conseguiu decifrar.
+  // Sem tratar aqui, o bot ficava mudo: a mensagem chegava, falhava no Signal e
+  // era descartada silenciosamente como "sem texto".
+  if (msg.messageStubType === CIPHERTEXT_STUB) {
+    if (!isStatus) await handleDecryptFailure(msg);
+    return;
+  }
 
   // Ignore statuses and channels/newsletters by default (they are not normal customer chats).
   if (isStatus || isNewsletter) {
@@ -749,8 +840,13 @@ async function handleIncomingMessage(msg) {
   // Foto de perfil do cliente (throttle interno) -> aparece como avatar na inbox.
   void maybeFetchPhoto(remoteJid);
   // Numero real (corrige contatos @lid que mostravam um id, nao o telefone).
+  // So grava quando MUDA: antes era uma escrita no Firestore por mensagem
+  // recebida, sempre com o mesmo valor -- puro consumo de cota.
   const phone = realPhone(remoteJid, msg);
-  if (phone) void conv.updateMeta(remoteJid, { phone });
+  if (phone && knownPhones.get(remoteJid) !== phone) {
+    knownPhones.set(remoteJid, phone);
+    void conv.updateMeta(remoteJid, { phone });
+  }
 
   // O bot responde TODOS os contatos (salvos ou nao). So para de responder uma
   // conversa quando um humano assume o atendimento (status "human") pelo painel.
@@ -907,10 +1003,21 @@ async function startWhatsApp() {
 
   startInFlight = (async () => {
     try {
+      // Invalida a geracao anterior ANTES de derrubar o socket: handlers e
+      // escritas de auth do socket velho param de valer imediatamente.
+      const generation = ++socketGeneration;
+      const isCurrent = () => generation === socketGeneration;
+
       if (sock) {
         try {
           sock.end(new Error("Restarting"));
         } catch {}
+      }
+      if (revokeAuthFn) {
+        try {
+          revokeAuthFn();
+        } catch {}
+        revokeAuthFn = null;
       }
 
       lastState = "starting";
@@ -926,6 +1033,9 @@ async function startWhatsApp() {
         state = fbAuth.state;
         saveCreds = fbAuth.saveCreds;
         clearAuthFn = fbAuth.clearAll;
+        clearSessionsFn = fbAuth.clearSessions;
+        listSessionIdsFn = fbAuth.listSessionIds;
+        revokeAuthFn = fbAuth.revoke;
         if (LOG_LIFECYCLE) console.log("[WA] Auth state: Firestore collection", AUTH_COLLECTION);
       } else {
         const fileAuth = await useMultiFileAuthState(authPath);
@@ -936,6 +1046,28 @@ async function startWhatsApp() {
             fs.rmSync(authPath, { recursive: true, force: true });
           } catch {}
         };
+        const sessionFiles = (user) => {
+          const prefix = user ? `session-${String(user).replace(/:/g, "-")}.` : "session-";
+          try {
+            return fs
+              .readdirSync(authPath)
+              .filter((f) => f.startsWith(prefix) && f.endsWith(".json"))
+              .map((f) => f.slice("session-".length, -".json".length));
+          } catch {
+            return [];
+          }
+        };
+        listSessionIdsFn = async (user) => sessionFiles(user);
+        clearSessionsFn = async (user) => {
+          const ids = sessionFiles(user);
+          for (const id of ids) {
+            try {
+              fs.rmSync(path.join(authPath, `session-${id}.json`), { force: true });
+            } catch {}
+          }
+          return ids.length;
+        };
+        revokeAuthFn = null;
         if (LOG_LIFECYCLE) console.log("[WA] Auth state: local disk", authPath);
       }
 
@@ -949,6 +1081,8 @@ async function startWhatsApp() {
       // Sem sessao salva e ninguem pediu o QR -> fica ocioso (QR so sob demanda).
       if (!hasSession && !qrRequested) {
         sock = null;
+        // Nao deixa apontando para o store do socket anterior (ja revogado).
+        authKeys = null;
         connected = false;
         ready = false;
         qrCodeBase64 = "";
@@ -966,9 +1100,16 @@ async function startWhatsApp() {
         level: process.env.BAILEYS_LOG_LEVEL || "silent",
       });
 
+      // SEM cache, cada decifragem virava ida e volta ao Firestore (~100-300ms).
+      // O Baileys processa as mensagens recebidas em fila unica, entao essa
+      // latencia se acumula: um contato com sessao quebrada gera retentativa em
+      // loop, entope a fila e as mensagens dos clientes param de ser
+      // processadas -- o bot fica "mudo" mesmo conectado.
+      authKeys = makeCacheableSignalKeyStore(state.keys, logger);
+
       sock = makeWASocket({
         version,
-        auth: state,
+        auth: { creds: state.creds, keys: authKeys },
         logger,
         printQRInTerminal: false,
         browser: ["Atom Chatbot", "Chrome", "1.0.0"],
@@ -977,12 +1118,21 @@ async function startWhatsApp() {
         generateHighQualityLinkPreview: true,
       });
 
-      sock.ev.on("creds.update", saveCreds);
-      sock.ev.on("connection.update", (u) => void onConnectionUpdate(u));
-      sock.ev.on("call", (calls) => void handleCall(calls));
-      sock.ev.on("messages.update", (updates) => handleMessageStatusUpdate(updates));
+      sock.ev.on("creds.update", () => {
+        if (isCurrent()) void saveCreds();
+      });
+      sock.ev.on("connection.update", (u) => {
+        if (isCurrent()) void onConnectionUpdate(u);
+      });
+      sock.ev.on("call", (calls) => {
+        if (isCurrent()) void handleCall(calls);
+      });
+      sock.ev.on("messages.update", (updates) => {
+        if (isCurrent()) handleMessageStatusUpdate(updates);
+      });
 
       sock.ev.on("messages.upsert", async (upsert) => {
+        if (!isCurrent()) return;
         if (!upsert?.messages?.length) return;
         // "notify" indicates new incoming messages.
         if (upsert.type && upsert.type !== "notify") return;
@@ -1032,6 +1182,8 @@ function resetMemoryState() {
   lastReplyPreview = null;
   lastReplyError = null;
   recentMessageIds.clear();
+  decryptFailures.clear();
+  knownPhones.clear();
 }
 
 app.get("/", (req, res) => {
@@ -1058,6 +1210,10 @@ app.get("/api/whatsapp/status", requireUser, (req, res) => {
     lastReplyPreview,
     lastReplyError,
     handover: { modo: "manual" },
+    // Contatos cuja sessao Signal esta falhando agora (diagnostico de "Bad MAC").
+    decryptFailures: [...decryptFailures.entries()]
+      .filter(([, f]) => f.count > 0)
+      .map(([user, f]) => ({ user, count: f.count, since: new Date(f.firstAt).toISOString() })),
   });
 });
 
@@ -1098,6 +1254,36 @@ app.get("/api/whatsapp/qrcode", requireUser, async (req, res) => {
   qrRequested = true;
   void startWhatsApp();
   res.status(202).json({ message: "Gerando QR code, aguarde..." });
+});
+
+// Renegocia as sessoes Signal SEM deslogar: apaga so os registros "session-*"
+// e preserva `creds`. Use quando os logs enchem de "Bad MAC" / "Failed to
+// decrypt message with any known session" e o bot para de receber mensagens.
+// Body opcional: { jid: "5562...@s.whatsapp.net" } para resetar um contato so.
+app.post("/api/whatsapp/reset-sessions", requireUser, async (req, res) => {
+  try {
+    const jid = stripQuotes((req.body && req.body.jid) || "");
+    const user = jid ? signalUser(jid) : undefined;
+    // Preferir keys.set(null): limpa o cache em memoria do Baileys junto. Se o
+    // socket ainda nao subiu, cai no apagamento direto do armazenamento.
+    let total = 0;
+    if (authKeys && listSessionIdsFn) {
+      total = await resetSignalSessions(user);
+    } else if (clearSessionsFn) {
+      total = await clearSessionsFn(user);
+    } else {
+      return res.status(409).json({ ok: false, error: "Auth state nao inicializado" });
+    }
+    decryptFailures.clear();
+    res.json({
+      ok: true,
+      sessoesRemovidas: total,
+      escopo: user || "todas",
+      message: "Sessoes Signal apagadas. Sao renegociadas sozinhas na proxima mensagem; o QR continua valido.",
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e?.message || String(e) });
+  }
 });
 
 app.post("/api/whatsapp/logout", requireUser, async (req, res) => {
