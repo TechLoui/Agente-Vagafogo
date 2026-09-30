@@ -55,7 +55,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-09-30.4-pix-idempotente-lead-unico";
+const BUILD = "2026-09-30.5-identidade-real-contato";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -338,8 +338,47 @@ function seenCallId(id) {
   return false;
 }
 
-// Ultimo telefone ja gravado por jid (evita reescrever o mesmo valor).
+// Identidade real conhecida por JID. O numero de um @lid e anonimo e nunca
+// pode ser tratado como telefone; aguardamos o mapeamento PN do WhatsApp.
 const knownPhones = new Map();
+const knownNames = new Map();
+
+function normalizeRealPhone(value) {
+  const raw = String(value || "").split("@")[0].split(":")[0].replace(/\D/g, "");
+  return raw.length >= 10 && raw.length <= 15 ? raw : null;
+}
+
+function normalizeContactName(value) {
+  const name = String(value || "").replace(/\s+/g, " ").trim().slice(0, 120);
+  if (name.length < 2 || /^\+?[\d\s().-]+$/.test(name)) return null;
+  if (/^(contato|cliente|usuario|usuário|whatsapp|sem nome)$/i.test(name)) return null;
+  return name;
+}
+
+function phoneFromJid(jid) {
+  return String(jid || "").endsWith("@s.whatsapp.net") ? normalizeRealPhone(jid) : null;
+}
+
+function rememberIdentity(keys, phoneValue, nameValue) {
+  const phone = normalizeRealPhone(phoneValue);
+  const name = normalizeContactName(nameValue);
+  for (const key of [...new Set((keys || []).filter(Boolean).map(String))]) {
+    if (phone) knownPhones.set(key, phone);
+    if (name) knownNames.set(key, name);
+    void conv.getConversation(key).then((active) => {
+      if (active) return conv.updateMeta(key, { ...(phone ? { phone } : {}), ...(name ? { name } : {}) });
+      return undefined;
+    });
+  }
+}
+
+function rememberContact(contact) {
+  if (!contact) return;
+  const keys = [contact.id, contact.lid, contact.jid].filter(Boolean);
+  const phone = phoneFromJid(contact.jid) || phoneFromJid(contact.id);
+  const name = contact.name || contact.notify || contact.verifiedName;
+  rememberIdentity(keys, phone, name);
+}
 
 // Puxa a foto de perfil do cliente (throttle) para a sessao efemera.
 const photoFetchAt = new Map();
@@ -360,10 +399,14 @@ async function maybeFetchPhoto(jid) {
 // Numero de telefone real do contato. Para @lid (LinkedID) o JID NAO e o numero,
 // entao tentamos o campo de telefone que o Baileys anexa.
 function realPhone(jid, msg) {
-  if (jid && jid.endsWith("@s.whatsapp.net")) return jid.split("@")[0].split(":")[0];
-  const pn = msg?.key?.senderPn || msg?.key?.participantPn || msg?.key?.peerRecipientPn || null;
-  if (pn) return String(pn).split("@")[0].split(":")[0];
-  return null;
+  const candidates = [
+    phoneFromJid(jid),
+    normalizeRealPhone(msg?.key?.senderPn),
+    normalizeRealPhone(msg?.key?.participantPn),
+    normalizeRealPhone(msg?.key?.peerRecipientPn),
+    knownPhones.get(jid),
+  ];
+  return candidates.find(Boolean) || null;
 }
 
 async function safeSendImage(remoteJid, media, caption) {
@@ -639,9 +682,20 @@ async function answerWithBackend(remoteJid, pergunta) {
   }
 
   try {
+    const phone = realPhone(remoteJid);
+    const contactName = knownNames.get(remoteJid) || null;
+    const sessionIdentity = phone
+      ? `whatsapp_${phone}`
+      : `whatsapp_unresolved_${String(remoteJid).replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 80)}`;
     const response = await axiosClient.post(
       `${BACKEND_URL}/ask`,
-      { pergunta, session_id: `whatsapp_${remoteJid}`, mode: "whatsapp" },
+      {
+        pergunta,
+        session_id: sessionIdentity,
+        mode: "whatsapp",
+        telefone: phone,
+        nome_contato: contactName,
+      },
       INTERNAL_API_TOKEN ? { headers: { "X-Internal-Token": INTERNAL_API_TOKEN } } : undefined
     );
 
@@ -894,11 +948,11 @@ async function handleIncomingMessage(msg) {
   // Foto de perfil do cliente (throttle interno) -> aparece durante a sessao ativa.
   void maybeFetchPhoto(remoteJid);
   // Numero real (corrige contatos @lid que mostravam um id, nao o telefone).
-  // Atualiza somente quando muda, dentro da memoria desta instancia.
   const phone = realPhone(remoteJid, msg);
-  if (phone && knownPhones.get(remoteJid) !== phone) {
-    knownPhones.set(remoteJid, phone);
-    void conv.updateMeta(remoteJid, { phone });
+  const contactName = normalizeContactName(msg.pushName);
+  rememberIdentity([remoteJid], phone, contactName);
+  if (phone || contactName) {
+    void conv.updateMeta(remoteJid, { ...(phone ? { phone } : {}), ...(contactName ? { name: contactName } : {}) });
   }
 
   // Controles persistentes guardam somente o modo, nunca o conteudo da conversa.
@@ -958,11 +1012,15 @@ async function handleIncomingMessage(msg) {
     console.log("[INCOMING]", { from: remoteJid, fromMe, id: msgId, preview });
   }
 
-  void notifyMainBackend("/internal/agente/eventos/inbound", {
-    telefone: phone || signalUser(remoteJid),
-    mensagem: text,
-    messageId: msgId || `sem-id-${Date.now()}`,
-  });
+  if (phone) {
+    void notifyMainBackend("/internal/agente/eventos/inbound", {
+      telefone: phone,
+      mensagem: text,
+      messageId: msgId || `sem-id-${Date.now()}`,
+    });
+  } else if (LOG_LIFECYCLE) {
+    console.log("[IDENTIDADE] Evento comercial adiado: telefone real ainda nao resolvido para", remoteJid);
+  }
 
   lastMessageAt = new Date().toISOString();
   lastMessageFrom = remoteJid;
@@ -1179,6 +1237,18 @@ async function startWhatsApp() {
       sock.ev.on("messages.update", (updates) => {
         if (isCurrent()) handleMessageStatusUpdate(updates);
       });
+      sock.ev.on("chats.phoneNumberShare", ({ lid, jid }) => {
+        if (isCurrent()) rememberIdentity([lid, jid], phoneFromJid(jid), knownNames.get(lid));
+      });
+      sock.ev.on("contacts.upsert", (items) => {
+        if (isCurrent()) for (const item of items || []) rememberContact(item);
+      });
+      sock.ev.on("contacts.update", (items) => {
+        if (isCurrent()) for (const item of items || []) rememberContact(item);
+      });
+      sock.ev.on("messaging-history.set", ({ contacts: historyContacts }) => {
+        if (isCurrent()) for (const item of historyContacts || []) rememberContact(item);
+      });
 
       sock.ev.on("messages.upsert", async (upsert) => {
         if (!isCurrent()) return;
@@ -1375,8 +1445,8 @@ app.get("/api/contacts", requireUserOrService, async (_req, res) => {
       ...(current || { id: String(jid).replace(/\//g, "__").replace(/:/g, "-"), jid }),
       status: control.mode,
       mode: control.mode,
-      phone: current?.phone || control.phone || signalUser(jid),
-      name: current?.name || control.name || null,
+      phone: current?.phone || knownPhones.get(jid) || control.phone || phoneFromJid(jid) || "",
+      name: current?.name || knownNames.get(jid) || control.name || null,
       blockReason: control.reason || null,
       controlUpdatedAt: control.updatedAt || null,
     });
