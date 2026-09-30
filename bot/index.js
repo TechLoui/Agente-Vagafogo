@@ -18,12 +18,13 @@ const {
 const admin = require("firebase-admin");
 const { firebaseEnabled, useFirestoreAuthState, initFirebase } = require("./firebaseAuthState");
 const conv = require("./conversationsStore");
+const contactControlStore = require("./contactControlStore");
 
 require("dotenv").config();
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: "8mb" }));
 
 function stripQuotes(value) {
   if (typeof value !== "string") return "";
@@ -55,11 +56,12 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-08-17.4-idade-substitui-filtro-append";
+const BUILD = "2026-09-30.2-reservas-campanhas-integradas";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
 const BACKEND_URL = stripQuotes(process.env.BACKEND_URL || "");
+const MAIN_BACKEND_URL = stripQuotes(process.env.MAIN_BACKEND_URL || "").replace(/\/+$/, "");
 // Deve ficar ACIMA do pior caso do backend: DEEPSEEK_TIMEOUT_S (default 30s)
 // vezes ate 3 tentativas (retry em erro de conexao/resposta cortada por
 // tokens) = ate ~90s. Sem essa folga o bot desiste e manda "erro" antes do
@@ -83,7 +85,7 @@ const CONFIG_COLLECTION = stripQuotes(process.env.CONFIG_COLLECTION || "atom_cha
 const CONFIG_DOC = stripQuotes(process.env.CONFIG_DOC || "config") || "config";
 
 // Atendimento humano: controle 100% EXPLICITO pelo painel (botoes Assumir/Devolver),
-// gravado no status da conversa no Firestore. Sem pausa automatica por fromMe nem
+// com apenas o modo persistido no Firestore. O conteudo fica na memoria. Sem pausa automatica por fromMe nem
 // retomada por inatividade (essa logica automatica era a fonte dos travamentos).
 // Janela de seguranca: um fromMe que chega logo apos o bot enviar para o MESMO
 // contato e o eco da propria mensagem do bot (corrida de evento do Baileys),
@@ -144,13 +146,35 @@ async function requireUser(req, res, next) {
 
 // Exige o segredo interno (chamadas vindas do backend, ex.: enviar mensagem).
 function requireService(req, res, next) {
-  if (!REQUIRE_AUTH) return next();
+  if (!INTERNAL_API_TOKEN) {
+    return res.status(503).json({ error: "INTERNAL_API_TOKEN nao configurado" });
+  }
   const t = req.headers["x-internal-token"];
-  if (INTERNAL_API_TOKEN && t === INTERNAL_API_TOKEN) return next();
+  if (t === INTERNAL_API_TOKEN) return next();
   return res.status(401).json({ error: "Nao autorizado" });
 }
 
+// Rotas consumidas tanto pelo painel antigo quanto pelo backend principal.
+function requireUserOrService(req, res, next) {
+  if (!REQUIRE_AUTH) return next();
+  const token = req.headers["x-internal-token"];
+  if (INTERNAL_API_TOKEN && token === INTERNAL_API_TOKEN) return next();
+  return requireUser(req, res, next);
+}
+
 const axiosClient = axios.create({ timeout: BACKEND_TIMEOUT_MS });
+
+async function notifyMainBackend(pathname, payload) {
+  if (!MAIN_BACKEND_URL || !INTERNAL_API_TOKEN) return;
+  try {
+    await axios.post(`${MAIN_BACKEND_URL}${pathname}`, payload, {
+      headers: { "X-Internal-Token": INTERNAL_API_TOKEN },
+      timeout: 10000,
+    });
+  } catch (error) {
+    if (LOG_LIFECYCLE) console.warn("[INTEGRACAO] Evento nao entregue ao Vagafogo:", error?.message || error);
+  }
+}
 
 let sock = null;
 let startInFlight = null;
@@ -199,8 +223,68 @@ function resetReconnect() {
 
 // Estado de handover por contato: remoteJid -> { paused, lastActivityAt }
 const contacts = new Map();
+// O modo e persistente, mas nao contem conversa: bot | human | blocked.
+const contactModes = new Map();
+let contactModesLoaded = false;
+let contactModesLoading = null;
+let contactModesLoadError = null;
+let contactModesRetryAt = 0;
 // Ids de mensagens que NOS enviamos, para distinguir bot x atendente humano.
 const botSentIds = new Set();
+
+async function ensureContactModesLoaded() {
+  if (contactModesLoaded) return;
+  if (contactModesLoadError && Date.now() < contactModesRetryAt) throw contactModesLoadError;
+  if (!contactModesLoading) {
+    contactModesLoading = contactControlStore.loadAll().then((items) => {
+      for (const item of items) {
+        if (item?.jid && ["bot", "human", "blocked"].includes(item.mode)) {
+          contactModes.set(item.jid, item);
+        }
+      }
+      contactModesLoaded = true;
+      contactModesLoadError = null;
+    }).catch((error) => {
+      contactModesLoadError = error instanceof Error ? error : new Error(String(error));
+      contactModesRetryAt = Date.now() + 30_000;
+      throw contactModesLoadError;
+    }).finally(() => {
+      contactModesLoading = null;
+    });
+  }
+  await contactModesLoading;
+}
+
+async function getContactMode(jid) {
+  try {
+    await ensureContactModesLoaded();
+  } catch {
+    // Falha fechada: se nao podemos conferir a lista persistente de bloqueios,
+    // nenhuma mensagem automatica ou manual sai do gateway.
+    return "unavailable";
+  }
+  return contactModes.get(jid)?.mode || "bot";
+}
+
+async function setContactMode(jid, mode, extra = {}) {
+  await ensureContactModesLoaded();
+  let saved;
+  if (mode === "bot") {
+    await contactControlStore.remove(jid);
+    contactModes.delete(jid);
+    saved = { jid, mode, updatedAt: Date.now() };
+  } else {
+    saved = await contactControlStore.save(jid, mode, extra);
+    contactModes.set(jid, saved);
+  }
+  await conv.setStatus(jid, mode, { lastActivityAt: Date.now() });
+  if (mode !== "bot") {
+    const pending = pendingReplies.get(jid);
+    if (pending?.timer) clearTimeout(pending.timer);
+    pendingReplies.delete(jid);
+  }
+  return saved;
+}
 
 function getContact(jid) {
   let c = contacts.get(jid);
@@ -270,7 +354,7 @@ function seenCallId(id) {
 // Ultimo telefone ja gravado por jid (evita reescrever o mesmo valor).
 const knownPhones = new Map();
 
-// Puxa a foto de perfil do cliente (throttle em memoria) e salva na conversa.
+// Puxa a foto de perfil do cliente (throttle) para a sessao efemera.
 const photoFetchAt = new Map();
 async function maybeFetchPhoto(jid) {
   if (!sock || !jid) return;
@@ -315,17 +399,44 @@ async function downloadAudioBuffer(msg) {
   }
 }
 
-// Guarda o audio ja baixado no Firestore (base64), num doc separado por
-// mensagem. Nao depende do Firebase Storage. Retorna { ok, error }.
+// Guarda o audio apenas na sessao em memoria. Retorna { ok, error }.
 async function storeAudio(buffer, jid, msgId) {
   try {
-    if (!initFirebase()) return { ok: false, error: "firebase-off" };
     await conv.addAudio(jid, msgId, buffer.toString("base64"));
     return { ok: true, error: null };
   } catch (e) {
     const err = (e && e.message) || String(e);
     console.error("[audio] falha ao salvar:", err);
     return { ok: false, error: err.slice(0, 140) };
+  }
+}
+
+async function safeSendImage(remoteJid, media, caption) {
+  const mode = await getContactMode(remoteJid);
+  if (mode === "blocked" || mode === "unavailable") {
+    return { ok: false, error: mode === "blocked" ? "CONTACT_BLOCKED" : "CONTACT_CONTROLS_UNAVAILABLE" };
+  }
+  if (!sock || !ready) return { ok: false, error: "WhatsApp nao conectado" };
+  const dataUrl = String(media?.dataUrl || "");
+  const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
+  if (!match) return { ok: false, error: "INVALID_IMAGE_DATA" };
+  const buffer = Buffer.from(match[2], "base64");
+  if (!buffer.length || buffer.length > 5 * 1024 * 1024) return { ok: false, error: "INVALID_IMAGE_SIZE" };
+  try {
+    getContact(remoteJid).lastBotSendAt = Date.now();
+    const sent = await sock.sendMessage(remoteJid, {
+      image: buffer,
+      mimetype: match[1],
+      fileName: String(media?.filename || "vagafogo.png").slice(0, 120),
+      caption: String(caption || "").slice(0, 4096),
+    }, { timeoutMs: 25_000 });
+    rememberBotSentId(sent?.key?.id);
+    markActivity(remoteJid);
+    return { ok: true, error: null, messageId: sent?.key?.id || null };
+  } catch (e) {
+    const message = e?.message || String(e);
+    lastError = `sendImage failed: ${message}`;
+    return { ok: false, error: message };
   }
 }
 
@@ -376,6 +487,7 @@ function handleMessageStatusUpdate(updates) {
         status: WA_STATUS_LABEL[u.update.status] || u.update.status,
       });
     }
+    void notifyMainBackend("/internal/agente/eventos/ack", { messageId: id, ack: Number(u.update.status) });
   }
 }
 
@@ -538,10 +650,14 @@ async function humanizedSend(remoteJid, text) {
   return safeSendText(remoteJid, text);
 }
 
-// Retorna { ok, error }. Erros (timeout, sessao invalida, desconexao) NAO sao
+// Retorna { ok, error, messageId }. Erros (timeout, sessao invalida, desconexao) NAO sao
 // lancados: quem chama decide o que fazer (ex.: nao gravar como enviado no painel).
 async function safeSendText(remoteJid, text) {
   if (!text) return { ok: false, error: "texto vazio" };
+  const mode = await getContactMode(remoteJid);
+  if (mode === "blocked" || mode === "unavailable") {
+    return { ok: false, error: mode === "blocked" ? "CONTACT_BLOCKED" : "CONTACT_CONTROLS_UNAVAILABLE" };
+  }
   if (!sock) {
     const error = "WhatsApp socket not initialized";
     lastError = `sendMessage failed: ${error}`;
@@ -561,7 +677,7 @@ async function safeSendText(remoteJid, text) {
     if (LOG_LIFECYCLE) {
       console.log("[WA] Mensagem enviada:", { to: remoteJid, id: sent?.key?.id, preview: lastReplyPreview });
     }
-    return { ok: true, error: null };
+    return { ok: true, error: null, messageId: sent?.key?.id || null };
   } catch (e) {
     const msg = e?.message || String(e);
     lastError = `sendMessage failed: ${msg}`;
@@ -592,6 +708,7 @@ async function notifyReplyFailure(remoteJid, reason, fallbackText) {
 
 // Chama o backend (IA) com a(s) pergunta(s) e envia UMA resposta ao contato.
 async function answerWithBackend(remoteJid, pergunta) {
+  if (await getContactMode(remoteJid) !== "bot") return;
   if (!BACKEND_URL) {
     lastError = "BACKEND_URL is not configured";
     await notifyReplyFailure(remoteJid, "BACKEND_URL nao configurado", "Desculpe, o servidor esta sem configuracao (BACKEND_URL).");
@@ -601,7 +718,7 @@ async function answerWithBackend(remoteJid, pergunta) {
   try {
     const response = await axiosClient.post(
       `${BACKEND_URL}/ask`,
-      { pergunta, session_id: `whatsapp_${remoteJid}` },
+      { pergunta, session_id: `whatsapp_${remoteJid}`, mode: "whatsapp" },
       INTERNAL_API_TOKEN ? { headers: { "X-Internal-Token": INTERNAL_API_TOKEN } } : undefined
     );
 
@@ -612,7 +729,10 @@ async function answerWithBackend(remoteJid, pergunta) {
     }
 
     lastError = null;
-    const sent = await humanizedSend(remoteJid, reply);
+    const media = response?.data?.media;
+    const sent = media?.type === "image" && media?.dataUrl
+      ? await safeSendImage(remoteJid, media, reply)
+      : await humanizedSend(remoteJid, reply);
     if (sent.ok) {
       await conv.addMessage(remoteJid, { from: "bot", text: reply });
       // Bot respondeu -> sem bolinha de notificacao nesta conversa.
@@ -670,9 +790,9 @@ async function flushPendingReplies(jid) {
   if (LOG_LIFECYCLE) console.log("[QUEUE] Processando lote:", { from: jid, mensagens: texts.length });
   try {
     // Um humano pode ter assumido a conversa enquanto o lote aguardava.
-    const convo = await conv.getConversation(jid);
-    if (convo && convo.status === "human") {
-      if (LOG_LIFECYCLE) console.log("[PAUSED] Conversa assumida durante a espera:", jid);
+    const mode = await getContactMode(jid);
+    if (mode !== "bot") {
+      if (LOG_LIFECYCLE) console.log("[PAUSED] Resposta automatica impedida:", { jid, mode });
       return;
     }
     await answerWithBackend(jid, texts.join("\n"));
@@ -853,23 +973,22 @@ async function handleIncomingMessage(msg) {
     return;
   }
 
-  // Foto de perfil do cliente (throttle interno) -> aparece como avatar na inbox.
+  // Foto de perfil do cliente (throttle interno) -> aparece durante a sessao ativa.
   void maybeFetchPhoto(remoteJid);
   // Numero real (corrige contatos @lid que mostravam um id, nao o telefone).
-  // So grava quando MUDA: antes era uma escrita no Firestore por mensagem
-  // recebida, sempre com o mesmo valor -- puro consumo de cota.
+  // Atualiza somente quando muda, dentro da memoria desta instancia.
   const phone = realPhone(remoteJid, msg);
   if (phone && knownPhones.get(remoteJid) !== phone) {
     knownPhones.set(remoteJid, phone);
     void conv.updateMeta(remoteJid, { phone });
   }
 
-  // O bot responde TODOS os contatos (salvos ou nao). So para de responder uma
-  // conversa quando um humano assume o atendimento (status "human") pelo painel.
-  const convo = await conv.getConversation(remoteJid);
-  const humano = !!(convo && convo.status === "human");
+  // Controles persistentes guardam somente o modo, nunca o conteudo da conversa.
+  const contactMode = await getContactMode(remoteJid);
+  const humano = contactMode === "human";
+  const bloqueado = contactMode === "blocked" || contactMode === "unavailable";
 
-  // Mensagem velha (fila acumulada durante uma queda): entra na inbox e acende
+  // Mensagem velha (fila acumulada durante uma queda): entra na sessao e acende
   // a bolinha para um humano ver, mas o bot NAO responde automaticamente.
   const idadeMs = msgAgeMs(msg);
   const velha = idadeMs > REPLY_MAX_AGE_MS;
@@ -880,7 +999,7 @@ async function handleIncomingMessage(msg) {
       idadeMin: Math.round(idadeMs / 60000),
     });
   }
-  const podeResponder = !humano && !velha;
+  const podeResponder = !humano && !bloqueado && !velha;
 
   const text = getTextFromBaileysMessage(msg.message);
   if (!text) {
@@ -919,7 +1038,7 @@ async function handleIncomingMessage(msg) {
         name: msg.pushName,
         mediaType,
         audioId,
-        incUnread: humano || velha || !transcript,
+        incUnread: humano || bloqueado || velha || !transcript,
       });
 
       if (transcript) {
@@ -945,6 +1064,12 @@ async function handleIncomingMessage(msg) {
     console.log("[INCOMING]", { from: remoteJid, fromMe, id: msgId, preview });
   }
 
+  void notifyMainBackend("/internal/agente/eventos/inbound", {
+    telefone: phone || signalUser(remoteJid),
+    mensagem: text,
+    messageId: msgId || `sem-id-${Date.now()}`,
+  });
+
   lastMessageAt = new Date().toISOString();
   lastMessageFrom = remoteJid;
 
@@ -953,6 +1078,7 @@ async function handleIncomingMessage(msg) {
 
   if (!podeResponder) {
     if (humano && LOG_LIFECYCLE) console.log("[PAUSED] Conversa em atendimento humano:", remoteJid);
+    if (bloqueado && LOG_LIFECYCLE) console.log("[BLOCKED] Contato bloqueado; nenhuma resposta enviada:", remoteJid);
     return;
   }
 
@@ -1240,7 +1366,7 @@ app.get("/", (req, res) => {
   });
 });
 
-app.get("/api/whatsapp/status", requireUser, (req, res) => {
+app.get("/api/whatsapp/status", requireUserOrService, (req, res) => {
   res.json({
     build: BUILD,
     startedAt: STARTED_AT,
@@ -1262,7 +1388,16 @@ app.get("/api/whatsapp/status", requireUser, (req, res) => {
     lastReplyTo,
     lastReplyPreview,
     lastReplyError,
-    handover: { modo: "manual" },
+    handover: { modo: "manual", bloqueioPorContato: true },
+    contactControls: {
+      ready: contactModesLoaded && !contactModesLoadError,
+      lastError: contactModesLoadError?.message || null,
+    },
+    privacy: {
+      conversationStorage: "memory_only",
+      ttlSeconds: Math.max(15 * 60, Number(process.env.ACTIVE_SESSION_TTL_SECONDS || 12 * 60 * 60)),
+      firestoreMessages: false,
+    },
     // Contatos cuja sessao Signal esta falhando agora (diagnostico de "Bad MAC").
     decryptFailures: [...decryptFailures.entries()]
       .filter(([, f]) => f.count > 0)
@@ -1293,7 +1428,108 @@ app.post("/api/whatsapp/send", requireService, async (req, res) => {
   }
 });
 
-app.get("/api/whatsapp/qrcode", requireUser, async (req, res) => {
+// Envio transacional/campanha pelo backend principal. Nao assume atendimento
+// humano e respeita a lista de bloqueio do agente.
+app.post("/api/whatsapp/campaign-send", requireService, async (req, res) => {
+  const rawPhone = stripQuotes((req.body && req.body.phone) || "").replace(/\D/g, "");
+  const text = String((req.body && req.body.text) || "").trim();
+  const media = req.body?.media;
+  if (!rawPhone || !text) return res.status(400).json({ ok: false, error: "phone e text sao obrigatorios" });
+  if (!sock || !ready) return res.status(409).json({ ok: false, error: "WhatsApp nao conectado" });
+  const jid = `${rawPhone}@s.whatsapp.net`;
+  const sent = media?.dataUrl ? await safeSendImage(jid, media, text) : await safeSendText(jid, text);
+  if (!sent.ok) return res.status(sent.error === "CONTACT_BLOCKED" ? 409 : 502).json(sent);
+  return res.json({ ok: true, jid, messageId: sent.messageId || null, mediaSent: Boolean(media?.dataUrl) });
+});
+
+// Mensagens operacionais do sistema principal (por exemplo, PIX confirmado).
+// Usa o mesmo bloqueio por contato, mas nao altera modo nem historico.
+app.post("/api/whatsapp/transactional-send", requireService, async (req, res) => {
+  const rawPhone = stripQuotes((req.body && req.body.phone) || "").replace(/\D/g, "");
+  const text = String((req.body && req.body.text) || "").trim();
+  if (!rawPhone || !text) return res.status(400).json({ ok: false, error: "phone e text sao obrigatorios" });
+  if (!sock || !ready) return res.status(409).json({ ok: false, error: "WhatsApp nao conectado" });
+  const jid = `${rawPhone}@s.whatsapp.net`;
+  const sent = await safeSendText(jid, text);
+  if (!sent.ok) return res.status(sent.error === "CONTACT_BLOCKED" ? 409 : 502).json(sent);
+  return res.json({ ok: true, jid, messageId: sent.messageId || null });
+});
+
+// Envio de teste nao altera o modo do contato.
+app.post("/api/whatsapp/test", requireService, async (req, res) => {
+  const rawPhone = stripQuotes((req.body && req.body.phone) || "").replace(/\D/g, "");
+  const text = String((req.body && req.body.text) || "").trim();
+  if (!rawPhone || !text) return res.status(400).json({ ok: false, error: "phone e text sao obrigatorios" });
+  if (!sock || !ready) return res.status(409).json({ ok: false, error: "WhatsApp nao conectado" });
+  const jid = `${rawPhone}@s.whatsapp.net`;
+  const sent = await safeSendText(jid, text);
+  if (!sent.ok) return res.status(sent.error === "CONTACT_BLOCKED" ? 409 : 502).json(sent);
+  return res.json({ ok: true, jid });
+});
+
+app.get("/api/contacts", requireUserOrService, async (_req, res) => {
+  try {
+    await ensureContactModesLoaded();
+  } catch (error) {
+    return res.status(503).json({ ok: false, error: error?.message || "CONTACT_CONTROLS_UNAVAILABLE" });
+  }
+  const active = conv.listConversations();
+  const byJid = new Map(active.map((item) => [item.jid, item]));
+  for (const [jid, control] of contactModes) {
+    const current = byJid.get(jid);
+    byJid.set(jid, {
+      ...(current || { id: String(jid).replace(/\//g, "__").replace(/:/g, "-"), jid }),
+      status: control.mode,
+      mode: control.mode,
+      phone: current?.phone || control.phone || signalUser(jid),
+      name: current?.name || control.name || null,
+      blockReason: control.reason || null,
+      controlUpdatedAt: control.updatedAt || null,
+    });
+  }
+  res.json({ contacts: [...byJid.values()].sort((a, b) => (b.lastMessageAt || b.controlUpdatedAt || 0) - (a.lastMessageAt || a.controlUpdatedAt || 0)) });
+});
+
+app.get("/api/contacts/:jid/messages", requireUserOrService, (req, res) => {
+  res.json({ messages: conv.getMessages(req.params.jid, Number(req.query.after || 0)) });
+});
+
+app.get("/api/contacts/:jid/audio/:audioId", requireUserOrService, async (req, res) => {
+  const base64 = await conv.getAudio(req.params.jid, req.params.audioId);
+  if (!base64) return res.status(404).json({ error: "audio nao encontrado ou sessao expirada" });
+  res.type("audio/ogg").send(Buffer.from(base64, "base64"));
+});
+
+app.post("/api/contacts/:jid/read", requireUserOrService, async (req, res) => {
+  res.json({ ok: await conv.markRead(req.params.jid) });
+});
+
+app.post("/api/contacts/:jid/mode", requireUserOrService, async (req, res) => {
+  try {
+    const mode = String(req.body?.mode || "").trim().toLowerCase();
+    if (!["bot", "human", "blocked"].includes(mode)) {
+      return res.status(400).json({ ok: false, error: "mode deve ser bot, human ou blocked" });
+    }
+    const saved = await setContactMode(req.params.jid, mode, {
+      phone: req.body?.phone,
+      name: req.body?.name,
+      reason: req.body?.reason,
+      updatedBy: req.body?.updatedBy,
+    });
+    res.json({ ok: true, control: saved });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error?.message || String(error) });
+  }
+});
+
+app.delete("/api/contacts/:jid/session", requireUserOrService, async (req, res) => {
+  const pending = pendingReplies.get(req.params.jid);
+  if (pending?.timer) clearTimeout(pending.timer);
+  pendingReplies.delete(req.params.jid);
+  res.json({ ok: await conv.remove(req.params.jid) });
+});
+
+app.get("/api/whatsapp/qrcode", requireUserOrService, async (req, res) => {
   if (ready) {
     res.status(400).json({ message: "Ja conectado." });
     return;
@@ -1313,7 +1549,7 @@ app.get("/api/whatsapp/qrcode", requireUser, async (req, res) => {
 // e preserva `creds`. Use quando os logs enchem de "Bad MAC" / "Failed to
 // decrypt message with any known session" e o bot para de receber mensagens.
 // Body opcional: { jid: "5562...@s.whatsapp.net" } para resetar um contato so.
-app.post("/api/whatsapp/reset-sessions", requireUser, async (req, res) => {
+app.post("/api/whatsapp/reset-sessions", requireUserOrService, async (req, res) => {
   try {
     const jid = stripQuotes((req.body && req.body.jid) || "");
     const user = jid ? signalUser(jid) : undefined;
@@ -1339,7 +1575,7 @@ app.post("/api/whatsapp/reset-sessions", requireUser, async (req, res) => {
   }
 });
 
-app.post("/api/whatsapp/logout", requireUser, async (req, res) => {
+app.post("/api/whatsapp/logout", requireUserOrService, async (req, res) => {
   try {
     if (!sock) return res.status(500).json({ ok: false, error: "Socket not initialized" });
     await sock.logout();
@@ -1352,7 +1588,7 @@ app.post("/api/whatsapp/logout", requireUser, async (req, res) => {
   }
 });
 
-app.post("/api/whatsapp/reset", requireUser, async (req, res) => {
+app.post("/api/whatsapp/reset", requireUserOrService, async (req, res) => {
   try {
     if (sock) {
       try {
@@ -1407,5 +1643,8 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 
 app.listen(PORT, () => {
   console.log(`[BOT] HTTP listening on :${PORT}`);
+  void ensureContactModesLoaded().catch((error) => {
+    console.error("[contact-controls] Indisponivel; envios permanecerao bloqueados ate recuperar:", error?.message || error);
+  });
   void startWhatsApp();
 });

@@ -1,0 +1,51 @@
+/** Controle persistente por contato. Guarda o modo, nunca mensagens. */
+
+const { initFirebase } = require("./firebaseAuthState");
+
+const COLLECTION =
+  (process.env.CONTACT_CONTROLS_COLLECTION || "crm_agent_contact_controls").trim() ||
+  "crm_agent_contact_controls";
+
+const fixId = (id) => String(id).replace(/\//g, "__").replace(/:/g, "-");
+
+function col() {
+  const db = initFirebase();
+  return db ? db.collection(COLLECTION) : null;
+}
+
+async function loadAll() {
+  const collection = col();
+  if (!collection) throw new Error("CONTACT_CONTROLS_STORAGE_UNAVAILABLE");
+  try {
+    const snap = await collection.get();
+    return snap.docs.map((doc) => ({ id: doc.id, ...doc.data() })).filter((item) => item.jid);
+  } catch (error) {
+    console.error("[contact-controls] loadAll:", error?.message || error);
+    throw error;
+  }
+}
+
+async function save(jid, mode, extra = {}) {
+  if (!["bot", "human", "blocked"].includes(mode)) throw new Error("CONTACT_MODE_INVALID");
+  const data = {
+    jid,
+    mode,
+    phone: extra.phone || null,
+    name: extra.name || null,
+    reason: extra.reason || null,
+    updatedAt: Date.now(),
+    updatedBy: extra.updatedBy || null,
+  };
+  const collection = col();
+  if (!collection) throw new Error("CONTACT_CONTROLS_STORAGE_UNAVAILABLE");
+  await collection.doc(fixId(jid)).set(data, { merge: true });
+  return data;
+}
+
+async function remove(jid) {
+  const collection = col();
+  if (!collection) throw new Error("CONTACT_CONTROLS_STORAGE_UNAVAILABLE");
+  await collection.doc(fixId(jid)).delete();
+}
+
+module.exports = { loadAll, save, remove };

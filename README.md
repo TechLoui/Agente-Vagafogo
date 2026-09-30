@@ -1,15 +1,47 @@
-# Atom Chatbot (WhatsApp Web + DeepSeek)
+# Agente Vagafogo (WhatsApp Web + DeepSeek)
 
-Projeto enxuto para um agente de IA que:
+## Arquitetura integrada, servicos separados
+
+O painel oficial agora e a rota `/agente` do projeto principal Vagafogo. A pasta
+`frontend/` deste subprojeto e legada e nao deve ser publicada. Permanecem dois
+servicos Railway privados:
+
+- `bot/`: gateway Baileys, sempre com **uma replica**, responsavel pelo QR e pela
+  sessao do WhatsApp;
+- `backend/`: IA/DeepSeek e prompt enquanto a orquestracao ainda nao foi portada
+  para o backend Node principal.
+
+O backend principal acessa ambos com `AGENT_GATEWAY_URL`, `AGENT_AI_URL` e
+`AGENT_INTERNAL_API_TOKEN`. Nos dois servicos do agente, configure o mesmo segredo
+em `INTERNAL_API_TOKEN` e use `REQUIRE_AUTH=1`.
+
+O Firebase original do agente deve ser mantido nos dois servicos. Ele continua
+guardando a sessao tecnica ja vinculada ao WhatsApp, o prompt e os controles por
+contato. Nao troque essas credenciais pelas do `banco-vagafogo`: reservas, leads,
+pagamentos, jornadas e campanhas pertencem ao backend principal e sao acessados
+somente pelas APIs internas autenticadas.
+
+Mensagens, audios e transcricoes nao sao persistidos. Eles ficam apenas na
+memoria do gateway durante a sessao ativa e expiram pelo
+`ACTIVE_SESSION_TTL_SECONDS`. O Firestore guarda somente a sessao tecnica do
+WhatsApp, o prompt e o modo por contato (`human` ou `blocked`).
+
+O agente:
 - conecta no WhatsApp via QR Code (WhatsApp Web / multi-device)
 - recebe mensagens
-- chama a DeepSeek API com um prompt configuravel
+- chama a DeepSeek API com um prompt configuravel e ferramentas do Vagafogo
+- consulta experiencias, disponibilidade, capacidade e preco no sistema oficial
+- cria pre-reserva + PIX depois da confirmacao explicita do cliente
+- envia o QR Code e o copia e cola do PIX no WhatsApp
+- para cartao, envia um link do site ja na etapa correta (nunca coleta dados do cartao)
+- registra somente o lead estruturado no banco principal
+- envia campanhas de texto ou foto + legenda solicitadas pelo CRM
 - responde o cliente no proprio WhatsApp
 
 Repositorio dividido em 3 apps:
 - `bot/` (Node) - Conexao WhatsApp + API para QR/status + encaminhamento para o backend
-- `backend/` (Python/FastAPI) - Prompt store + `/ask` (DeepSeek) + historico por `session_id`
-- `frontend/` (React/Vite) - Painel (QR, prompt, chat de teste)
+- `backend/` (Python/FastAPI) - Prompt store + `/ask` (DeepSeek) + contexto temporario por `session_id`
+- `frontend/` (React/Vite) - Painel legado; nao publicar apos a unificacao
 
 ## Ficha tecnica (arquitetura)
 
@@ -22,16 +54,17 @@ Repositorio dividido em 3 apps:
   - `POST /api/whatsapp/logout`
   - `POST /api/whatsapp/reset`
   - `POST /api/whatsapp/reset-sessions` (renegocia sessoes Signal **sem** deslogar)
-- Env principal: `BACKEND_URL`
+  - `POST /api/whatsapp/campaign-send` (uso interno do Vagafogo)
+- Env principal: `BACKEND_URL`, `MAIN_BACKEND_URL`, `INTERNAL_API_TOKEN`
 
 **2) backend (AI + Prompt)**
 - Stack: FastAPI + Requests
-- Responsabilidade: armazenar prompt e conversar com DeepSeek com historico por sessao
+- Responsabilidade: armazenar prompt, manter contexto apenas em memoria e orquestrar as ferramentas do Vagafogo
 - Endpoints:
   - `POST /ask`
   - `GET /api/prompt`
   - `POST /api/prompt`
-- Env principal: `DEEPSEEK_API_KEY`
+- Env principal: `DEEPSEEK_API_KEY`, `VAGAFOGO_API_URL`, `INTERNAL_API_TOKEN`
 
 **3) frontend (Painel)**
 - Stack: React + Vite + Tailwind
@@ -61,18 +94,12 @@ copy .env.example .env
 npm start
 ```
 
-### 3) Frontend
-
-```bash
-cd frontend
-npm install
-copy .env.example .env
-npm run dev
-```
+O frontend desta pasta e legado. O painel ativo fica em `/agente` no repositorio
+`TechLoui/Vagafogo` e usa o mesmo login Firebase do `/CRM`.
 
 ## Persistencia com Firebase (Firestore)
 
-Com Firebase configurado, **o prompt e a sessao do WhatsApp ficam salvos no Firestore**.
+Com o Firebase original do agente configurado, **o prompt e a sessao do WhatsApp ficam salvos no Firestore**.
 Resultado: ao subir uma atualizacao (redeploy), o cliente **NAO precisa reescanear o QR Code**
 e o prompt continua o mesmo. Sem Firebase, o projeto continua funcionando usando disco local
 (sessao volatil, perde no redeploy).
@@ -113,30 +140,28 @@ Variaveis especificas:
 Para conferir se ligou: o backend em `GET /` retorna `"firebase_enabled": true`,
 e o log do bot mostra `[WA] Auth state: Firestore collection ...`.
 
-## Atendimento humano (caixa de entrada)
+## Atendimento humano e bloqueio por contato
 
-O atendimento e feito pela aba **Atendimentos** do painel (estilo Digisac):
+O atendimento e feito pela aba **Atendimentos** em `/agente`:
 
-- Toda conversa aparece em tempo real (cliente / bot / atendente).
+- A conversa ativa aparece em tempo real apenas na memoria do gateway.
 - Botao **Assumir**: o bot para de responder **somente aquela** conversa.
 - O atendente **responde pelo proprio site**.
 - Botao **Devolver ao bot**: volta para o automatico.
+- Botao **Bloquear**: impede respostas automaticas, manuais, testes e campanhas
+  para aquele contato ate o desbloqueio.
+- Encerrar sessao descarta imediatamente o conteudo em memoria.
 
-O controle e **100% manual e explicito** (status `bot`/`human` por conversa no
-Firestore). **Nao ha mais pausa automatica** por deteccao de mensagem nem
-retomada por inatividade — essa logica automatica causava travamentos e foi
-removida. Responder pelo WhatsApp do celular registra a mensagem na inbox, mas
-**nao** pausa o bot (use o botao Assumir).
+O controle e **100% manual e explicito** (modo `bot`, `human` ou `blocked` por
+contato no Firestore original do agente). Nao existe historico permanente de
+mensagens, audios ou transcricoes; os antigos endpoints de historico retornam
+HTTP 410.
 
 Para responder pelo site, o **backend** precisa saber a URL do bot:
 
 ```env
 BOT_URL=https://SEU-BOT.up.railway.app   # no servico do backend
 ```
-
-> Observacao: o "assumir" e detectado automaticamente pela resposta manual do
-> atendente. Nao ha botao no painel — se quiser um controle manual (assumir/
-> liberar por contato pela UI), da pra adicionar depois.
 
 ## Deploy (Railway + Hostinger)
 
@@ -182,6 +207,9 @@ Env sugerida:
 
 ```env
 BACKEND_URL=https://SEU_BACKEND.up.railway.app
+MAIN_BACKEND_URL=https://vagafogo-production.up.railway.app
+INTERNAL_API_TOKEN=mesmo-segredo-dos-tres-servicos
+REQUIRE_AUTH=1
 LOG_LIFECYCLE=1
 LOG_INCOMING=1
 FIREBASE_SERVICE_ACCOUNT=...   # JSON ou base64 da service account
@@ -193,12 +221,26 @@ Env:
 ```env
 DEEPSEEK_API_KEY=...
 FIREBASE_SERVICE_ACCOUNT=...   # mesma chave do bot (JSON ou base64)
+VAGAFOGO_API_URL=https://vagafogo-production.up.railway.app
+INTERNAL_API_TOKEN=mesmo-segredo-dos-tres-servicos
+REQUIRE_AUTH=1
 ```
 
-### Frontend (Hostinger)
-1) Configure `VITE_API_URL` e `VITE_BOT_API_URL` no build
-2) `npm run build`
-3) Suba `frontend/dist/` na Hostinger
+### Backend principal Vagafogo (Railway)
+
+No servico ligado ao repositorio `TechLoui/Vagafogo`:
+
+```env
+AGENT_GATEWAY_URL=https://SEU-BOT.up.railway.app
+AGENT_AI_URL=https://SEU_BACKEND-IA.up.railway.app
+AGENT_INTERNAL_API_TOKEN=mesmo-segredo-dos-tres-servicos
+PUBLIC_SITE_BASE_URL=https://vagafogo.com.br
+PUBLIC_API_BASE_URL=https://vagafogo-production.up.railway.app
+```
+
+A flag `WHATSAPP_CAMPAIGNS_ENABLED` deve continuar desligada ate o teste em
+`/agente` validar os cinco itens do diagnostico, a simulacao de reserva, uma
+mensagem isolada e uma foto com legenda.
 
 ## Bot conectado mas nao responde ("Bad MAC" nos logs)
 
@@ -236,7 +278,7 @@ agora traz o campo `decryptFailures`.
 
 ## Login do painel
 
-O login atual e um MVP (apenas no frontend):
-- Email: `admin@vagafogo.com`
-- Senha: `vagafogo123`
+O painel oficial `/agente` usa exatamente o mesmo Firebase Auth e a mesma
+politica de administradores do `/CRM`. Nao existe senha fixa no codigo deste
+repositorio.
 

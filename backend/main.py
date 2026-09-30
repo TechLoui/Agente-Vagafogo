@@ -1,5 +1,6 @@
-import base64
+import json
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -10,12 +11,11 @@ from zoneinfo import ZoneInfo
 import requests
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, Response
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 import firebase_store
-import conversations
 import quick_replies
 import bot_config
 
@@ -48,6 +48,9 @@ MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "20"))  # user+assi
 
 # URL do servico do bot (para enviar mensagens pelo painel).
 BOT_URL = os.getenv("BOT_URL", "").rstrip("/")
+# Backend principal: unico servico autorizado a ler/gravar reservas, pagamentos
+# e leads comerciais. O Firebase deste agente continua isolado e inalterado.
+VAGAFOGO_API_URL = os.getenv("VAGAFOGO_API_URL", "").rstrip("/")
 
 # ----- Autenticacao -----
 # Interruptor: quando "1", as rotas do painel exigem token do Firebase.
@@ -136,8 +139,10 @@ prompt_in_memory = load_prompt()
 
 @dataclass
 class SessionState:
-    messages: List[Dict[str, str]] = field(default_factory=list)
+    messages: List[Dict[str, Any]] = field(default_factory=list)
     last_access: float = field(default_factory=lambda: time.time())
+    payment_idempotency_key: str = field(default_factory=lambda: f"agent-pix-{uuid.uuid4()}")
+    outbound_media: Optional[Dict[str, str]] = None
 
 
 sessions: Dict[str, SessionState] = {}
@@ -155,79 +160,275 @@ def cleanup_sessions_if_needed() -> None:
         sessions.pop(sid, None)
 
 
-def deepseek_chat(system_prompt: str, history_messages: List[Dict[str, str]]) -> str:
+AGENT_TOOLS: List[Dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "listar_experiencias",
+            "description": "Lista experiencias, precos, horarios, regras e perguntas atuais diretamente do sistema Vagafogo.",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "consultar_disponibilidade",
+            "description": "Valida data, horario, vagas e calcula o valor antes de oferecer pagamento.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pacoteId": {"type": "string"},
+                    "data": {"type": "string", "description": "Data YYYY-MM-DD"},
+                    "horario": {"type": "string", "description": "Horario HH:MM"},
+                    "adultos": {"type": "integer", "minimum": 0},
+                    "bariatrica": {"type": "integer", "minimum": 0},
+                    "criancas": {"type": "integer", "minimum": 0},
+                    "naoPagantes": {"type": "integer", "minimum": 0},
+                },
+                "required": ["pacoteId", "data", "horario", "adultos", "bariatrica", "criancas", "naoPagantes"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "criar_pix",
+            "description": "Cria a pre-reserva e a cobranca PIX somente depois de o cliente confirmar todos os dados e o valor.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pacoteId": {"type": "string"},
+                    "data": {"type": "string"},
+                    "horario": {"type": "string"},
+                    "adultos": {"type": "integer", "minimum": 0},
+                    "bariatrica": {"type": "integer", "minimum": 0},
+                    "criancas": {"type": "integer", "minimum": 0},
+                    "naoPagantes": {"type": "integer", "minimum": 0},
+                    "nome": {"type": "string"},
+                    "email": {"type": "string"},
+                    "cpf": {"type": "string"},
+                    "telefone": {"type": "string"},
+                    "temPet": {"type": "boolean"},
+                    "whatsappMarketingOptIn": {"type": "boolean"},
+                    "perguntasPersonalizadas": {"type": "array", "items": {"type": "object"}},
+                },
+                "required": ["pacoteId", "data", "horario", "adultos", "bariatrica", "criancas", "naoPagantes", "nome", "email", "cpf", "temPet", "whatsappMarketingOptIn", "perguntasPersonalizadas"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "gerar_link_cartao",
+            "description": "Gera um link do site ja com experiencia, data e horario selecionados. Nunca colete numero, validade ou CVV no WhatsApp.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pacoteId": {"type": "string"},
+                    "data": {"type": "string"},
+                    "horario": {"type": "string"},
+                },
+                "required": ["pacoteId", "data", "horario"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "registrar_lead",
+            "description": "Registra somente o resumo estruturado do atendimento; nunca salva a conversa bruta.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "telefone": {"type": "string"},
+                    "nome": {"type": "string"},
+                    "email": {"type": "string"},
+                    "etapa": {"type": "string"},
+                    "resultado": {"type": "string"},
+                    "motivo": {"type": "string"},
+                    "pacoteIds": {"type": "array", "items": {"type": "string"}},
+                    "atividades": {"type": "array", "items": {"type": "string"}},
+                    "dataDesejada": {"type": "string"},
+                    "horarioDesejado": {"type": "string"},
+                    "participantes": {"type": "integer", "minimum": 0},
+                    "valorEstimado": {"type": "number", "minimum": 0},
+                    "formaPagamento": {"type": "string"},
+                    "reservaId": {"type": "string"},
+                    "pagamentoId": {"type": "string"},
+                    "marketingOptIn": {"type": "boolean"},
+                    "proximaAcao": {"type": "string"},
+                    "resumo": {"type": "string"},
+                },
+                "required": ["etapa", "resultado", "marketingOptIn", "resumo"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+
+def _vagafogo_request(method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    if not VAGAFOGO_API_URL:
+        raise RuntimeError("VAGAFOGO_API_URL nao configurada")
+    headers = {"Accept": "application/json"}
+    if INTERNAL_API_TOKEN:
+        headers["X-Internal-Token"] = INTERNAL_API_TOKEN
+    try:
+        response = requests.request(
+            method,
+            f"{VAGAFOGO_API_URL}{path}",
+            headers=headers,
+            json=payload,
+            timeout=90,
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Vagafogo indisponivel: {exc}") from exc
+    try:
+        data = response.json()
+    except Exception:
+        data = {"error": response.text[:400]}
+    if response.status_code >= 400:
+        raise RuntimeError(str(data.get("error") or data)[:500])
+    return data
+
+
+def _phone_from_session(session_id: str) -> str:
+    if not session_id.startswith("whatsapp_"):
+        return ""
+    match = re.search(r"(\d{10,15})", session_id[len("whatsapp_"):])
+    return match.group(1) if match else ""
+
+
+def _execute_agent_tool(
+    name: str,
+    arguments: Dict[str, Any],
+    state: SessionState,
+    session_id: str,
+    mode: str,
+) -> Dict[str, Any]:
+    if name == "listar_experiencias":
+        return _vagafogo_request("GET", "/internal/agente/ferramentas/pacotes")
+    if name == "consultar_disponibilidade":
+        return _vagafogo_request("POST", "/internal/agente/ferramentas/disponibilidade", arguments)
+    if name == "gerar_link_cartao":
+        return _vagafogo_request("POST", "/internal/agente/ferramentas/link-cartao", {
+            **arguments,
+            "sessionId": session_id,
+            "telefone": _phone_from_session(session_id),
+        })
+    if name == "registrar_lead":
+        if mode != "whatsapp":
+            return {"registrado": False, "modo": "simulacao", "lead": {**arguments, "sessionId": session_id}}
+        lead_payload = {**arguments, "sessionId": session_id}
+        lead_payload["telefone"] = str(arguments.get("telefone") or _phone_from_session(session_id))
+        return _vagafogo_request("POST", "/internal/agente/ferramentas/lead", lead_payload)
+    if name == "criar_pix":
+        availability = _vagafogo_request("POST", "/internal/agente/ferramentas/disponibilidade", arguments)
+        if not availability.get("disponivel"):
+            return {"criado": False, "disponibilidade": availability}
+        if mode != "whatsapp":
+            return {"criado": False, "modo": "simulacao", "disponibilidade": availability}
+        participants = sum(max(0, int(arguments.get(key) or 0)) for key in ("adultos", "bariatrica", "criancas", "naoPagantes"))
+        package = availability.get("pacote") or {}
+        payload = {
+            **arguments,
+            "sessionId": session_id,
+            "telefone": str(arguments.get("telefone") or _phone_from_session(session_id)),
+            "idempotencyKey": state.payment_idempotency_key,
+            "valor": availability.get("valor"),
+            "atividade": package.get("nome") or "Experiencia Vagafogo",
+            "participantes": participants,
+            "naoPagante": arguments.get("naoPagantes", 0),
+            "pacoteIds": [arguments.get("pacoteId")],
+            "horariosPorPacote": {str(arguments.get("pacoteId")): arguments.get("horario")},
+        }
+        result = _vagafogo_request("POST", "/internal/agente/ferramentas/criar-pix", payload)
+        charge_value = result.get("cobranca")
+        charge: Dict[str, Any] = charge_value if isinstance(charge_value, dict) else {}
+        qr_image = str(charge.pop("qrCodeImage", "") or "")
+        if qr_image:
+            state.outbound_media = {"type": "image", "dataUrl": qr_image, "filename": "pix-vagafogo.png"}
+        return result
+    return {"error": "ferramenta_desconhecida"}
+
+
+def deepseek_chat(
+    system_prompt: str,
+    history_messages: List[Dict[str, Any]],
+    state: SessionState,
+    session_id: str,
+    mode: str,
+) -> str:
     if not DEEPSEEK_API_KEY:
         raise HTTPException(status_code=500, detail="DEEPSEEK_API_KEY not configured")
-
-    headers = {
-        "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
-        "Content-Type": "application/json",
-    }
+    headers = {"Authorization": f"Bearer {DEEPSEEK_API_KEY}", "Content-Type": "application/json"}
     url = f"{DEEPSEEK_BASE_URL}/chat/completions"
-    messages = [{"role": "system", "content": system_prompt}] + history_messages
+    messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}] + list(history_messages)
 
-    # Ate 3 tentativas no total, cobrindo tres casos transitorios:
-    # - conexao reaproveitada (keep-alive) que o servidor remoto ja fechou
-    #   (ConnectionError / RemoteDisconnected);
-    # - resposta HTTP 200 mas com conteudo vazio;
-    # - resposta CORTADA por estourar o limite de tokens (finish_reason ==
-    #   "length" -- o sinal oficial da API, mais confiavel que so olhar o
-    #   texto). Nesse caso tenta de novo com o DOBRO de tokens, em vez de
-    #   mandar frase pela metade pro cliente (ex.: link cortado no meio).
-    #   Ja aconteceu de vir cortada mesmo em max_tokens=2000 -- por isso o
-    #   default ja comeca alto (8000): a IA e cobrada pelo que GERA de fato,
-    #   nao pelo teto, entao nao ha custo em dar folga desde a 1a tentativa.
-    #   O retry (ate 16000) fica so como rede de seguranca para o caso raro
-    #   de precisar de ainda mais.
-    # Erros deterministicos (HTTP 4xx, formato invalido) NAO sao retentados --
-    # tentar de novo so repetiria o mesmo erro.
-    max_tokens = DEEPSEEK_MAX_TOKENS
-    content = ""
-    last_error: Optional[str] = None
-    attempts = 3
-    for attempt in range(attempts):
+    for _round in range(6):
         payload = {
             "model": DEEPSEEK_MODEL,
             "messages": messages,
-            "max_tokens": max_tokens,
+            "tools": AGENT_TOOLS,
+            "tool_choice": "auto",
+            "max_tokens": DEEPSEEK_MAX_TOKENS,
             "temperature": DEEPSEEK_TEMPERATURE,
         }
+        last_error: Optional[str] = None
+        response = None
+        for attempt in range(3):
+            try:
+                response = requests.post(url, headers=headers, json=payload, timeout=DEEPSEEK_TIMEOUT_S)
+                break
+            except requests.exceptions.ConnectionError as exc:
+                last_error = str(exc)
+                if attempt == 2:
+                    raise HTTPException(status_code=502, detail=f"DeepSeek request failed: {last_error}") from exc
+            except requests.RequestException as exc:
+                raise HTTPException(status_code=502, detail=f"DeepSeek request failed: {exc}") from exc
+        if response is None or response.status_code != 200:
+            detail = response.text[:400] if response is not None else (last_error or "sem resposta")
+            raise HTTPException(status_code=502, detail=f"DeepSeek HTTP {getattr(response, 'status_code', 502)}: {detail}")
         try:
-            r = requests.post(url, headers=headers, json=payload, timeout=DEEPSEEK_TIMEOUT_S)
-        except requests.exceptions.ConnectionError as e:
-            last_error = str(e)
-            if attempt < attempts - 1:
-                continue
-            raise HTTPException(status_code=502, detail=f"DeepSeek request failed: {last_error}") from e
-        except requests.RequestException as e:
-            raise HTTPException(status_code=502, detail=f"DeepSeek request failed: {e}") from e
+            choice = response.json()["choices"][0]
+            message = choice["message"]
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail="Invalid DeepSeek response format") from exc
 
-        if r.status_code != 200:
-            raise HTTPException(status_code=502, detail=f"DeepSeek HTTP {r.status_code}: {r.text[:400]}")
+        tool_calls = message.get("tool_calls") or []
+        if tool_calls:
+            messages.append({
+                "role": "assistant",
+                "content": message.get("content") or "",
+                "tool_calls": tool_calls,
+            })
+            for tool_call in tool_calls:
+                function = tool_call.get("function") or {}
+                try:
+                    arguments = json.loads(function.get("arguments") or "{}")
+                    if not isinstance(arguments, dict):
+                        arguments = {}
+                    result = _execute_agent_tool(str(function.get("name") or ""), arguments, state, session_id, mode)
+                except Exception as exc:
+                    result = {"error": str(exc)[:500]}
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call.get("id"),
+                    "content": json.dumps(result, ensure_ascii=False, default=str),
+                })
+            continue
 
-        data: Dict[str, Any] = r.json()
-        try:
-            choice = data["choices"][0]
-            content = str(choice["message"]["content"]).strip()
-            finish_reason = choice.get("finish_reason")
-        except Exception:
-            raise HTTPException(status_code=502, detail="Invalid DeepSeek response format")
-
-        if content and finish_reason != "length":
+        content = str(message.get("content") or "").strip()
+        if content:
             return content
+        if choice.get("finish_reason") == "length":
+            raise HTTPException(status_code=502, detail="Resposta da IA excedeu o limite configurado")
+        raise HTTPException(status_code=502, detail="DeepSeek retornou conteudo vazio")
 
-        if finish_reason == "length":
-            last_error = f"resposta cortada por limite de tokens (max_tokens={max_tokens})"
-            max_tokens = min(max_tokens * 2, 16000)
-            print(f"[deepseek] {last_error}, tentando de novo com max_tokens={max_tokens}")
-        else:
-            last_error = "DeepSeek retornou conteudo vazio"
-
-    # Ultima tentativa tambem veio cortada/vazia: prefere devolver o texto
-    # (mesmo truncado) a um erro, se houver algum conteudo.
-    if content:
-        return content
-    raise HTTPException(status_code=502, detail=f"DeepSeek request failed: {last_error}")
+    raise HTTPException(status_code=502, detail="Limite de chamadas de ferramentas excedido")
 
 
 def build_system_prompt(user_prompt: str) -> str:
@@ -238,17 +439,27 @@ def build_system_prompt(user_prompt: str) -> str:
         f"[Contexto]\n"
         f"- Data/hora atual (America/Sao_Paulo): {now_sp.isoformat(timespec='seconds')}\n"
         f"- Canal: WhatsApp\n"
+        f"- Voce pode concluir reservas usando as ferramentas conectadas ao sistema oficial.\n"
+        f"- Nunca invente preco, horario ou vaga: consulte as ferramentas.\n"
+        f"- Antes do PIX, repita experiencia, data, horario, participantes, valor e dados do cliente e obtenha confirmacao explicita.\n"
+        f"- Nunca solicite numero, validade ou CVV do cartao; para cartao, envie somente o link seguro do site.\n"
+        f"- Separe consentimento operacional de marketing. Marketing so e true com aceite explicito.\n"
+        f"- O telefone do WhatsApp ja esta disponivel pela sessao; nao obrigue o cliente a repeti-lo.\n"
+        f"- Antes de cada resposta final em que houver dados comerciais suficientes, atualize o lead estruturado. O mesmo registro e atualizado por telefone, sem duplicar.\n"
+        f"- Registre apenas o lead estruturado; nao copie nem resuma a conversa palavra por palavra.\n"
     )
 
 
 class AskRequest(BaseModel):
     pergunta: str = Field(..., min_length=1)
     session_id: Optional[str] = None
+    mode: str = Field("test", pattern="^(test|whatsapp)$")
 
 
 class AskResponse(BaseModel):
     resposta: str
     session_id: str
+    media: Optional[Dict[str, str]] = None
 
 
 class PromptRequest(BaseModel):
@@ -273,6 +484,7 @@ def health() -> Dict[str, Any]:
         "service": "backend",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
+        "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
     }
 
 
@@ -311,13 +523,13 @@ def diag() -> Dict[str, Any]:
     }
 
 
-@app.get("/api/prompt", dependencies=[Depends(require_user)])
+@app.get("/api/prompt", dependencies=[Depends(require_user_or_service)])
 def get_prompt() -> Dict[str, str]:
     global prompt_in_memory
     return {"prompt": prompt_in_memory}
 
 
-@app.post("/api/prompt", dependencies=[Depends(require_user)])
+@app.post("/api/prompt", dependencies=[Depends(require_user_or_service)])
 def set_prompt(req: PromptRequest) -> Dict[str, Any]:
     global prompt_in_memory
     prompt_in_memory = req.prompt.strip()
@@ -338,34 +550,27 @@ class EnviarRequest(BaseModel):
 
 @app.get("/api/conversas", dependencies=[Depends(require_user)])
 def api_conversas() -> Dict[str, Any]:
-    return {"conversas": conversations.list_conversations()}
+    raise HTTPException(status_code=410, detail="Historico permanente desativado; use as sessoes efemeras do gateway")
 
 
 @app.get("/api/conversas/{jid}/mensagens", dependencies=[Depends(require_user)])
 def api_mensagens(jid: str, after: int = 0) -> Dict[str, Any]:
-    return {"mensagens": conversations.get_messages(jid, after=after)}
+    raise HTTPException(status_code=410, detail="Historico permanente desativado; use as sessoes efemeras do gateway")
 
 
 @app.post("/api/conversas/{jid}/status", dependencies=[Depends(require_user)])
 def api_set_status(jid: str, req: StatusRequest) -> Dict[str, Any]:
-    return {"ok": conversations.set_status(jid, req.status)}
+    raise HTTPException(status_code=410, detail="Controle de contatos movido para o gateway do WhatsApp")
 
 
 @app.post("/api/conversas/{jid}/lida", dependencies=[Depends(require_user)])
 def api_lida(jid: str) -> Dict[str, Any]:
-    return {"ok": conversations.mark_read(jid)}
+    raise HTTPException(status_code=410, detail="Historico permanente desativado")
 
 
 @app.get("/api/conversas/{jid}/audio/{audio_id}", dependencies=[Depends(require_user)])
-def api_audio(jid: str, audio_id: str) -> Response:
-    data = conversations.get_audio(jid, audio_id)
-    if not data:
-        raise HTTPException(status_code=404, detail="audio nao encontrado")
-    try:
-        raw = base64.b64decode(data)
-    except Exception:
-        raise HTTPException(status_code=500, detail="audio invalido")
-    return Response(content=raw, media_type="audio/ogg")
+def api_audio(jid: str, audio_id: str) -> Dict[str, Any]:
+    raise HTTPException(status_code=410, detail="Armazenamento permanente de audio desativado")
 
 
 class ConfigRequest(BaseModel):
@@ -376,12 +581,12 @@ class ConfigRequest(BaseModel):
     typingMaxMs: Optional[int] = Field(None, ge=0, le=120000)
 
 
-@app.get("/api/config", dependencies=[Depends(require_user)])
+@app.get("/api/config", dependencies=[Depends(require_user_or_service)])
 def api_get_config() -> Dict[str, Any]:
     return bot_config.get_config()
 
 
-@app.post("/api/config", dependencies=[Depends(require_user)])
+@app.post("/api/config", dependencies=[Depends(require_user_or_service)])
 def api_set_config(req: ConfigRequest) -> Dict[str, Any]:
     data = {k: v for k, v in req.dict().items() if v is not None}
     ok = bot_config.set_config(data)
@@ -425,8 +630,6 @@ def api_enviar(jid: str, req: EnviarRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=502, detail=f"Falha ao falar com o bot: {e}") from e
     if r.status_code != 200:
         raise HTTPException(status_code=502, detail=f"Bot HTTP {r.status_code}: {r.text[:300]}")
-    # Marca como lida ja que o atendente esta respondendo.
-    conversations.mark_read(jid)
     return {"ok": True}
 
 
@@ -441,6 +644,7 @@ def ask(req: AskRequest) -> AskResponse:
         sessions[session_id] = state
 
     state.last_access = time.time()
+    state.outbound_media = None
     state.messages.append({"role": "user", "content": req.pergunta.strip()})
 
     # Keep only the last N messages.
@@ -448,13 +652,19 @@ def ask(req: AskRequest) -> AskResponse:
         state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
 
     system_prompt = build_system_prompt(prompt_in_memory)
-    answer = deepseek_chat(system_prompt=system_prompt, history_messages=state.messages)
+    answer = deepseek_chat(
+        system_prompt=system_prompt,
+        history_messages=state.messages,
+        state=state,
+        session_id=session_id,
+        mode=req.mode,
+    )
 
     state.messages.append({"role": "assistant", "content": answer})
     if len(state.messages) > MAX_HISTORY_MESSAGES:
         state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
 
-    return AskResponse(resposta=answer, session_id=session_id)
+    return AskResponse(resposta=answer, session_id=session_id, media=state.outbound_media)
 
 
 if __name__ == "__main__":
