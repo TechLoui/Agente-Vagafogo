@@ -1,31 +1,95 @@
 /**
- * Sessoes ativas do atendimento, exclusivamente em memoria.
+ * Caixa de atendimento temporaria.
  *
- * Nenhuma mensagem, transcricao ou audio e gravado no Firestore. O conteudo
- * existe apenas enquanto a conversa esta ativa para permitir contexto da IA e
- * atendimento humano. Depois do TTL, ou ao finalizar, tudo e descartado.
+ * Mensagens de texto e marcadores de midia ficam no Firestore por no maximo
+ * sete dias para sobreviver a redeploys e nao interromper um atendimento
+ * humano em andamento. Audio, imagem e outros binarios nunca sao persistidos.
+ * Depois do TTL o documento inteiro e removido automaticamente pelo processo.
  */
 
 const { randomUUID } = require("crypto");
+const { initFirebase } = require("./firebaseAuthState");
 
 const SESSION_TTL_MS = Math.max(
   15 * 60 * 1000,
-  Number(process.env.ACTIVE_SESSION_TTL_SECONDS || 12 * 60 * 60) * 1000
+  Number(process.env.ACTIVE_SESSION_TTL_SECONDS || 7 * 24 * 60 * 60) * 1000
 );
 const MAX_MESSAGES_PER_SESSION = Math.max(
   20,
   Number(process.env.ACTIVE_SESSION_MAX_MESSAGES || 120)
 );
+const COLLECTION =
+  (process.env.CONVERSATIONS_COLLECTION || "crm_agent_conversations").trim() ||
+  "crm_agent_conversations";
 
 const sessions = new Map();
+const writeQueues = new Map();
+let hydrationPromise = null;
 
 const now = () => Date.now();
+const fixId = (id) => String(id).replace(/\//g, "__").replace(/:/g, "-");
+const collection = () => initFirebase()?.collection(COLLECTION) || null;
+
+function publicMeta(session) {
+  const { messages: _messages, expiresAt: _expiresAt, ...meta } = session;
+  return { ...meta };
+}
+
+function firestorePayload(session) {
+  return {
+    ...session,
+    messages: session.messages.slice(-MAX_MESSAGES_PER_SESSION),
+    expiresAt: new Date((session.lastActivityAt || session.updatedAt || now()) + SESSION_TTL_MS),
+  };
+}
+
+function enqueue(jid, operation) {
+  const previous = writeQueues.get(jid) || Promise.resolve();
+  const next = previous.catch(() => undefined).then(operation);
+  writeQueues.set(jid, next);
+  return next.finally(() => {
+    if (writeQueues.get(jid) === next) writeQueues.delete(jid);
+  });
+}
+
+async function hydrate() {
+  if (hydrationPromise) return hydrationPromise;
+  hydrationPromise = (async () => {
+    const col = collection();
+    if (!col) return;
+    try {
+      const snapshot = await col.get();
+      const cutoff = now() - SESSION_TTL_MS;
+      const expired = [];
+      for (const doc of snapshot.docs) {
+        const data = doc.data() || {};
+        const lastActivityAt = Number(data.lastActivityAt || data.updatedAt || 0);
+        if (!data.jid || lastActivityAt < cutoff) {
+          expired.push(doc.ref.delete());
+          continue;
+        }
+        sessions.set(data.jid, {
+          ...data,
+          id: data.id || fixId(data.jid),
+          messages: Array.isArray(data.messages)
+            ? data.messages.slice(-MAX_MESSAGES_PER_SESSION)
+            : [],
+        });
+      }
+      if (expired.length) await Promise.allSettled(expired);
+      console.log(`[conversations] ${sessions.size} sessao(oes) temporaria(s) restaurada(s).`);
+    } catch (error) {
+      console.error("[conversations] Falha ao restaurar sessoes:", error?.message || error);
+    }
+  })();
+  return hydrationPromise;
+}
 
 function ensure(jid) {
   let session = sessions.get(jid);
   if (!session) {
     session = {
-      id: String(jid).replace(/\//g, "__").replace(/:/g, "-"),
+      id: fixId(jid),
       jid,
       status: "bot",
       unread: 0,
@@ -39,36 +103,60 @@ function ensure(jid) {
   return session;
 }
 
-function publicMeta(session) {
-  const { messages: _messages, ...meta } = session;
-  return { ...meta };
+async function persist(session) {
+  const col = collection();
+  if (!col) return;
+  const jid = session.jid;
+  const payload = firestorePayload(session);
+  await enqueue(jid, async () => {
+    try {
+      await col.doc(fixId(jid)).set(payload, { merge: false });
+    } catch (error) {
+      console.error("[conversations] Falha ao salvar sessao:", error?.message || error);
+    }
+  });
 }
 
-function purgeExpired() {
+async function purgeExpired() {
+  await hydrate();
   const cutoff = now() - SESSION_TTL_MS;
+  const col = collection();
+  const removals = [];
   for (const [jid, session] of sessions) {
-    if ((session.lastActivityAt || session.updatedAt || 0) < cutoff) sessions.delete(jid);
+    if ((session.lastActivityAt || session.updatedAt || 0) >= cutoff) continue;
+    sessions.delete(jid);
+    if (col) {
+      removals.push(enqueue(jid, () => col.doc(fixId(jid)).delete().catch((error) => {
+        console.error("[conversations] Falha ao expirar sessao:", error?.message || error);
+      })));
+    }
   }
+  if (removals.length) await Promise.allSettled(removals);
 }
 
 async function getConversation(jid) {
-  purgeExpired();
+  await purgeExpired();
   const session = sessions.get(jid);
   return session ? publicMeta(session) : null;
 }
 
 async function setStatus(jid, status, extra = {}) {
+  await hydrate();
   const session = ensure(jid);
   session.status = status;
   Object.assign(session, extra, { updatedAt: now() });
+  await persist(session);
 }
 
 async function updateMeta(jid, fields = {}) {
+  await hydrate();
   const session = ensure(jid);
   Object.assign(session, fields, { updatedAt: now() });
+  await persist(session);
 }
 
-async function addMessage(jid, { from, text, name, incUnread } = {}) {
+async function addMessage(jid, { from, text, name, incUnread, mediaType } = {}) {
+  await hydrate();
   const session = ensure(jid);
   const ts = now();
   const clean = String(text == null ? "" : text);
@@ -77,6 +165,7 @@ async function addMessage(jid, { from, text, name, incUnread } = {}) {
     from,
     text: clean,
     ts,
+    ...(mediaType ? { mediaType: String(mediaType).slice(0, 40) } : {}),
   };
   session.messages.push(message);
   if (session.messages.length > MAX_MESSAGES_PER_SESSION) {
@@ -89,35 +178,47 @@ async function addMessage(jid, { from, text, name, incUnread } = {}) {
   session.updatedAt = ts;
   if (name) session.name = name;
   if (incUnread) session.unread = Number(session.unread || 0) + 1;
+  await persist(session);
   return message;
 }
 
-function listConversations() {
-  purgeExpired();
+async function listConversations() {
+  await purgeExpired();
   return [...sessions.values()]
     .sort((a, b) => (b.lastMessageAt || 0) - (a.lastMessageAt || 0))
     .map(publicMeta);
 }
 
-function getMessages(jid, after = 0) {
-  purgeExpired();
+async function getMessages(jid, after = 0) {
+  await purgeExpired();
   const messages = sessions.get(jid)?.messages || [];
-  return messages.filter((message) => Number(message.ts || 0) > Number(after || 0));
+  return messages.filter((message) => Number(message.ts || 0) > Number(after));
 }
 
 async function markRead(jid) {
+  await hydrate();
   const session = sessions.get(jid);
   if (!session) return false;
   session.unread = 0;
   session.updatedAt = now();
+  await persist(session);
   return true;
 }
 
 async function remove(jid) {
-  return sessions.delete(jid);
+  await hydrate();
+  const existed = sessions.delete(jid);
+  const col = collection();
+  if (col) {
+    await enqueue(jid, () => col.doc(fixId(jid)).delete().catch((error) => {
+      console.error("[conversations] Falha ao remover sessao:", error?.message || error);
+    }));
+  }
+  return existed;
 }
 
 module.exports = {
+  hydrate,
   getConversation,
   setStatus,
   addMessage,

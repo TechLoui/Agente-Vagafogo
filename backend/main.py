@@ -32,7 +32,8 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-09-30.2"
+PROMPT_SCHEMA_VERSION = "2026-09-30.3"
+TEST_LEAD_PHONE = "5500000000000"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
     "Responda sempre em PT-BR, com mensagens curtas e objetivas."
@@ -154,6 +155,7 @@ class SessionState:
     outbound_media: Optional[Dict[str, str]] = None
     forced_reply: Optional[str] = None
     contact_name_hint: str = ""
+    verified_phone: str = ""
     # Rascunho estruturado e temporario. Permite receber os dados em qualquer
     # ordem sem salvar a conversa ou pedir novamente o que ja foi informado.
     reservation_draft: Dict[str, Any] = field(default_factory=dict)
@@ -370,6 +372,36 @@ def _phone_from_session(session_id: str) -> str:
     return match.group(1) if match else ""
 
 
+def _session_phone(state: SessionState, session_id: str) -> str:
+    return state.verified_phone or _phone_from_session(session_id)
+
+
+def _has_commercial_lead_signal(arguments: Dict[str, Any]) -> bool:
+    """Do not turn greetings or unrelated operational messages into leads."""
+    if arguments.get("pacoteIds") or arguments.get("atividades"):
+        return True
+    for key in (
+        "dataDesejada",
+        "horarioDesejado",
+        "participantes",
+        "valorEstimado",
+        "formaPagamento",
+        "reservaId",
+        "pagamentoId",
+    ):
+        value = arguments.get(key)
+        if value not in (None, "", [], {}):
+            return True
+    return str(arguments.get("etapa") or "") in {
+        "interesse_identificado",
+        "cotacao",
+        "dados_em_coleta",
+        "aguardando_confirmacao",
+        "pagamento_pendente",
+        "concluida",
+    }
+
+
 def _merge_draft(current: Dict[str, Any], update: Dict[str, Any]) -> Dict[str, Any]:
     merged = dict(current)
     for key, value in update.items():
@@ -449,12 +481,19 @@ def _execute_agent_tool(
         return _vagafogo_request("POST", "/internal/agente/ferramentas/disponibilidade", merged_arguments)
     if name == "gerar_link_cartao":
         merged_arguments = _merge_draft(state.reservation_draft, arguments)
-        session_phone = _phone_from_session(session_id)
+        session_phone = _session_phone(state, session_id)
         if mode == "whatsapp" and not session_phone:
             return {
                 "url": None,
                 "motivo": "telefone_real_indisponivel",
                 "orientacao": "Nao prossiga com a reserva ate o WhatsApp fornecer o numero real do contato.",
+            }
+        if mode == "test":
+            return {
+                "url": "https://vagafogo.com.br/reservar",
+                "modo": "simulacao",
+                "simulado": True,
+                "orientacao": "Teste concluido ate a etapa do cartao. Nenhum checkout ou pagamento real foi criado.",
             }
         return _vagafogo_request("POST", "/internal/agente/ferramentas/link-cartao", {
             **merged_arguments,
@@ -462,16 +501,25 @@ def _execute_agent_tool(
             "telefone": session_phone,
         })
     if name == "registrar_lead":
-        if mode != "whatsapp":
-            return {"registrado": False, "modo": "simulacao", "lead": {**arguments, "sessionId": session_id}}
-        session_phone = _phone_from_session(session_id)
+        if not _has_commercial_lead_signal(arguments):
+            return {
+                "registrado": False,
+                "motivo": "sem_intencao_comercial",
+                "orientacao": "Nao registre lead para saudacao, recado ou assunto sem relacao com reserva ou duvida sobre as experiencias.",
+            }
+        session_phone = _session_phone(state, session_id)
         if not session_phone:
             return {
                 "registrado": False,
                 "motivo": "telefone_real_indisponivel",
                 "orientacao": "Nao crie lead com numero generico ou identificador LID.",
             }
-        lead_payload = {**arguments, "sessionId": session_id, "telefone": session_phone}
+        lead_payload = {
+            **arguments,
+            "sessionId": session_id,
+            "telefone": session_phone,
+            "teste": mode == "test",
+        }
         if not str(lead_payload.get("nome") or "").strip() and state.contact_name_hint:
             lead_payload["nome"] = state.contact_name_hint
         return _vagafogo_request("POST", "/internal/agente/ferramentas/lead", lead_payload)
@@ -488,9 +536,20 @@ def _execute_agent_tool(
                 "requisitosPendentes": availability.get("requisitosPendentes") or [],
                 "disponibilidade": availability,
             }
-        if mode != "whatsapp":
-            return {"criado": False, "modo": "simulacao", "disponibilidade": availability}
-        session_phone = _phone_from_session(session_id)
+        if mode == "test":
+            state.payment_created = True
+            state.forced_reply = (
+                "[SIMULAÇÃO PRIVADA] O fluxo chegou corretamente até a criação do PIX. "
+                "Nenhuma cobrança, QR Code ou reserva real foi criada."
+            )
+            return {
+                "criado": False,
+                "simulado": True,
+                "modo": "simulacao",
+                "orientacao": "Nao chame a ferramenta novamente; a simulacao foi concluida.",
+                "disponibilidade": availability,
+            }
+        session_phone = _session_phone(state, session_id)
         if not session_phone:
             return {
                 "criado": False,
@@ -595,6 +654,10 @@ def deepseek_chat(
                     "tool_call_id": tool_call.get("id"),
                     "content": json.dumps(result, ensure_ascii=False, default=str),
                 })
+            if state.forced_reply:
+                forced = state.forced_reply
+                state.forced_reply = None
+                return forced
             continue
 
         content = str(message.get("content") or "").strip()
@@ -651,6 +714,7 @@ def build_system_prompt(user_prompt: str, phone: str = "", contact_name: str = "
         f"- Separe consentimento operacional de marketing. Marketing so e true com aceite explicito.\n"
         f"- O telefone do WhatsApp ja esta disponivel pela sessao; nao obrigue o cliente a repeti-lo.\n"
         f"- Antes de cada resposta final em que houver dados comerciais suficientes, atualize o lead estruturado. O mesmo registro e atualizado por telefone, sem duplicar.\n"
+        f"- Saudacoes, recados, fornecedores, curriculos, avisos e assuntos sem relacao com reserva ou duvidas das experiencias nao sao leads; nao chame registrar_lead nesses casos.\n"
         f"- Para etapa e resultado do lead, use apenas os valores enumerados pela ferramenta; nunca invente tags ou sinonimos.\n"
         f"- Registre apenas o lead estruturado; nao copie nem resuma a conversa palavra por palavra.\n"
     )
@@ -847,6 +911,8 @@ def ask(req: AskRequest) -> AskResponse:
     cleanup_sessions_if_needed()
 
     verified_phone = _normalize_request_phone(req.telefone)
+    if req.mode == "test" and not verified_phone:
+        verified_phone = TEST_LEAD_PHONE
     requested_session = (req.session_id or "").strip()
     if req.mode == "whatsapp" and verified_phone:
         session_id = f"whatsapp_{verified_phone}"
@@ -858,7 +924,11 @@ def ask(req: AskRequest) -> AskResponse:
         sessions[session_id] = state
 
     state.last_access = time.time()
+    if verified_phone:
+        state.verified_phone = verified_phone
     contact_name = _normalize_contact_name(req.nome_contato)
+    if req.mode == "test" and not contact_name:
+        contact_name = "Contato de teste"
     if contact_name:
         state.contact_name_hint = contact_name
     state.outbound_media = None

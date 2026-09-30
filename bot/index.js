@@ -55,7 +55,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-09-30.5-identidade-real-contato";
+const BUILD = "2026-09-30.6-leads-teste-retencao-7d";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -1358,9 +1358,10 @@ app.get("/api/whatsapp/status", requireUserOrService, (req, res) => {
       lastError: contactModesLoadError?.message || null,
     },
     privacy: {
-      conversationStorage: "memory_only",
-      ttlSeconds: Math.max(15 * 60, Number(process.env.ACTIVE_SESSION_TTL_SECONDS || 12 * 60 * 60)),
-      firestoreMessages: false,
+      conversationStorage: "temporary_firestore",
+      ttlSeconds: Math.max(15 * 60, Number(process.env.ACTIVE_SESSION_TTL_SECONDS || 7 * 24 * 60 * 60)),
+      firestoreMessages: true,
+      mediaBinariesStored: false,
     },
     // Contatos cuja sessao Signal esta falhando agora (diagnostico de "Bad MAC").
     decryptFailures: [...decryptFailures.entries()]
@@ -1437,7 +1438,7 @@ app.get("/api/contacts", requireUserOrService, async (_req, res) => {
   } catch (error) {
     return res.status(503).json({ ok: false, error: error?.message || "CONTACT_CONTROLS_UNAVAILABLE" });
   }
-  const active = conv.listConversations();
+  const active = await conv.listConversations();
   const byJid = new Map(active.map((item) => [item.jid, item]));
   for (const [jid, control] of contactModes) {
     const current = byJid.get(jid);
@@ -1454,8 +1455,8 @@ app.get("/api/contacts", requireUserOrService, async (_req, res) => {
   res.json({ contacts: [...byJid.values()].sort((a, b) => (b.lastMessageAt || b.controlUpdatedAt || 0) - (a.lastMessageAt || a.controlUpdatedAt || 0)) });
 });
 
-app.get("/api/contacts/:jid/messages", requireUserOrService, (req, res) => {
-  res.json({ messages: conv.getMessages(req.params.jid, Number(req.query.after || 0)) });
+app.get("/api/contacts/:jid/messages", requireUserOrService, async (req, res) => {
+  res.json({ messages: await conv.getMessages(req.params.jid, Number(req.query.after || 0)) });
 });
 
 app.post("/api/contacts/:jid/read", requireUserOrService, async (req, res) => {
@@ -1601,6 +1602,9 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 
 app.listen(PORT, () => {
   console.log(`[BOT] HTTP listening on :${PORT}`);
+  void conv.hydrate();
+  const conversationPurgeTimer = setInterval(() => void conv.purgeExpired(), 60 * 60 * 1000);
+  conversationPurgeTimer.unref?.();
   void ensureContactModesLoaded().catch((error) => {
     console.error("[contact-controls] Indisponivel; envios permanecerao bloqueados ate recuperar:", error?.message || error);
   });
