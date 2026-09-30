@@ -32,6 +32,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
+PROMPT_SCHEMA_VERSION = "2026-09-30.1"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
     "Responda sempre em PT-BR, com mensagens curtas e objetivas."
@@ -116,23 +117,29 @@ def save_prompt_to_disk(prompt: str) -> None:
 
 
 def load_prompt() -> str:
-    """Prefere o Firestore (sobrevive a redeploy); cai no disco como ultimo recurso.
+    """Prefere o Firestore e migra o prompt empacotado uma vez por versao.
 
-    IMPORTANTE: NUNCA grava o disco de volta no Firestore. Se a leitura do
-    Firestore falhar (ex.: 429) ou vier vazia, usamos o disco apenas em memoria,
-    sem sobrescrever o prompt salvo no banco. So o salvamento explicito no painel
-    (persist_prompt) grava no Firestore.
+    A versao evita que um prompt antigo salvo no Firestore esconda uma atualizacao
+    obrigatoria do fluxo. Depois da migracao, edicoes feitas no painel recebem a
+    mesma versao e continuam preservadas em todos os redeploys seguintes.
     """
-    remote = firebase_store.get_prompt()
-    if remote is not None:
-        return remote
-    return load_prompt_from_disk()
+    bundled = load_prompt_from_disk()
+    remote = firebase_store.get_prompt_record()
+    if remote is None:
+        return bundled
+    if remote.get("version") != PROMPT_SCHEMA_VERSION:
+        if firebase_store.set_prompt(bundled, PROMPT_SCHEMA_VERSION):
+            print(f"[prompt] migrated to schema {PROMPT_SCHEMA_VERSION}.")
+        else:
+            print("[prompt] migration could not be persisted; using bundled prompt in memory.")
+        return bundled
+    return str(remote["text"])
 
 
 def persist_prompt(prompt: str) -> None:
     """Write the prompt to both Firestore (durable) and disk (local cache)."""
     save_prompt_to_disk(prompt)
-    firebase_store.set_prompt(prompt)
+    firebase_store.set_prompt(prompt, PROMPT_SCHEMA_VERSION)
 
 
 prompt_in_memory = load_prompt()

@@ -16,7 +16,7 @@ gracefully and the caller falls back to local disk.
 import os
 import json
 import base64
-from typing import Optional
+from typing import Any, Dict, Optional
 
 try:
     import firebase_admin
@@ -180,8 +180,8 @@ def _doc_ref():
     return db.collection(parts[0]).document(parts[1])
 
 
-def get_prompt() -> Optional[str]:
-    """Return the stored prompt, or None if unavailable/empty."""
+def get_prompt_record() -> Optional[Dict[str, Any]]:
+    """Return the stored prompt record, or None if unavailable/empty."""
     ref = _doc_ref()
     if ref is None:
         return None
@@ -191,20 +191,35 @@ def get_prompt() -> Optional[str]:
             data = snap.to_dict() or {}
             text = data.get("text")
             if isinstance(text, str) and text.strip():
-                return text
+                return {
+                    "text": text,
+                    "version": str(data.get("prompt_version") or "").strip(),
+                }
         return None
     except Exception as e:
-        print(f"[firebase] get_prompt failed: {e}")
+        print(f"[firebase] get_prompt_record failed: {e}")
         return None
 
 
-def set_prompt(text: str) -> bool:
+def get_prompt() -> Optional[str]:
+    """Return only the stored prompt text for backwards compatibility."""
+    record = get_prompt_record()
+    return record["text"] if record else None
+
+
+def set_prompt(text: str, version: str = "") -> bool:
     """Persist the prompt. Returns True on success."""
     ref = _doc_ref()
     if ref is None:
         return False
     try:
-        ref.set({"text": text, "updated_at": firestore.SERVER_TIMESTAMP})
+        payload = {
+            "text": text,
+            "updated_at": firestore.SERVER_TIMESTAMP,
+        }
+        if version:
+            payload["prompt_version"] = version
+        ref.set(payload)
         return True
     except Exception as e:
         print(f"[firebase] set_prompt failed: {e}")
