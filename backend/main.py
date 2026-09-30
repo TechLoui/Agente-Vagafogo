@@ -697,8 +697,9 @@ def set_prompt(req: PromptRequest) -> Dict[str, Any]:
     global prompt_in_memory
     prompt_in_memory = req.prompt.strip()
     persist_prompt(prompt_in_memory)
-    sessions.clear()
-    return {"ok": True, "saved_length": len(prompt_in_memory)}
+    # As regras novas passam a compor a proxima resposta sem apagar o
+    # checklist ou o contexto efemero de atendimentos que estejam em curso.
+    return {"ok": True, "saved_length": len(prompt_in_memory), "active_sessions_preserved": len(sessions)}
 
 
 # ----- Caixa de entrada (atendimentos) -----
