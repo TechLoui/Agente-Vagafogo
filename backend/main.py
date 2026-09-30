@@ -32,7 +32,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-09-30.3"
+PROMPT_SCHEMA_VERSION = "2026-09-30.4"
 TEST_LEAD_PHONE = "5500000000000"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
@@ -159,6 +159,9 @@ class SessionState:
     # Rascunho estruturado e temporario. Permite receber os dados em qualquer
     # ordem sem salvar a conversa ou pedir novamente o que ja foi informado.
     reservation_draft: Dict[str, Any] = field(default_factory=dict)
+    # Ultima interpretacao comercial produzida pela IA. O backend principal
+    # mantem isto como rascunho e so publica um lead nos eventos terminais.
+    lead_draft: Dict[str, Any] = field(default_factory=dict)
 
 
 sessions: Dict[str, SessionState] = {}
@@ -288,7 +291,7 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "registrar_lead",
-            "description": "Registra somente o resumo estruturado do atendimento; nunca salva a conversa bruta.",
+            "description": "Atualiza o rascunho estruturado do atendimento inteiro; nunca salva a conversa bruta. O sistema consolida o lead apenas apos inatividade, pagamento pendente ou pagamento confirmado.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -463,6 +466,97 @@ def _draft_checklist(draft: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _reservation_lead_fields(
+    draft: Dict[str, Any],
+    availability: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    availability = availability or {}
+    offer_value = availability.get("oferta")
+    offer = offer_value if isinstance(offer_value, dict) else {}
+    participants_value = availability.get("participantesPorTipo") or draft.get("participantesPorTipo")
+    participants_by_type = participants_value if isinstance(participants_value, dict) else {}
+    participant_count = availability.get("participantes")
+    if not isinstance(participant_count, (int, float)):
+        participant_count = sum(
+            int(value) for value in participants_by_type.values()
+            if isinstance(value, (int, float)) and value > 0
+        )
+    package_ids = offer.get("pacoteIds")
+    if not isinstance(package_ids, list):
+        package_ids = [draft.get("ofertaId")] if draft.get("tipoOferta") == "pacote" and draft.get("ofertaId") else []
+    offer_name = str(offer.get("nome") or "").strip()
+    data: Dict[str, Any] = {
+        "nome": draft.get("nome"),
+        "email": draft.get("email"),
+        "dataDesejada": availability.get("data") or draft.get("data"),
+        "horarioDesejado": availability.get("horario") or draft.get("horario"),
+        "participantes": int(participant_count or 0),
+        "valorEstimado": availability.get("valor"),
+        "pacoteIds": package_ids,
+        "atividades": [offer_name] if offer_name else [],
+        "marketingOptIn": draft.get("whatsappMarketingOptIn") is True,
+    }
+    return {key: value for key, value in data.items() if value not in (None, "", [], {})}
+
+
+def _save_lead_snapshot(
+    state: SessionState,
+    session_id: str,
+    mode: str,
+    patch: Dict[str, Any],
+) -> Dict[str, Any]:
+    phone = _session_phone(state, session_id)
+    if mode == "test" and not phone:
+        phone = TEST_LEAD_PHONE
+    if not phone:
+        return {"registrado": False, "motivo": "telefone_real_indisponivel"}
+    state.lead_draft = _merge_draft(state.lead_draft, patch)
+    payload = {
+        **state.lead_draft,
+        "sessionId": session_id,
+        "telefone": phone,
+        "teste": mode == "test",
+    }
+    if not str(payload.get("nome") or "").strip() and state.contact_name_hint:
+        payload["nome"] = state.contact_name_hint
+        state.lead_draft["nome"] = state.contact_name_hint
+    return _vagafogo_request("POST", "/internal/agente/ferramentas/lead", payload)
+
+
+def _save_payment_lead(
+    state: SessionState,
+    session_id: str,
+    mode: str,
+    reservation: Dict[str, Any],
+    availability: Optional[Dict[str, Any]],
+    payment_method: str,
+    result: Optional[Dict[str, Any]] = None,
+) -> None:
+    result = result or {}
+    charge_value = result.get("cobranca")
+    charge = charge_value if isinstance(charge_value, dict) else {}
+    offer_value = (availability or {}).get("oferta")
+    offer = offer_value if isinstance(offer_value, dict) else {}
+    offer_name = str(offer.get("nome") or "experiencia Vagafogo").strip()
+    payment_id = result.get("pagamentoId") or result.get("paymentId") or charge.get("id")
+    reservation_id = result.get("reservaId") or result.get("reservationId")
+    patch = {
+        **_reservation_lead_fields(reservation, availability),
+        "etapa": "pagamento_pendente",
+        "resultado": "pagamento_pendente",
+        "formaPagamento": payment_method,
+        "pagamentoId": payment_id,
+        "reservaId": reservation_id,
+        "proximaAcao": "Aguardar confirmacao automatica do pagamento",
+        "resumo": f"Cliente chegou ao pagamento de {offer_name} por {payment_method}.",
+    }
+    try:
+        _save_lead_snapshot(state, session_id, mode, patch)
+    except Exception as exc:
+        # O CRM nao pode invalidar uma cobranca ou um checkout ja criado.
+        print(f"[lead] Falha ao consolidar pagamento no CRM: {str(exc)[:300]}")
+
+
 def _execute_agent_tool(
     name: str,
     arguments: Dict[str, Any],
@@ -481,6 +575,7 @@ def _execute_agent_tool(
         return _vagafogo_request("POST", "/internal/agente/ferramentas/disponibilidade", merged_arguments)
     if name == "gerar_link_cartao":
         merged_arguments = _merge_draft(state.reservation_draft, arguments)
+        state.reservation_draft = merged_arguments
         session_phone = _session_phone(state, session_id)
         if mode == "whatsapp" and not session_phone:
             return {
@@ -489,17 +584,21 @@ def _execute_agent_tool(
                 "orientacao": "Nao prossiga com a reserva ate o WhatsApp fornecer o numero real do contato.",
             }
         if mode == "test":
-            return {
+            result = {
                 "url": "https://vagafogo.com.br/reservar",
                 "modo": "simulacao",
                 "simulado": True,
                 "orientacao": "Teste concluido ate a etapa do cartao. Nenhum checkout ou pagamento real foi criado.",
             }
-        return _vagafogo_request("POST", "/internal/agente/ferramentas/link-cartao", {
+            _save_payment_lead(state, session_id, mode, merged_arguments, None, "CREDIT_CARD", result)
+            return result
+        result = _vagafogo_request("POST", "/internal/agente/ferramentas/link-cartao", {
             **merged_arguments,
             "sessionId": session_id,
             "telefone": session_phone,
         })
+        _save_payment_lead(state, session_id, mode, merged_arguments, None, "CREDIT_CARD", result)
+        return result
     if name == "registrar_lead":
         if not _has_commercial_lead_signal(arguments):
             return {
@@ -514,15 +613,7 @@ def _execute_agent_tool(
                 "motivo": "telefone_real_indisponivel",
                 "orientacao": "Nao crie lead com numero generico ou identificador LID.",
             }
-        lead_payload = {
-            **arguments,
-            "sessionId": session_id,
-            "telefone": session_phone,
-            "teste": mode == "test",
-        }
-        if not str(lead_payload.get("nome") or "").strip() and state.contact_name_hint:
-            lead_payload["nome"] = state.contact_name_hint
-        return _vagafogo_request("POST", "/internal/agente/ferramentas/lead", lead_payload)
+        return _save_lead_snapshot(state, session_id, mode, arguments)
     if name == "criar_pix":
         merged_arguments = _merge_draft(state.reservation_draft, arguments)
         state.reservation_draft = merged_arguments
@@ -538,6 +629,7 @@ def _execute_agent_tool(
             }
         if mode == "test":
             state.payment_created = True
+            _save_payment_lead(state, session_id, mode, merged_arguments, availability, "PIX", {"simulado": True})
             state.forced_reply = (
                 "[SIMULAÇÃO PRIVADA] O fluxo chegou corretamente até a criação do PIX. "
                 "Nenhuma cobrança, QR Code ou reserva real foi criada."
@@ -586,6 +678,7 @@ def _execute_agent_tool(
             state.forced_reply = pix_copy_paste
         state.payment_fingerprint = payment_fingerprint
         state.payment_created = True
+        _save_payment_lead(state, session_id, mode, merged_arguments, availability, "PIX", result)
         return result
     return {"error": "ferramenta_desconhecida"}
 
@@ -603,7 +696,7 @@ def deepseek_chat(
     url = f"{DEEPSEEK_BASE_URL}/chat/completions"
     messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}] + list(history_messages)
 
-    for _round in range(6):
+    for _round in range(12):
         payload = {
             "model": DEEPSEEK_MODEL,
             "messages": messages,
@@ -713,7 +806,8 @@ def build_system_prompt(user_prompt: str, phone: str = "", contact_name: str = "
         f"- O pagamento e confirmado automaticamente. Nunca peca comprovante; apos o webhook, o sistema envia o resumo e a confirmacao da reserva.\n"
         f"- Separe consentimento operacional de marketing. Marketing so e true com aceite explicito.\n"
         f"- O telefone do WhatsApp ja esta disponivel pela sessao; nao obrigue o cliente a repeti-lo.\n"
-        f"- Antes de cada resposta final em que houver dados comerciais suficientes, atualize o lead estruturado. O mesmo registro e atualizado por telefone, sem duplicar.\n"
+        f"- Antes de cada resposta final em que houver dados comerciais suficientes, atualize o rascunho estruturado considerando todo o atendimento. Ele e unico por telefone e ainda nao aparece como lead final.\n"
+        f"- O sistema consolida o lead final somente apos 2 horas sem resposta, ao chegar ao pagamento ou quando o pagamento for confirmado. Nao tente criar varios leads durante a conversa.\n"
         f"- Saudacoes, recados, fornecedores, curriculos, avisos e assuntos sem relacao com reserva ou duvidas das experiencias nao sao leads; nao chame registrar_lead nesses casos.\n"
         f"- Para etapa e resultado do lead, use apenas os valores enumerados pela ferramenta; nunca invente tags ou sinonimos.\n"
         f"- Registre apenas o lead estruturado; nao copie nem resuma a conversa palavra por palavra.\n"

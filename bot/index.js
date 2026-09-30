@@ -401,9 +401,9 @@ async function maybeFetchPhoto(jid) {
 function realPhone(jid, msg) {
   const candidates = [
     phoneFromJid(jid),
-    normalizeRealPhone(msg?.key?.senderPn),
-    normalizeRealPhone(msg?.key?.participantPn),
-    normalizeRealPhone(msg?.key?.peerRecipientPn),
+    phoneFromJid(msg?.key?.senderPn),
+    phoneFromJid(msg?.key?.participantPn),
+    phoneFromJid(msg?.key?.peerRecipientPn),
     knownPhones.get(jid),
   ];
   return candidates.find(Boolean) || null;
