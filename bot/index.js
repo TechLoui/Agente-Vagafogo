@@ -12,7 +12,6 @@ const {
   fetchLatestBaileysVersion,
   useMultiFileAuthState,
   makeCacheableSignalKeyStore,
-  downloadMediaMessage,
   proto,
 } = require("@whiskeysockets/baileys");
 const admin = require("firebase-admin");
@@ -48,7 +47,7 @@ function envNumber(name, defaultValue) {
   const raw = stripQuotes(process.env[name] || "");
   // Number("") === 0 (nao NaN): sem essa guarda, toda env var NAO DEFINIDA
   // virava 0 em vez de cair no default -- derrubava REPLY_DEBOUNCE_MS,
-  // GROQ_STT_TIMEOUT_MS, etc. silenciosamente quando nao configuradas no Railway.
+  // demais temporizadores silenciosamente quando nao configurados no Railway.
   if (!raw) return defaultValue;
   const n = Number(raw);
   return Number.isFinite(n) ? n : defaultValue;
@@ -56,7 +55,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-09-30.2-reservas-campanhas-integradas";
+const BUILD = "2026-09-30.3-reservas-combos-checklist";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -95,23 +94,11 @@ const BOT_ECHO_GRACE_MS = envNumber("BOT_ECHO_GRACE_MS", 8000);
 // antigas re-sincronizadas pelo WhatsApp (historico, ao reabrir o celular)
 // NAO devem disparar takeover em outros contatos.
 const TAKEOVER_FRESH_MS = envNumber("TAKEOVER_FRESH_SECONDS", 90) * 1000;
-// FALLBACK quando um audio nao pode ser transcrito (sem GROQ_API_KEY, erro na
-// API, audio longo demais). Enviado no maximo 1x por contato a cada
-// AUDIO_NOTICE_COOLDOWN_MS, para nao repetir quando vierem varios audios.
+// Áudios não são baixados nem transcritos. O aviso é fixo para garantir que
+// a coleta de reserva continue por texto ou pela página oficial.
 const AUDIO_NOTICE_TEXT =
-  stripQuotes(process.env.AUDIO_NOTICE_TEXT || "") ||
-  "Desculpe, infelizmente eu não consegui entender o seu áudio. 🙏 Se puder, me envie sua dúvida por texto. Caso prefira falar com um atendente humano, você pode ligar para este número diretamente aqui pelo WhatsApp. 📞";
+  "Para manter seus dados de reserva corretos, este atendimento automático recebe as informações por texto. Por favor, escreva sua dúvida ou continue pela página oficial:\n\nhttps://vagafogo.com.br/reservar";
 const AUDIO_NOTICE_COOLDOWN_MS = envNumber("AUDIO_NOTICE_COOLDOWN_MS", 10 * 60 * 1000);
-// Transcricao de audio (Groq / Whisper). Com GROQ_API_KEY configurada, o bot
-// transcreve mensagens de voz e responde como se fosse texto; sem chave (ou em
-// falha), cai no aviso AUDIO_NOTICE_TEXT acima.
-const GROQ_API_KEY = stripQuotes(process.env.GROQ_API_KEY || "");
-const GROQ_STT_MODEL = stripQuotes(process.env.GROQ_STT_MODEL || "") || "whisper-large-v3-turbo";
-// Fixar o idioma melhora a precisao e evita transcricao em lingua errada.
-const GROQ_STT_LANGUAGE = stripQuotes(process.env.GROQ_STT_LANGUAGE || "") || "pt";
-// Audios mais longos que isso nao sao transcritos (controle de custo/latencia).
-const GROQ_STT_MAX_SECONDS = envNumber("GROQ_STT_MAX_SECONDS", 600);
-const GROQ_STT_TIMEOUT_MS = envNumber("GROQ_STT_TIMEOUT_MS", 45000);
 // Janela de agrupamento: o bot espera o cliente terminar de digitar (X ms apos a
 // ULTIMA mensagem) e responde TUDO de uma vez. Sem isso, 3 mensagens seguidas
 // viravam 3 respostas separadas (flood sem sentido).
@@ -379,38 +366,6 @@ function realPhone(jid, msg) {
   return null;
 }
 
-// Baixa o audio da mensagem em memoria. Retorna { buffer, error }.
-const AUDIO_MAX_RAW = 16 * 1024 * 1024; // 16MB (limite de midia do WhatsApp)
-async function downloadAudioBuffer(msg) {
-  try {
-    const buffer = await downloadMediaMessage(
-      msg,
-      "buffer",
-      {},
-      { reuploadRequest: sock.updateMediaMessage }
-    );
-    if (!buffer || !buffer.length) return { buffer: null, error: "audio vazio" };
-    if (buffer.length > AUDIO_MAX_RAW) return { buffer: null, error: "audio muito longo" };
-    return { buffer, error: null };
-  } catch (e) {
-    const err = (e && e.message) || String(e);
-    console.error("[audio] falha ao baixar:", err);
-    return { buffer: null, error: err.slice(0, 140) };
-  }
-}
-
-// Guarda o audio apenas na sessao em memoria. Retorna { ok, error }.
-async function storeAudio(buffer, jid, msgId) {
-  try {
-    await conv.addAudio(jid, msgId, buffer.toString("base64"));
-    return { ok: true, error: null };
-  } catch (e) {
-    const err = (e && e.message) || String(e);
-    console.error("[audio] falha ao salvar:", err);
-    return { ok: false, error: err.slice(0, 140) };
-  }
-}
-
 async function safeSendImage(remoteJid, media, caption) {
   const mode = await getContactMode(remoteJid);
   if (mode === "blocked" || mode === "unavailable") {
@@ -437,38 +392,6 @@ async function safeSendImage(remoteJid, media, caption) {
     const message = e?.message || String(e);
     lastError = `sendImage failed: ${message}`;
     return { ok: false, error: message };
-  }
-}
-
-// Transcreve o audio na API do Groq (Whisper). Retorna o texto ou null em
-// falha (sem chave, erro de rede/HTTP, transcricao vazia).
-async function transcribeAudio(buffer, mimetype) {
-  if (!GROQ_API_KEY || !buffer || !buffer.length) return null;
-  try {
-    const mt = String(mimetype || "");
-    const ext = /mp4|m4a/.test(mt) ? "m4a" : /mpeg|mp3/.test(mt) ? "mp3" : "ogg";
-    const form = new FormData();
-    form.append("file", new Blob([buffer], { type: mt || "audio/ogg" }), `audio.${ext}`);
-    form.append("model", GROQ_STT_MODEL);
-    if (GROQ_STT_LANGUAGE) form.append("language", GROQ_STT_LANGUAGE);
-    form.append("temperature", "0");
-    const resp = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${GROQ_API_KEY}` },
-      body: form,
-      signal: AbortSignal.timeout(GROQ_STT_TIMEOUT_MS),
-    });
-    if (!resp.ok) {
-      const detail = (await resp.text().catch(() => "")).slice(0, 200);
-      console.error("[stt] Groq HTTP", resp.status, detail);
-      return null;
-    }
-    const data = await resp.json();
-    const text = String(data?.text || "").trim();
-    return text || null;
-  } catch (e) {
-    console.error("[stt] transcricao falhou:", e?.message || e);
-    return null;
   }
 }
 
@@ -730,9 +653,15 @@ async function answerWithBackend(remoteJid, pergunta) {
 
     lastError = null;
     const media = response?.data?.media;
-    const sent = media?.type === "image" && media?.dataUrl
-      ? await safeSendImage(remoteJid, media, reply)
-      : await humanizedSend(remoteJid, reply);
+    let sent;
+    if (media?.type === "image" && media?.dataUrl) {
+      // PIX: primeiro a imagem limpa do QR Code; depois, em outra mensagem,
+      // somente o texto/copia e cola. Nao mistura orientacoes na legenda.
+      const imageSent = await safeSendImage(remoteJid, media, "");
+      sent = imageSent.ok ? await humanizedSend(remoteJid, reply) : imageSent;
+    } else {
+      sent = await humanizedSend(remoteJid, reply);
+    }
     if (sent.ok) {
       await conv.addMessage(remoteJid, { from: "bot", text: reply });
       // Bot respondeu -> sem bolinha de notificacao nesta conversa.
@@ -940,29 +869,18 @@ async function handleIncomingMessage(msg) {
     // Resposta do atendente pelo proprio WhatsApp: registra na inbox, mas NAO pausa
     // o bot automaticamente. O controle de assumir/devolver e feito no painel.
     let aText = getTextFromBaileysMessage(msg.message);
-    let aAudioId = null;
-    let aMediaType = null;
     if (!aText) {
       const am = unwrapMessageContent(msg.message);
       aText = describeMedia(msg.message);
       if (am && am.audioMessage) {
-        const dl = await downloadAudioBuffer(msg);
-        const r = dl.buffer ? await storeAudio(dl.buffer, remoteJid, msgId) : { ok: false, error: dl.error };
-        if (r.ok) {
-          aAudioId = msgId;
-          aMediaType = "audio";
-        } else if (r.error) {
-          aText = `${aText || "🎤 Mensagem de voz"} ⚠️ (${r.error})`;
-        }
+        aText = "[Áudio enviado pelo atendente — conteúdo não armazenado]";
       }
     }
-    if (aText || aAudioId) {
+    if (aText) {
       await conv.addMessage(remoteJid, {
         from: "agent",
-        text: aText || "🎤 Mensagem de voz",
+        text: aText,
         name: msg.pushName,
-        mediaType: aMediaType,
-        audioId: aAudioId,
       });
     }
     return;
@@ -1003,51 +921,27 @@ async function handleIncomingMessage(msg) {
 
   const text = getTextFromBaileysMessage(msg.message);
   if (!text) {
-    // Audio/imagem/etc.: registra na inbox (na ordem certa) mas o bot nao responde midia.
-    // Midia sempre notifica (o bot nao responde midia, entao precisa de humano).
+    // Audio/imagem/etc.: registra somente um marcador textual na sessao efemera.
+    // Para audio, o bot orienta o cliente ao texto/site; outras midias notificam o humano.
     const media = describeMedia(msg.message);
     if (media) {
       const m = unwrapMessageContent(msg.message);
-      let audioId = null;
-      let mediaType = null;
       let label = media;
-      let transcript = null;
       if (m && m.audioMessage) {
-        const dl = await downloadAudioBuffer(msg);
-        const r = dl.buffer ? await storeAudio(dl.buffer, remoteJid, msgId) : { ok: false, error: dl.error };
-        if (r.ok) {
-          mediaType = "audio";
-          audioId = msgId;
-        } else if (r.error) {
-          label = `${media} ⚠️ (${r.error})`;
-        }
-        // Transcricao (Groq/Whisper): o audio vira texto e o bot responde normal.
-        const seconds = Number(m.audioMessage.seconds || 0);
-        if (dl.buffer && podeResponder && GROQ_API_KEY && (!seconds || seconds <= GROQ_STT_MAX_SECONDS)) {
-          transcript = await transcribeAudio(dl.buffer, m.audioMessage.mimetype);
-          if (transcript && LOG_INCOMING) {
-            console.log("[STT]", { from: remoteJid, id: msgId, preview: transcript.replace(/\s+/g, " ").slice(0, 160) });
-          }
-        }
-        if (transcript) label = `${media}: “${transcript}”`;
+        // Audio nao e transcrito nem armazenado. Dados de reserva precisam ser
+        // enviados por texto ou preenchidos no site oficial para evitar erros.
+        label = "[Áudio recebido — conteúdo não armazenado]";
       }
-      // Sem transcricao o bot nao responde a midia -> notifica humano (bolinha).
       await conv.addMessage(remoteJid, {
         from: "client",
         text: label,
         name: msg.pushName,
-        mediaType,
-        audioId,
-        incUnread: humano || bloqueado || velha || !transcript,
+        incUnread: humano || bloqueado || velha || Boolean(m && !m.audioMessage),
       });
 
-      if (transcript) {
-        // Audio transcrito entra na MESMA fila das mensagens de texto: se vier
-        // junto de outras mensagens, tudo vira uma unica resposta.
-        queueForReply(remoteJid, `[Mensagem de voz transcrita] ${transcript}`);
-      } else if (m && m.audioMessage && podeResponder) {
-        // Fallback: nao deu para transcrever -> avisa e orienta a ligar para
-        // falar com um humano. Cooldown por contato para nao repetir a cada audio.
+      if (m && m.audioMessage && podeResponder) {
+        // Orienta para texto ou para o fluxo oficial do site. Cooldown evita
+        // repetir a mesma resposta quando varios audios chegam em sequencia.
         const c = getContact(remoteJid);
         if (Date.now() - (c.lastAudioNoticeAt || 0) >= AUDIO_NOTICE_COOLDOWN_MS) {
           c.lastAudioNoticeAt = Date.now();
@@ -1492,12 +1386,6 @@ app.get("/api/contacts", requireUserOrService, async (_req, res) => {
 
 app.get("/api/contacts/:jid/messages", requireUserOrService, (req, res) => {
   res.json({ messages: conv.getMessages(req.params.jid, Number(req.query.after || 0)) });
-});
-
-app.get("/api/contacts/:jid/audio/:audioId", requireUserOrService, async (req, res) => {
-  const base64 = await conv.getAudio(req.params.jid, req.params.audioId);
-  if (!base64) return res.status(404).json({ error: "audio nao encontrado ou sessao expirada" });
-  res.type("audio/ogg").send(Buffer.from(base64, "base64"));
 });
 
 app.post("/api/contacts/:jid/read", requireUserOrService, async (req, res) => {

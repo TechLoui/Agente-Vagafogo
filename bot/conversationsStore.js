@@ -30,7 +30,6 @@ function ensure(jid) {
       status: "bot",
       unread: 0,
       messages: [],
-      audios: new Map(),
       createdAt: now(),
       updatedAt: now(),
       lastActivityAt: now(),
@@ -41,7 +40,7 @@ function ensure(jid) {
 }
 
 function publicMeta(session) {
-  const { messages: _messages, audios: _audios, ...meta } = session;
+  const { messages: _messages, ...meta } = session;
   return { ...meta };
 }
 
@@ -69,18 +68,7 @@ async function updateMeta(jid, fields = {}) {
   Object.assign(session, fields, { updatedAt: now() });
 }
 
-async function addAudio(jid, audioId, base64) {
-  const session = ensure(jid);
-  session.audios.set(String(audioId), String(base64));
-  session.updatedAt = now();
-}
-
-async function getAudio(jid, audioId) {
-  purgeExpired();
-  return sessions.get(jid)?.audios.get(String(audioId)) || null;
-}
-
-async function addMessage(jid, { from, text, name, mediaType, audioId, incUnread } = {}) {
+async function addMessage(jid, { from, text, name, incUnread } = {}) {
   const session = ensure(jid);
   const ts = now();
   const clean = String(text == null ? "" : text);
@@ -89,15 +77,10 @@ async function addMessage(jid, { from, text, name, mediaType, audioId, incUnread
     from,
     text: clean,
     ts,
-    ...(mediaType ? { mediaType } : {}),
-    ...(audioId ? { audioId } : {}),
   };
   session.messages.push(message);
   if (session.messages.length > MAX_MESSAGES_PER_SESSION) {
-    const removed = session.messages.splice(0, session.messages.length - MAX_MESSAGES_PER_SESSION);
-    for (const item of removed) {
-      if (item.audioId) session.audios.delete(String(item.audioId));
-    }
+    session.messages.splice(0, session.messages.length - MAX_MESSAGES_PER_SESSION);
   }
   session.lastMessage = clean.replace(/\s+/g, " ").slice(0, 200);
   session.lastMessageAt = ts;
@@ -139,8 +122,6 @@ module.exports = {
   setStatus,
   addMessage,
   updateMeta,
-  addAudio,
-  getAudio,
   listConversations,
   getMessages,
   markRead,

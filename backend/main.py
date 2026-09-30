@@ -143,6 +143,10 @@ class SessionState:
     last_access: float = field(default_factory=lambda: time.time())
     payment_idempotency_key: str = field(default_factory=lambda: f"agent-pix-{uuid.uuid4()}")
     outbound_media: Optional[Dict[str, str]] = None
+    forced_reply: Optional[str] = None
+    # Rascunho estruturado e temporario. Permite receber os dados em qualquer
+    # ordem sem salvar a conversa ou pedir novamente o que ja foi informado.
+    reservation_draft: Dict[str, Any] = field(default_factory=dict)
 
 
 sessions: Dict[str, SessionState] = {}
@@ -165,8 +169,36 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "listar_experiencias",
-            "description": "Lista experiencias, precos, horarios, regras e perguntas atuais diretamente do sistema Vagafogo.",
+            "description": "Lista o catalogo completo do Vagafogo: experiencias individuais, combos, categorias, precos, horarios, regras e perguntas atuais.",
             "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "atualizar_checklist_reserva",
+            "description": "Atualiza o rascunho temporario com somente os novos dados recebidos e informa o que ainda falta. Use sempre que o cliente enviar dados, mesmo picados ou fora de ordem.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tipoOferta": {"type": "string", "enum": ["pacote", "combo"]},
+                    "ofertaId": {"type": "string"},
+                    "data": {"type": "string"},
+                    "horario": {"type": "string"},
+                    "horariosPorPacote": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "participantesPorTipo": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+                    "idadesPorTipo": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 120}}},
+                    "confirmouCarteirinhaBariatrica": {"type": "boolean"},
+                    "nome": {"type": "string"},
+                    "email": {"type": "string"},
+                    "cpf": {"type": "string"},
+                    "temPet": {"type": "boolean"},
+                    "formaPagamento": {"type": "string", "enum": ["PIX", "CREDIT_CARD"]},
+                    "whatsappMarketingOptIn": {"type": "boolean"},
+                    "perguntasPersonalizadas": {"type": "array", "items": {"type": "object"}},
+                },
+                "additionalProperties": False,
+            },
         },
     },
     {
@@ -177,15 +209,17 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "pacoteId": {"type": "string"},
+                    "tipoOferta": {"type": "string", "enum": ["pacote", "combo"]},
+                    "ofertaId": {"type": "string"},
                     "data": {"type": "string", "description": "Data YYYY-MM-DD"},
-                    "horario": {"type": "string", "description": "Horario HH:MM"},
-                    "adultos": {"type": "integer", "minimum": 0},
-                    "bariatrica": {"type": "integer", "minimum": 0},
-                    "criancas": {"type": "integer", "minimum": 0},
-                    "naoPagantes": {"type": "integer", "minimum": 0},
+                    "horario": {"type": "string", "description": "Horario principal HH:MM"},
+                    "horariosPorPacote": {"type": "object", "description": "No combo, mapa pacoteId para horario. Pacotes em faixa nao precisam de horario.", "additionalProperties": {"type": "string"}},
+                    "participantesPorTipo": {"type": "object", "description": "Mapa tipoClienteId para quantidade, usando exatamente os IDs retornados pelo catalogo.", "additionalProperties": {"type": "integer", "minimum": 0}},
+                    "idadesPorTipo": {"type": "object", "description": "Mapa tipoClienteId para idades individuais quando perguntarIdade=true.", "additionalProperties": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 120}}},
+                    "confirmouCarteirinhaBariatrica": {"type": "boolean"},
+                    "perguntasPersonalizadas": {"type": "array", "items": {"type": "object"}},
                 },
-                "required": ["pacoteId", "data", "horario", "adultos", "bariatrica", "criancas", "naoPagantes"],
+                "required": ["tipoOferta", "ofertaId", "data", "horariosPorPacote", "participantesPorTipo", "idadesPorTipo", "confirmouCarteirinhaBariatrica"],
                 "additionalProperties": False,
             },
         },
@@ -198,13 +232,14 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "pacoteId": {"type": "string"},
+                    "tipoOferta": {"type": "string", "enum": ["pacote", "combo"]},
+                    "ofertaId": {"type": "string"},
                     "data": {"type": "string"},
                     "horario": {"type": "string"},
-                    "adultos": {"type": "integer", "minimum": 0},
-                    "bariatrica": {"type": "integer", "minimum": 0},
-                    "criancas": {"type": "integer", "minimum": 0},
-                    "naoPagantes": {"type": "integer", "minimum": 0},
+                    "horariosPorPacote": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "participantesPorTipo": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+                    "idadesPorTipo": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 120}}},
+                    "confirmouCarteirinhaBariatrica": {"type": "boolean"},
                     "nome": {"type": "string"},
                     "email": {"type": "string"},
                     "cpf": {"type": "string"},
@@ -213,7 +248,7 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
                     "whatsappMarketingOptIn": {"type": "boolean"},
                     "perguntasPersonalizadas": {"type": "array", "items": {"type": "object"}},
                 },
-                "required": ["pacoteId", "data", "horario", "adultos", "bariatrica", "criancas", "naoPagantes", "nome", "email", "cpf", "temPet", "whatsappMarketingOptIn", "perguntasPersonalizadas"],
+                "required": ["tipoOferta", "ofertaId", "data", "horariosPorPacote", "participantesPorTipo", "idadesPorTipo", "confirmouCarteirinhaBariatrica", "nome", "email", "cpf", "temPet", "whatsappMarketingOptIn", "perguntasPersonalizadas"],
                 "additionalProperties": False,
             },
         },
@@ -222,15 +257,17 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "gerar_link_cartao",
-            "description": "Gera um link do site ja com experiencia, data e horario selecionados. Nunca colete numero, validade ou CVV no WhatsApp.",
+            "description": "Gera somente um link oficial vagafogo.com.br com experiencia ou combo, data e horario selecionados. Nunca use ou envie link do Asaas.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "pacoteId": {"type": "string"},
+                    "tipoOferta": {"type": "string", "enum": ["pacote", "combo"]},
+                    "ofertaId": {"type": "string"},
                     "data": {"type": "string"},
                     "horario": {"type": "string"},
+                    "horariosPorPacote": {"type": "object", "additionalProperties": {"type": "string"}},
                 },
-                "required": ["pacoteId", "data", "horario"],
+                "required": ["tipoOferta", "ofertaId", "data", "horariosPorPacote"],
                 "additionalProperties": False,
             },
         },
@@ -302,6 +339,38 @@ def _phone_from_session(session_id: str) -> str:
     return match.group(1) if match else ""
 
 
+def _merge_draft(current: Dict[str, Any], update: Dict[str, Any]) -> Dict[str, Any]:
+    merged = dict(current)
+    for key, value in update.items():
+        if value is None or value == "":
+            continue
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = {**merged[key], **value}
+        else:
+            merged[key] = value
+    return merged
+
+
+def _draft_checklist(draft: Dict[str, Any]) -> Dict[str, Any]:
+    required = [
+        ("oferta", bool(draft.get("tipoOferta") and draft.get("ofertaId"))),
+        ("data", bool(draft.get("data"))),
+        ("participantes por categoria", bool(draft.get("participantesPorTipo"))),
+        ("nome", bool(draft.get("nome"))),
+        ("e-mail", bool(draft.get("email"))),
+        ("CPF", bool(draft.get("cpf"))),
+        ("presenca de pet", isinstance(draft.get("temPet"), bool)),
+        ("forma de pagamento", bool(draft.get("formaPagamento"))),
+        ("consentimento de marketing", isinstance(draft.get("whatsappMarketingOptIn"), bool)),
+    ]
+    missing = [label for label, present in required if not present]
+    return {
+        "dadosRegistrados": sorted(draft.keys()),
+        "camposBasePendentes": missing,
+        "observacao": "Horarios, idades e perguntas obrigatorias tambem sao validados pela consulta de disponibilidade.",
+    }
+
+
 def _execute_agent_tool(
     name: str,
     arguments: Dict[str, Any],
@@ -311,11 +380,17 @@ def _execute_agent_tool(
 ) -> Dict[str, Any]:
     if name == "listar_experiencias":
         return _vagafogo_request("GET", "/internal/agente/ferramentas/pacotes")
+    if name == "atualizar_checklist_reserva":
+        state.reservation_draft = _merge_draft(state.reservation_draft, arguments)
+        return _draft_checklist(state.reservation_draft)
     if name == "consultar_disponibilidade":
-        return _vagafogo_request("POST", "/internal/agente/ferramentas/disponibilidade", arguments)
+        merged_arguments = _merge_draft(state.reservation_draft, arguments)
+        state.reservation_draft = merged_arguments
+        return _vagafogo_request("POST", "/internal/agente/ferramentas/disponibilidade", merged_arguments)
     if name == "gerar_link_cartao":
+        merged_arguments = _merge_draft(state.reservation_draft, arguments)
         return _vagafogo_request("POST", "/internal/agente/ferramentas/link-cartao", {
-            **arguments,
+            **merged_arguments,
             "sessionId": session_id,
             "telefone": _phone_from_session(session_id),
         })
@@ -326,31 +401,41 @@ def _execute_agent_tool(
         lead_payload["telefone"] = str(arguments.get("telefone") or _phone_from_session(session_id))
         return _vagafogo_request("POST", "/internal/agente/ferramentas/lead", lead_payload)
     if name == "criar_pix":
-        availability = _vagafogo_request("POST", "/internal/agente/ferramentas/disponibilidade", arguments)
+        merged_arguments = _merge_draft(state.reservation_draft, arguments)
+        state.reservation_draft = merged_arguments
+        availability = _vagafogo_request("POST", "/internal/agente/ferramentas/disponibilidade", merged_arguments)
         if not availability.get("disponivel"):
             return {"criado": False, "disponibilidade": availability}
+        if not availability.get("prontoParaPagamento"):
+            return {
+                "criado": False,
+                "motivo": "dados_obrigatorios_pendentes",
+                "requisitosPendentes": availability.get("requisitosPendentes") or [],
+                "disponibilidade": availability,
+            }
         if mode != "whatsapp":
             return {"criado": False, "modo": "simulacao", "disponibilidade": availability}
-        participants = sum(max(0, int(arguments.get(key) or 0)) for key in ("adultos", "bariatrica", "criancas", "naoPagantes"))
-        package = availability.get("pacote") or {}
         payload = {
-            **arguments,
+            **merged_arguments,
             "sessionId": session_id,
-            "telefone": str(arguments.get("telefone") or _phone_from_session(session_id)),
+            "telefone": str(merged_arguments.get("telefone") or _phone_from_session(session_id)),
             "idempotencyKey": state.payment_idempotency_key,
-            "valor": availability.get("valor"),
-            "atividade": package.get("nome") or "Experiencia Vagafogo",
-            "participantes": participants,
-            "naoPagante": arguments.get("naoPagantes", 0),
-            "pacoteIds": [arguments.get("pacoteId")],
-            "horariosPorPacote": {str(arguments.get("pacoteId")): arguments.get("horario")},
         }
         result = _vagafogo_request("POST", "/internal/agente/ferramentas/criar-pix", payload)
         charge_value = result.get("cobranca")
         charge: Dict[str, Any] = charge_value if isinstance(charge_value, dict) else {}
         qr_image = str(charge.pop("qrCodeImage", "") or "")
+        # Nunca exponha URLs do provedor. A cobranca pertence a marca Vagafogo;
+        # no WhatsApp o cliente recebe somente QR + copia e cola.
+        charge.pop("invoiceUrl", None)
+        charge.pop("bankSlipUrl", None)
+        charge.pop("paymentLink", None)
         if qr_image:
             state.outbound_media = {"type": "image", "dataUrl": qr_image, "filename": "pix-vagafogo.png"}
+        pix_copy_paste = str(charge.get("pixKey") or "").strip()
+        if pix_copy_paste:
+            state.forced_reply = pix_copy_paste
+        state.payment_idempotency_key = f"agent-pix-{uuid.uuid4()}"
         return result
     return {"error": "ferramenta_desconhecida"}
 
@@ -423,6 +508,10 @@ def deepseek_chat(
 
         content = str(message.get("content") or "").strip()
         if content:
+            if state.forced_reply:
+                forced = state.forced_reply
+                state.forced_reply = None
+                return forced
             return content
         if choice.get("finish_reason") == "length":
             raise HTTPException(status_code=502, detail="Resposta da IA excedeu o limite configurado")
@@ -440,9 +529,14 @@ def build_system_prompt(user_prompt: str) -> str:
         f"- Data/hora atual (America/Sao_Paulo): {now_sp.isoformat(timespec='seconds')}\n"
         f"- Canal: WhatsApp\n"
         f"- Voce pode concluir reservas usando as ferramentas conectadas ao sistema oficial.\n"
+        f"- O catalogo inclui experiencias individuais e combos. Consulte-o antes de oferecer opcoes e nunca omita um combo ativo aplicavel.\n"
         f"- Nunca invente preco, horario ou vaga: consulte as ferramentas.\n"
+        f"- O cliente pode enviar dados em qualquer ordem. Atualize o checklist temporario a cada novo dado, preserve o que ja foi coletado e pergunte somente o que falta.\n"
+        f"- Para categorias com perguntarIdade=true, colete uma idade por participante. Para bariatrica, explique e confirme a exigencia da carteirinha.\n"
         f"- Antes do PIX, repita experiencia, data, horario, participantes, valor e dados do cliente e obtenha confirmacao explicita.\n"
         f"- Nunca solicite numero, validade ou CVV do cartao; para cartao, envie somente o link seguro do site.\n"
+        f"- Nunca envie URL do Asaas ou de outro provedor. PIX e somente QR Code e copia e cola; cartao usa somente vagafogo.com.br.\n"
+        f"- Quando criar PIX, a resposta daquele turno deve conter somente o codigo copia e cola; o gateway envia a imagem do QR separadamente antes do texto.\n"
         f"- Separe consentimento operacional de marketing. Marketing so e true com aceite explicito.\n"
         f"- O telefone do WhatsApp ja esta disponivel pela sessao; nao obrigue o cliente a repeti-lo.\n"
         f"- Antes de cada resposta final em que houver dados comerciais suficientes, atualize o lead estruturado. O mesmo registro e atualizado por telefone, sem duplicar.\n"
@@ -645,6 +739,7 @@ def ask(req: AskRequest) -> AskResponse:
 
     state.last_access = time.time()
     state.outbound_media = None
+    state.forced_reply = None
     state.messages.append({"role": "user", "content": req.pergunta.strip()})
 
     # Keep only the last N messages.

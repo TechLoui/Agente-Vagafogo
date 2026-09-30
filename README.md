@@ -21,19 +21,23 @@ contato. Nao troque essas credenciais pelas do `banco-vagafogo`: reservas, leads
 pagamentos, jornadas e campanhas pertencem ao backend principal e sao acessados
 somente pelas APIs internas autenticadas.
 
-Mensagens, audios e transcricoes nao sao persistidos. Eles ficam apenas na
-memoria do gateway durante a sessao ativa e expiram pelo
-`ACTIVE_SESSION_TTL_SECONDS`. O Firestore guarda somente a sessao tecnica do
+Mensagens nao sao persistidas e ficam apenas na memoria do gateway durante a
+sessao ativa, expirando pelo `ACTIVE_SESSION_TTL_SECONDS`. Audios nao sao
+baixados, armazenados nem transcritos: o cliente e orientado a escrever ou usar
+o site oficial. O Firestore guarda somente a sessao tecnica do
 WhatsApp, o prompt e o modo por contato (`human` ou `blocked`).
 
 O agente:
 - conecta no WhatsApp via QR Code (WhatsApp Web / multi-device)
 - recebe mensagens
 - chama a DeepSeek API com um prompt configuravel e ferramentas do Vagafogo
-- consulta experiencias, disponibilidade, capacidade e preco no sistema oficial
+- consulta experiencias individuais, combos, disponibilidade, capacidade e preco no sistema oficial
+- mantem um checklist temporario para dados recebidos em qualquer ordem
+- exige idades das categorias configuradas e confirmacao da regra bariatrica
 - cria pre-reserva + PIX depois da confirmacao explicita do cliente
-- envia o QR Code e o copia e cola do PIX no WhatsApp
-- para cartao, envia um link do site ja na etapa correta (nunca coleta dados do cartao)
+- envia o QR Code sem legenda e depois somente o copia e cola do PIX
+- remove qualquer URL do Asaas antes da resposta
+- para cartao, envia apenas um link oficial `vagafogo.com.br` ja com a oferta selecionada
 - registra somente o lead estruturado no banco principal
 - envia campanhas de texto ou foto + legenda solicitadas pelo CRM
 - responde o cliente no proprio WhatsApp
