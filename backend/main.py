@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -141,7 +142,8 @@ prompt_in_memory = load_prompt()
 class SessionState:
     messages: List[Dict[str, Any]] = field(default_factory=list)
     last_access: float = field(default_factory=lambda: time.time())
-    payment_idempotency_key: str = field(default_factory=lambda: f"agent-pix-{uuid.uuid4()}")
+    payment_fingerprint: str = ""
+    payment_created: bool = False
     outbound_media: Optional[Dict[str, str]] = None
     forced_reply: Optional[str] = None
     # Rascunho estruturado e temporario. Permite receber os dados em qualquer
@@ -283,8 +285,31 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
                     "telefone": {"type": "string"},
                     "nome": {"type": "string"},
                     "email": {"type": "string"},
-                    "etapa": {"type": "string"},
-                    "resultado": {"type": "string"},
+                    "etapa": {
+                        "type": "string",
+                        "enum": [
+                            "contato_iniciado",
+                            "interesse_identificado",
+                            "cotacao",
+                            "dados_em_coleta",
+                            "aguardando_confirmacao",
+                            "pagamento_pendente",
+                            "concluida",
+                            "atendimento_humano",
+                            "encerrado_sem_reserva",
+                        ],
+                    },
+                    "resultado": {
+                        "type": "string",
+                        "enum": [
+                            "em_andamento",
+                            "aguardando_cliente",
+                            "pagamento_pendente",
+                            "reserva_confirmada",
+                            "nao_convertido",
+                            "atendimento_humano",
+                        ],
+                    },
                     "motivo": {"type": "string"},
                     "pacoteIds": {"type": "array", "items": {"type": "string"}},
                     "atividades": {"type": "array", "items": {"type": "string"}},
@@ -351,6 +376,35 @@ def _merge_draft(current: Dict[str, Any], update: Dict[str, Any]) -> Dict[str, A
     return merged
 
 
+def _payment_identity(arguments: Dict[str, Any], session_id: str) -> tuple[str, str]:
+    """Create a stable identity for one confirmed booking attempt.
+
+    The WhatsApp JID is authoritative for the phone.  A deterministic key also
+    protects the provider if the agent process restarts and repeats the call.
+    """
+    identity_fields = (
+        "tipoOferta",
+        "ofertaId",
+        "data",
+        "horario",
+        "horariosPorPacote",
+        "participantesPorTipo",
+        "idadesPorTipo",
+        "confirmouCarteirinhaBariatrica",
+        "nome",
+        "email",
+        "cpf",
+        "temPet",
+        "perguntasPersonalizadas",
+    )
+    canonical = {key: arguments.get(key) for key in identity_fields}
+    canonical["telefone"] = _phone_from_session(session_id) or str(arguments.get("telefone") or "")
+    serialized = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    fingerprint = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+    session_hash = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:16]
+    return fingerprint, f"agent-pix-{session_hash}-{fingerprint[:32]}"
+
+
 def _draft_checklist(draft: Dict[str, Any]) -> Dict[str, Any]:
     required = [
         ("oferta", bool(draft.get("tipoOferta") and draft.get("ofertaId"))),
@@ -398,7 +452,9 @@ def _execute_agent_tool(
         if mode != "whatsapp":
             return {"registrado": False, "modo": "simulacao", "lead": {**arguments, "sessionId": session_id}}
         lead_payload = {**arguments, "sessionId": session_id}
-        lead_payload["telefone"] = str(arguments.get("telefone") or _phone_from_session(session_id))
+        # Nunca aceite um telefone inferido pelo modelo quando a mensagem veio
+        # do WhatsApp. O JID da sessao e a identidade unica e confiavel.
+        lead_payload["telefone"] = str(_phone_from_session(session_id) or arguments.get("telefone") or "")
         return _vagafogo_request("POST", "/internal/agente/ferramentas/lead", lead_payload)
     if name == "criar_pix":
         merged_arguments = _merge_draft(state.reservation_draft, arguments)
@@ -415,11 +471,20 @@ def _execute_agent_tool(
             }
         if mode != "whatsapp":
             return {"criado": False, "modo": "simulacao", "disponibilidade": availability}
+        payment_fingerprint, idempotency_key = _payment_identity(merged_arguments, session_id)
+        if state.payment_created and state.payment_fingerprint == payment_fingerprint:
+            return {
+                "criado": False,
+                "reutilizado": True,
+                "motivo": "pix_ja_criado_e_enviado",
+                "orientacao": "Nao crie nem envie outro PIX. Informe apenas que o cliente deve usar o QR Code e o copia e cola ja recebidos.",
+            }
+        session_phone = _phone_from_session(session_id)
         payload = {
             **merged_arguments,
             "sessionId": session_id,
-            "telefone": str(merged_arguments.get("telefone") or _phone_from_session(session_id)),
-            "idempotencyKey": state.payment_idempotency_key,
+            "telefone": str(session_phone or merged_arguments.get("telefone") or ""),
+            "idempotencyKey": idempotency_key,
         }
         result = _vagafogo_request("POST", "/internal/agente/ferramentas/criar-pix", payload)
         charge_value = result.get("cobranca")
@@ -435,7 +500,8 @@ def _execute_agent_tool(
         pix_copy_paste = str(charge.get("pixKey") or "").strip()
         if pix_copy_paste:
             state.forced_reply = pix_copy_paste
-        state.payment_idempotency_key = f"agent-pix-{uuid.uuid4()}"
+        state.payment_fingerprint = payment_fingerprint
+        state.payment_created = True
         return result
     return {"error": "ferramenta_desconhecida"}
 
@@ -532,14 +598,17 @@ def build_system_prompt(user_prompt: str) -> str:
         f"- O catalogo inclui experiencias individuais e combos. Consulte-o antes de oferecer opcoes e nunca omita um combo ativo aplicavel.\n"
         f"- Nunca invente preco, horario ou vaga: consulte as ferramentas.\n"
         f"- O cliente pode enviar dados em qualquer ordem. Atualize o checklist temporario a cada novo dado, preserve o que ja foi coletado e pergunte somente o que falta.\n"
-        f"- Para categorias com perguntarIdade=true, colete uma idade por participante. Para bariatrica, explique e confirme a exigencia da carteirinha.\n"
+        f"- Para categorias com perguntarIdade=true, colete uma idade por participante. Para bariatrica, explique que a carteirinha sera apresentada somente na recepcao; nunca peca foto ou envio antecipado.\n"
         f"- Antes do PIX, repita experiencia, data, horario, participantes, valor e dados do cliente e obtenha confirmacao explicita.\n"
         f"- Nunca solicite numero, validade ou CVV do cartao; para cartao, envie somente o link seguro do site.\n"
         f"- Nunca envie URL do Asaas ou de outro provedor. PIX e somente QR Code e copia e cola; cartao usa somente vagafogo.com.br.\n"
         f"- Quando criar PIX, a resposta daquele turno deve conter somente o codigo copia e cola; o gateway envia a imagem do QR separadamente antes do texto.\n"
+        f"- Depois de criar um PIX, nunca chame a ferramenta novamente para a mesma reserva e nunca reenvie a cobranca. Aguarde o webhook.\n"
+        f"- O pagamento e confirmado automaticamente. Nunca peca comprovante; apos o webhook, o sistema envia o resumo e a confirmacao da reserva.\n"
         f"- Separe consentimento operacional de marketing. Marketing so e true com aceite explicito.\n"
         f"- O telefone do WhatsApp ja esta disponivel pela sessao; nao obrigue o cliente a repeti-lo.\n"
         f"- Antes de cada resposta final em que houver dados comerciais suficientes, atualize o lead estruturado. O mesmo registro e atualizado por telefone, sem duplicar.\n"
+        f"- Para etapa e resultado do lead, use apenas os valores enumerados pela ferramenta; nunca invente tags ou sinonimos.\n"
         f"- Registre apenas o lead estruturado; nao copie nem resuma a conversa palavra por palavra.\n"
     )
 
@@ -560,7 +629,7 @@ class PromptRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=50_000)
 
 
-app = FastAPI(title="Agente Vagafogo Backend", version="2.0.0")
+app = FastAPI(title="Agente Vagafogo Backend", version="2.0.1")
 
 app.add_middleware(
     CORSMiddleware,
