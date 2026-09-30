@@ -3,6 +3,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -32,7 +33,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-09-30.5"
+PROMPT_SCHEMA_VERSION = "2026-09-30.6"
 TEST_LEAD_PHONE = "5500000000000"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
@@ -160,7 +161,7 @@ class SessionState:
     # ordem sem salvar a conversa ou pedir novamente o que ja foi informado.
     reservation_draft: Dict[str, Any] = field(default_factory=dict)
     # Ultima interpretacao comercial produzida pela IA. O backend principal
-    # mantem isto como rascunho e so publica um lead nos eventos terminais.
+    # publica o mesmo lead desde o primeiro interesse e o atualiza sem duplicar.
     lead_draft: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -291,7 +292,7 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "registrar_lead",
-            "description": "Atualiza o rascunho estruturado do atendimento inteiro; nunca salva a conversa bruta. O sistema consolida o lead apenas apos inatividade, pagamento pendente ou pagamento confirmado.",
+            "description": "Cria ou atualiza o mesmo lead estruturado e visivel desde o primeiro sinal comercial; nunca salva a conversa bruta. O sistema fecha o lead apenas ao encerrar, apos inatividade ou quando o pagamento for confirmado.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -403,6 +404,29 @@ def _has_commercial_lead_signal(arguments: Dict[str, Any]) -> bool:
         "pagamento_pendente",
         "concluida",
     }
+
+
+def _message_has_commercial_lead_signal(message: str) -> bool:
+    """Bootstrap only clear reservation/experience interests, without storing text."""
+    normalized = unicodedata.normalize("NFD", str(message or "").lower())
+    normalized = "".join(char for char in normalized if unicodedata.category(char) != "Mn")
+    normalized = re.sub(r"[^a-z0-9]+", " ", normalized)
+    terms = (
+        "reserva",
+        "reservar",
+        "disponibilidade",
+        "tem vaga",
+        "preco",
+        "valor",
+        "quanto custa",
+        "brunch",
+        "trilha",
+        "combo",
+        "educacao ambiental",
+        "passeio",
+        "visita",
+    )
+    return any(term in normalized for term in terms)
 
 
 def _merge_draft(current: Dict[str, Any], update: Dict[str, Any]) -> Dict[str, Any]:
@@ -809,8 +833,9 @@ def build_system_prompt(user_prompt: str, phone: str = "", contact_name: str = "
         f"- O pagamento e confirmado automaticamente. Nunca peca comprovante; apos o webhook, o sistema envia o resumo e a confirmacao da reserva.\n"
         f"- Separe consentimento operacional de marketing. Marketing so e true com aceite explicito.\n"
         f"- O telefone do WhatsApp ja esta disponivel pela sessao; nao obrigue o cliente a repeti-lo.\n"
-        f"- Antes de cada resposta final em que houver dados comerciais suficientes, atualize o rascunho estruturado considerando todo o atendimento. Ele e unico por telefone e ainda nao aparece como lead final.\n"
-        f"- O sistema consolida o lead final somente apos 2 horas sem resposta, ao chegar ao pagamento ou quando o pagamento for confirmado. Nao tente criar varios leads durante a conversa.\n"
+        f"- Assim que houver o primeiro sinal comercial, chame registrar_lead. O mesmo lead fica visivel no CRM e deve ser atualizado com os novos dados ao longo de todo o atendimento.\n"
+        f"- Antes de cada resposta final em que houver novos dados comerciais, atualize esse mesmo lead considerando todo o atendimento. Ele e unico por telefone; nunca tente criar varios leads durante a conversa.\n"
+        f"- O sistema fecha o lead somente ao encerrar o atendimento, apos 2 horas sem resposta ou quando o pagamento for confirmado. Pagamento pendente continua em acompanhamento.\n"
         f"- Saudacoes, recados, fornecedores, curriculos, avisos e assuntos sem relacao com reserva ou duvidas das experiencias nao sao leads; nao chame registrar_lead nesses casos.\n"
         f"- Para etapa e resultado do lead, use apenas os valores enumerados pela ferramenta; nunca invente tags ou sinonimos.\n"
         f"- Registre apenas o lead estruturado; nao copie nem resuma a conversa palavra por palavra.\n"
@@ -963,6 +988,15 @@ def api_set_config(req: ConfigRequest) -> Dict[str, Any]:
     return {"ok": ok, "config": bot_config.get_config()}
 
 
+@app.delete("/api/sessions/{session_id}", dependencies=[Depends(require_user_or_service)])
+def api_delete_session(session_id: str) -> Dict[str, Any]:
+    clean_session_id = str(session_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,180}", clean_session_id):
+        raise HTTPException(status_code=400, detail="Sessao invalida")
+    removed = sessions.pop(clean_session_id, None) is not None
+    return {"ok": True, "removed": removed}
+
+
 class MensagemRapidaRequest(BaseModel):
     titulo: str = Field("", max_length=60)
     texto: str = Field(..., min_length=1, max_length=4096)
@@ -1030,6 +1064,19 @@ def ask(req: AskRequest) -> AskResponse:
         state.contact_name_hint = contact_name
     state.outbound_media = None
     state.forced_reply = None
+
+    # Garante que o acompanhamento apareca no CRM ja no primeiro sinal
+    # comercial, mesmo antes de a IA terminar as demais consultas do turno.
+    if not state.lead_draft and _message_has_commercial_lead_signal(req.pergunta):
+        try:
+            _save_lead_snapshot(state, session_id, req.mode, {
+                "etapa": "contato_iniciado",
+                "resultado": "em_andamento",
+                "resumo": "Interesse comercial iniciado pelo WhatsApp; dados em coleta.",
+            })
+        except Exception as exc:
+            # O atendimento nao deve parar se o CRM estiver temporariamente fora.
+            print(f"[lead] Falha ao iniciar acompanhamento no CRM: {str(exc)[:300]}")
     state.messages.append({"role": "user", "content": req.pergunta.strip()})
 
     # Keep only the last N messages.
