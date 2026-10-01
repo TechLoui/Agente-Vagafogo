@@ -56,7 +56,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-01.14-reconciliacao-alias-telefone";
+const BUILD = "2026-10-01.15-reconciliacao-resumo-sessao";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -1015,7 +1015,21 @@ async function reconcileResolvedConversationsFromHistory() {
       if (!item?.jid || item.lastFrom !== "bot") continue;
       if (await getContactMode(item.jid) !== "bot") continue;
       const messages = await conv.getMessages(item.jid);
-      if (messages.length < 3) continue;
+      if (messages.length < 3) {
+        const lastSummary = String(item.lastMessage || "").trim();
+        const safeSummary = lastSummary
+          && !item.awaitingClientSince
+          && !/\b(desculpe|erro|falha|nao consegui|indisponivel)\b/.test(normalizeReplyFingerprint(lastSummary));
+        const phone = String(item.phone || realPhone(item.jid) || "").replace(/\D/g, "");
+        if (safeSummary && phone) {
+          const reported = await notifyMainBackend(
+            "/internal/agente/eventos/atendimento-resolvido",
+            { telefone: phone },
+          );
+          if (!reported) deliveryFailed = true;
+        }
+        continue;
+      }
       const last = messages[messages.length - 1];
       let clientIndex = messages.length - 2;
       while (clientIndex >= 0 && messages[clientIndex]?.from !== "client") clientIndex -= 1;
