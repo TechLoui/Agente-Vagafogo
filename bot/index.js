@@ -673,7 +673,7 @@ async function notifyReplyFailure(remoteJid, reason, fallbackText) {
 }
 
 // Chama o backend (IA) com a(s) pergunta(s) e envia UMA resposta ao contato.
-async function answerWithBackend(remoteJid, pergunta) {
+async function answerWithBackend(remoteJid, currentMessages) {
   if (await getContactMode(remoteJid) !== "bot") return;
   if (!BACKEND_URL) {
     lastError = "BACKEND_URL is not configured";
@@ -682,6 +682,20 @@ async function answerWithBackend(remoteJid, pergunta) {
   }
 
   try {
+    const entries = Array.isArray(currentMessages) ? currentMessages : [];
+    const pergunta = entries.map((item) => String(item?.text || "").trim()).filter(Boolean).join("\n");
+    if (!pergunta) return;
+    const currentIds = new Set(entries.map((item) => String(item?.id || "")).filter(Boolean));
+    const currentStartedAt = Math.min(...entries.map((item) => Number(item?.ts || 0)).filter((value) => value > 0));
+    const storedHistory = await conv.getMessages(remoteJid);
+    const historico = storedHistory
+      .filter((item) => !currentIds.has(String(item?.id || "")) && (!Number.isFinite(currentStartedAt) || Number(item?.ts || 0) < currentStartedAt))
+      .slice(-BACKEND_HISTORY_MESSAGES)
+      .map((item) => ({
+        role: item.from === "client" ? "user" : "assistant",
+        content: String(item.text || "").trim().slice(0, 4096),
+      }))
+      .filter((item) => item.content);
     const phone = realPhone(remoteJid);
     const contactName = knownNames.get(remoteJid) || null;
     const sessionIdentity = phone
@@ -695,6 +709,7 @@ async function answerWithBackend(remoteJid, pergunta) {
         mode: "whatsapp",
         telefone: phone,
         nome_contato: contactName,
+        historico,
       },
       INTERNAL_API_TOKEN ? { headers: { "X-Internal-Token": INTERNAL_API_TOKEN } } : undefined
     );
@@ -743,6 +758,10 @@ async function answerWithBackend(remoteJid, pergunta) {
 // Fila de mensagens por contato aguardando resposta. Cada mensagem nova reinicia
 // o timer; quando o cliente para de mandar, o lote inteiro vira UMA pergunta.
 const pendingReplies = new Map(); // jid -> { texts: [], timer, processing }
+const BACKEND_HISTORY_MESSAGES = Math.max(
+  10,
+  Math.min(80, Number(process.env.BACKEND_HISTORY_MESSAGES || 50))
+);
 
 function scheduleFlush(jid, p) {
   if (p.timer) clearTimeout(p.timer);
@@ -752,13 +771,13 @@ function scheduleFlush(jid, p) {
   }, REPLY_DEBOUNCE_MS);
 }
 
-function queueForReply(jid, text) {
+function queueForReply(jid, message) {
   let p = pendingReplies.get(jid);
   if (!p) {
     p = { texts: [], timer: null, processing: false };
     pendingReplies.set(jid, p);
   }
-  p.texts.push(text);
+  p.texts.push(message);
   scheduleFlush(jid, p);
   if (LOG_LIFECYCLE) {
     console.log("[QUEUE] Mensagem enfileirada:", { from: jid, aguardando: `${REPLY_DEBOUNCE_MS}ms`, total: p.texts.length });
@@ -778,7 +797,7 @@ async function flushPendingReplies(jid) {
       if (LOG_LIFECYCLE) console.log("[PAUSED] Resposta automatica impedida:", { jid, mode });
       return;
     }
-    await answerWithBackend(jid, texts.join("\n"));
+    await answerWithBackend(jid, texts);
   } finally {
     p.processing = false;
     if (p.texts.length) {
@@ -1026,7 +1045,7 @@ async function handleIncomingMessage(msg) {
   lastMessageFrom = remoteJid;
 
   // Notifica (bolinha) so quando precisa de humano. Se o bot vai responder, nao notifica.
-  await conv.addMessage(remoteJid, { from: "client", text, name: msg.pushName, incUnread: !podeResponder });
+  const storedMessage = await conv.addMessage(remoteJid, { from: "client", text, name: msg.pushName, incUnread: !podeResponder });
 
   if (!podeResponder) {
     if (humano && LOG_LIFECYCLE) console.log("[PAUSED] Conversa em atendimento humano:", remoteJid);
@@ -1036,7 +1055,7 @@ async function handleIncomingMessage(msg) {
 
   // Nao responde na hora: entra na fila e espera o cliente terminar de digitar.
   // Mensagens em sequencia sao agrupadas numa UNICA resposta (sem flood).
-  queueForReply(remoteJid, text);
+  queueForReply(remoteJid, { id: storedMessage.id, ts: storedMessage.ts, text });
 }
 
 async function onConnectionUpdate(update) {

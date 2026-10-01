@@ -33,7 +33,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-09-30.6"
+PROMPT_SCHEMA_VERSION = "2026-09-30.7"
 TEST_LEAD_PHONE = "5500000000000"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
@@ -48,7 +48,7 @@ DEEPSEEK_MAX_TOKENS = int(os.getenv("DEEPSEEK_MAX_TOKENS", "8000"))
 DEEPSEEK_TEMPERATURE = float(os.getenv("DEEPSEEK_TEMPERATURE", "0.7"))
 
 SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_SECONDS", "7200"))  # 2h
-MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "20"))  # user+assistant
+MAX_HISTORY_MESSAGES = max(20, min(80, int(os.getenv("MAX_HISTORY_MESSAGES", "50"))))  # user+assistant
 
 # URL do servico do bot (para enviar mensagens pelo painel).
 BOT_URL = os.getenv("BOT_URL", "").rstrip("/")
@@ -209,6 +209,7 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
                     "email": {"type": "string"},
                     "cpf": {"type": "string"},
                     "temPet": {"type": "boolean"},
+                    "canalConclusao": {"type": "string", "enum": ["whatsapp", "site"]},
                     "formaPagamento": {"type": "string", "enum": ["PIX", "CREDIT_CARD"]},
                     "whatsappMarketingOptIn": {"type": "boolean"},
                     "perguntasPersonalizadas": {"type": "array", "items": {"type": "object"}},
@@ -471,6 +472,16 @@ def _payment_identity(arguments: Dict[str, Any], session_id: str) -> tuple[str, 
 
 
 def _draft_checklist(draft: Dict[str, Any]) -> Dict[str, Any]:
+    if draft.get("canalConclusao") == "site":
+        return {
+            "dadosRegistrados": sorted(draft.keys()),
+            "camposBasePendentes": [],
+            "observacao": (
+                "O cliente escolheu concluir no site. Envie somente "
+                "https://vagafogo.com.br/reservar e nao solicite outros dados neste atendimento."
+            ),
+        }
+
     required = [
         ("oferta", bool(draft.get("tipoOferta") and draft.get("ofertaId"))),
         ("data", bool(draft.get("data"))),
@@ -479,6 +490,7 @@ def _draft_checklist(draft: Dict[str, Any]) -> Dict[str, Any]:
         ("e-mail", bool(draft.get("email"))),
         ("CPF", bool(draft.get("cpf"))),
         ("presenca de pet", isinstance(draft.get("temPet"), bool)),
+        ("canal de conclusao", draft.get("canalConclusao") in {"whatsapp", "site"}),
         ("forma de pagamento", bool(draft.get("formaPagamento"))),
         ("consentimento de marketing", isinstance(draft.get("whatsappMarketingOptIn"), bool)),
     ]
@@ -823,14 +835,19 @@ def build_system_prompt(user_prompt: str, phone: str = "", contact_name: str = "
         f"- O catalogo inclui experiencias individuais e combos. Consulte-o antes de oferecer opcoes e nunca omita um combo ativo aplicavel.\n"
         f"- Nunca invente preco, horario ou vaga: consulte as ferramentas.\n"
         f"- O cliente pode enviar dados em qualquer ordem. Atualize o checklist temporario a cada novo dado, preserve o que ja foi coletado e pergunte somente o que falta.\n"
+        f"- O historico temporario pode ser restaurado depois de um reinicio. Antes de perguntar algo, releia todo o historico recebido, reconstrua o checklist com os dados ja informados e nunca peca novamente experiencia, data, horario, participantes, nome, e-mail, CPF, pet ou consentimento que ja estejam claros.\n"
+        f"- Cotacao, disponibilidade confirmada ou dados em coleta ainda fazem parte da nova reserva atual; so trate como reserva existente depois que o sistema confirmar o pagamento e fornecer a reserva. Expressoes como 'essa de agora' retomam o fluxo atual.\n"
+        f"- Quando o cliente demonstrar que quer reservar, pergunte uma unica vez se prefere concluir com voce pelo WhatsApp ou pelo site oficial. Registre canalConclusao. Se escolher site, envie https://vagafogo.com.br/reservar e nao continue pedindo dados; se escolher WhatsApp, prossiga com o checklist. Nao repita a pergunta depois que a escolha estiver clara.\n"
+        f"- Atendimento ou compra no balcao nunca garante vaga, horario, mesa ou experiencia. Para ter reserva antecipada garantida, o cliente precisa concluir o pagamento pelo fluxo com voce ou pelo site oficial e aguardar a confirmacao automatica.\n"
         f"- Em 'juntar mesa', explique que a opcao serve somente para sentar com pessoas de outra compra e pagamento. Acompanhantes desta reserva entram na quantidade. Se for outra reserva, colete o nome do titular e nao garanta a acomodacao conjunta.\n"
+        f"- Se o cliente disser 'so uma mesa', 'uma mesa para nos' ou equivalente, entenda que todos pertencem a esta mesma reserva: juntar mesa e nao. Nao repita essa pergunta.\n"
         f"- Para categorias com perguntarIdade=true, colete uma idade por participante. Para bariatrica, explique que a carteirinha sera apresentada somente na recepcao; nunca peca foto ou envio antecipado.\n"
         f"- Antes do PIX, repita experiencia, data, horario, participantes, valor e dados do cliente e obtenha confirmacao explicita.\n"
         f"- Nunca solicite numero, validade ou CVV do cartao; para cartao, envie somente o link seguro do site.\n"
         f"- Nunca envie URL do Asaas ou de outro provedor. PIX e somente QR Code e copia e cola; cartao usa somente vagafogo.com.br.\n"
         f"- Quando criar PIX, a resposta daquele turno deve conter somente o codigo copia e cola; o gateway envia a imagem do QR separadamente antes do texto.\n"
         f"- Depois de criar um PIX, nunca chame a ferramenta novamente para a mesma reserva e nunca reenvie a cobranca. Aguarde o webhook.\n"
-        f"- O pagamento e confirmado automaticamente. Nunca peca comprovante; apos o webhook, o sistema envia o resumo e a confirmacao da reserva.\n"
+        f"- O pagamento e confirmado automaticamente. Nunca peca comprovante; apos o webhook, o sistema envia o resumo e a confirmacao da reserva. Antes disso, nao diga que a reserva esta garantida.\n"
         f"- Separe consentimento operacional de marketing. Marketing so e true com aceite explicito.\n"
         f"- O telefone do WhatsApp ja esta disponivel pela sessao; nao obrigue o cliente a repeti-lo.\n"
         f"- Assim que houver o primeiro sinal comercial, chame registrar_lead. O mesmo lead fica visivel no CRM e deve ser atualizado com os novos dados ao longo de todo o atendimento.\n"
@@ -842,11 +859,17 @@ def build_system_prompt(user_prompt: str, phone: str = "", contact_name: str = "
     )
 
 
+class HistoryMessage(BaseModel):
+    role: str = Field(..., pattern="^(user|assistant)$")
+    content: str = Field(..., min_length=1, max_length=4096)
+
+
 class AskRequest(BaseModel):
     pergunta: str = Field(..., min_length=1)
     session_id: Optional[str] = None
     telefone: Optional[str] = Field(None, max_length=40)
     nome_contato: Optional[str] = Field(None, max_length=120)
+    historico: List[HistoryMessage] = Field(default_factory=list, max_length=80)
     mode: str = Field("test", pattern="^(test|whatsapp)$")
 
 
@@ -1053,6 +1076,16 @@ def ask(req: AskRequest) -> AskResponse:
     if not state:
         state = SessionState()
         sessions[session_id] = state
+
+    # O gateway preserva por sete dias somente o texto temporario ja exibido
+    # no painel. Ele e a fonte de retomada apos deploy/restart; nao criamos uma
+    # segunda copia permanente da conversa no backend da IA.
+    if req.mode == "whatsapp" and req.historico:
+        state.messages = [
+            {"role": item.role, "content": item.content.strip()}
+            for item in req.historico
+            if item.content.strip()
+        ][-MAX_HISTORY_MESSAGES:]
 
     state.last_access = time.time()
     if verified_phone:
