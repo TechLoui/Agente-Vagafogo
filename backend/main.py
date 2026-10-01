@@ -33,7 +33,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-10-01.11"
+PROMPT_SCHEMA_VERSION = "2026-10-01.12"
 TEST_LEAD_PHONE = "5500000000000"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
@@ -163,6 +163,13 @@ class SessionState:
     # Ultima interpretacao comercial produzida pela IA. O backend principal
     # publica o mesmo lead desde o primeiro interesse e o atualiza sem duplicar.
     lead_draft: Dict[str, Any] = field(default_factory=dict)
+    # Contexto revalidado no backend principal a cada mensagem. Numeros
+    # autorizados operam o sistema e nunca entram no fluxo de cliente/lead.
+    operator_context: Dict[str, Any] = field(default_factory=dict)
+    internal_turn: int = 0
+    current_user_message: str = ""
+    pending_internal_action: Dict[str, Any] = field(default_factory=dict)
+    pending_internal_action_turn: int = 0
 
 
 sessions: Dict[str, SessionState] = {}
@@ -377,6 +384,58 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "consultar_reservas_internas",
+            "description": "Uso exclusivo de operador autorizado. Consulta resumo e lista real de reservas de uma data.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "data": {"type": "string", "description": "Data YYYY-MM-DD"},
+                    "incluirDetalhes": {"type": "boolean"},
+                },
+                "required": ["data", "incluirDetalhes"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "consultar_disponibilidade_interna",
+            "description": "Uso exclusivo de operador autorizado. Mostra dia aberto/fechado, ocupacao, capacidade e vagas por experiencia e horario.",
+            "parameters": {
+                "type": "object",
+                "properties": {"data": {"type": "string", "description": "Data YYYY-MM-DD"}},
+                "required": ["data"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "alterar_disponibilidade_interna",
+            "description": "Uso exclusivo de operador com permissao. Fecha ou abre dia, experiencia ou horario, ou define vagas extras. Exige confirmacao explicita do operador.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "acao": {
+                        "type": "string",
+                        "enum": ["fechar_dia", "abrir_dia", "fechar_pacote", "abrir_pacote", "fechar_horario", "abrir_horario", "definir_vagas_extras"],
+                    },
+                    "data": {"type": "string", "description": "Data YYYY-MM-DD"},
+                    "pacoteId": {"type": "string"},
+                    "horario": {"type": "string"},
+                    "quantidade": {"type": "integer", "minimum": 0, "maximum": 500},
+                    "confirmado": {"type": "boolean", "description": "True somente depois de o operador confirmar a alteracao explicitamente."},
+                },
+                "required": ["acao", "data", "confirmado"],
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
 
 
@@ -412,6 +471,34 @@ def _phone_from_session(session_id: str) -> str:
 
 def _session_phone(state: SessionState, session_id: str) -> str:
     return state.verified_phone or _phone_from_session(session_id)
+
+
+def _load_operator_context(phone: str) -> Dict[str, Any]:
+    if not phone:
+        return {}
+    try:
+        context = _vagafogo_request(
+            "POST",
+            "/internal/agente/operadores/contexto",
+            {"telefone": phone},
+        )
+        return context if context.get("autorizado") is True else {}
+    except Exception as exc:
+        # Falha de autorizacao nunca rebaixa silenciosamente um operador para
+        # cliente com poderes parciais; apenas segue o fluxo publico comum.
+        print(f"[internal-operator] Falha ao validar contexto: {str(exc)[:300]}")
+        return {}
+
+
+def _internal_action_signature(arguments: Dict[str, Any]) -> str:
+    normalized = {key: value for key, value in arguments.items() if key not in {"confirmado", "simulacao"}}
+    return json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _explicit_internal_confirmation(message: str) -> bool:
+    normalized = unicodedata.normalize("NFD", message or "")
+    normalized = "".join(char for char in normalized if unicodedata.category(char) != "Mn").casefold()
+    return bool(re.search(r"\b(sim|confirmo|confirmado|autorizo|pode fazer|pode prosseguir|prossiga|faca|execute)\b", normalized))
 
 
 def _reservation_draft_identity(state: SessionState, session_id: str, mode: str) -> Optional[Dict[str, Any]]:
@@ -772,6 +859,64 @@ def _execute_agent_tool(
     session_id: str,
     mode: str,
 ) -> Dict[str, Any]:
+    internal_tools = {
+        "consultar_reservas_internas",
+        "consultar_disponibilidade_interna",
+        "alterar_disponibilidade_interna",
+    }
+    is_operator = state.operator_context.get("autorizado") is True
+    if is_operator and name not in internal_tools:
+        return {
+            "error": "ferramenta_de_cliente_bloqueada_no_modo_interno",
+            "orientacao": "Use somente as ferramentas internas autorizadas para este numero.",
+        }
+    if not is_operator and name in internal_tools:
+        return {"error": "acesso_interno_negado"}
+    operator_phone = _session_phone(state, session_id)
+    if name == "consultar_reservas_internas":
+        return _vagafogo_request(
+            "POST",
+            "/internal/agente/operadores/reservas",
+            {**arguments, "telefoneOperador": operator_phone},
+        )
+    if name == "consultar_disponibilidade_interna":
+        return _vagafogo_request(
+            "POST",
+            "/internal/agente/operadores/disponibilidade",
+            {**arguments, "telefoneOperador": operator_phone},
+        )
+    if name == "alterar_disponibilidade_interna":
+        signature = _internal_action_signature(arguments)
+        pending_signature = _internal_action_signature(state.pending_internal_action) if state.pending_internal_action else ""
+        confirmed_on_later_turn = (
+            bool(signature)
+            and signature == pending_signature
+            and state.pending_internal_action_turn < state.internal_turn
+            and arguments.get("confirmado") is True
+            and _explicit_internal_confirmation(state.current_user_message)
+        )
+        if not confirmed_on_later_turn:
+            state.pending_internal_action = {
+                key: value for key, value in arguments.items() if key not in {"confirmado", "simulacao"}
+            }
+            state.pending_internal_action_turn = state.internal_turn
+            return {
+                "alterado": False,
+                "confirmacaoNecessaria": True,
+                "acaoPendente": state.pending_internal_action,
+                "orientacao": "Nao altere nada agora. Descreva data, experiencia e horario e solicite confirmacao explicita em uma nova mensagem do operador.",
+            }
+        state.pending_internal_action = {}
+        state.pending_internal_action_turn = 0
+        return _vagafogo_request(
+            "POST",
+            "/internal/agente/operadores/disponibilidade/alterar",
+            {
+                **arguments,
+                "telefoneOperador": operator_phone,
+                "simulacao": mode == "test",
+            },
+        )
     if name == "listar_experiencias":
         return _vagafogo_request("GET", "/internal/agente/ferramentas/pacotes")
     if name == "enviar_fotos_galeria":
@@ -1043,9 +1188,36 @@ def build_system_prompt(
     phone: str = "",
     contact_name: str = "",
     reservation_draft: Optional[Dict[str, Any]] = None,
+    operator_context: Optional[Dict[str, Any]] = None,
+    internal_test: bool = False,
 ) -> str:
     # Provide time context without overriding the user-defined prompt.
     now_sp = datetime.now(ZoneInfo("America/Sao_Paulo"))
+    operator_context = operator_context or {}
+    if operator_context.get("autorizado") is True:
+        operator = operator_context.get("operador") if isinstance(operator_context.get("operador"), dict) else {}
+        permissions = operator.get("permissoes") if isinstance(operator.get("permissoes"), dict) else {}
+        return (
+            "Voce e a Jatoba em MODO INTERNO da Fazenda Vagafogo. Este numero pertence a um operador autorizado, nao a um cliente.\n\n"
+            f"[Operador]\n- Nome: {operator.get('nome') or contact_name or 'Operador'}\n"
+            f"- Telefone verificado: {phone}\n"
+            f"- Permissoes: {json.dumps(permissions, ensure_ascii=False, sort_keys=True)}\n"
+            f"- Data/hora atual (America/Sao_Paulo): {now_sp.isoformat(timespec='seconds')}\n"
+            f"- Ambiente: {'SIMULACAO SEGURA' if internal_test else 'OPERACAO REAL'}\n\n"
+            "REGRAS OBRIGATORIAS\n"
+            "- Nunca registre lead, nunca use fluxo de cliente, nunca peca canal de conclusao e nunca tente criar reserva ou cobranca para o operador.\n"
+            "- Use somente as ferramentas internas. O banco e a unica fonte de verdade; nunca estime contagens, vagas, nomes, valores ou status.\n"
+            "- Resolva datas relativas usando a data atual e envie sempre YYYY-MM-DD para as ferramentas. Se 'dia 21' for ambiguo, use a proxima ocorrencia futura e informe a data completa interpretada.\n"
+            "- Para perguntas como 'quantas reservas', use consultar_reservas_internas. Use incluirDetalhes=false para totais e true quando pedirem lista, nomes ou horarios.\n"
+            "- Para ocupacao e vagas, use consultar_disponibilidade_interna. Apresente experiencia, horario, ocupadas e restantes de forma curta.\n"
+            "- Antes de qualquer alteracao, consulte a disponibilidade atual, descreva exatamente data/experiencia/horario e pergunte se confirma.\n"
+            "- Chame alterar_disponibilidade_interna somente depois de uma confirmacao explicita em mensagem posterior. Nunca interprete o pedido inicial como confirmacao.\n"
+            "- Depois da alteracao, informe o resultado retornado e nao afirme sucesso se a ferramenta falhar. Toda acao real e auditada.\n"
+            "- Se a permissao necessaria estiver desativada, explique isso claramente e oriente a habilitacao em /agente > Acessos internos.\n"
+            "- Se perguntarem o que voce pode fazer, liste: resumo/lista de reservas por data; ocupacao e vagas por experiencia/horario; fechar ou abrir dia, experiencia ou horario; definir vagas extras, respeitando as permissoes.\n"
+            "- Responda em PT-BR, de forma objetiva. Para listas, use itens curtos e nunca exponha CPF, e-mail ou outros dados que a ferramenta nao retornar.\n"
+            + ("- Esta conversa e um teste do painel: consultas usam dados reais, mas qualquer alteracao e apenas simulada e nao modifica o sistema.\n" if internal_test else "")
+        )
     return (
         f"{user_prompt.strip()}\n\n"
         f"[Contexto]\n"
@@ -1101,6 +1273,7 @@ class AskRequest(BaseModel):
     nome_contato: Optional[str] = Field(None, max_length=120)
     historico: List[HistoryMessage] = Field(default_factory=list, max_length=80)
     mode: str = Field("test", pattern="^(test|whatsapp)$")
+    internal_test: bool = False
 
 
 class AskResponse(BaseModel):
@@ -1129,7 +1302,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-01.11-escolha-canal-obrigatoria",
+        "build": "2026-10-01.12-modo-interno-seguro",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -1331,41 +1504,53 @@ def ask(req: AskRequest) -> AskResponse:
         state.contact_name_hint = contact_name
     state.outbound_media = None
     state.forced_reply = None
+    state.internal_turn += 1
+    state.current_user_message = req.pergunta.strip()
 
-    # O rascunho estruturado fica no backend principal por sete dias. Ele e
-    # restaurado antes de cada resposta para sobreviver a reinicios e impedir
-    # que o agente solicite novamente dados ja coletados.
-    _hydrate_reservation_draft(state, session_id, req.mode)
+    # O numero verificado pelo proprio WhatsApp define o modo da conversa. Um
+    # operador interno nunca herda checklist, cobranca ou lead de cliente.
+    operator_phone = verified_phone or _phone_from_session(session_id)
+    state.operator_context = _load_operator_context(operator_phone)
+    is_internal_operator = state.operator_context.get("autorizado") is True
 
-    # A escolha do canal e uma etapa funcional, nao apenas uma sugestao ao
-    # modelo. Uma resposta explicita e persistida antes da proxima inferencia.
-    completion_channel = _completion_channel_from_message(req.pergunta)
-    if completion_channel:
-        state.reservation_draft = _merge_draft(
-            state.reservation_draft,
-            {"canalConclusao": completion_channel},
-        )
-        _persist_reservation_draft(state, session_id, req.mode)
+    if is_internal_operator:
+        state.reservation_draft = {}
+        state.lead_draft = {}
+    else:
+        # O rascunho estruturado fica no backend principal por sete dias. Ele e
+        # restaurado antes de cada resposta para sobreviver a reinicios e impedir
+        # que o agente solicite novamente dados ja coletados.
+        _hydrate_reservation_draft(state, session_id, req.mode)
 
-    # Garante que o acompanhamento apareca no CRM ja no primeiro sinal
-    # comercial, mesmo antes de a IA terminar as demais consultas do turno.
-    if not state.lead_draft and _message_has_commercial_lead_signal(req.pergunta):
-        try:
-            _save_lead_snapshot(state, session_id, req.mode, {
-                "etapa": "contato_iniciado",
-                "resultado": "em_andamento",
-                "resumo": "Interesse comercial iniciado pelo WhatsApp; dados em coleta.",
-            })
-        except Exception as exc:
-            # O atendimento nao deve parar se o CRM estiver temporariamente fora.
-            print(f"[lead] Falha ao iniciar acompanhamento no CRM: {str(exc)[:300]}")
+        # A escolha do canal e uma etapa funcional, nao apenas uma sugestao ao
+        # modelo. Uma resposta explicita e persistida antes da proxima inferencia.
+        completion_channel = _completion_channel_from_message(req.pergunta)
+        if completion_channel:
+            state.reservation_draft = _merge_draft(
+                state.reservation_draft,
+                {"canalConclusao": completion_channel},
+            )
+            _persist_reservation_draft(state, session_id, req.mode)
+
+        # Garante que o acompanhamento apareca no CRM ja no primeiro sinal
+        # comercial, mesmo antes de a IA terminar as demais consultas do turno.
+        if not state.lead_draft and _message_has_commercial_lead_signal(req.pergunta):
+            try:
+                _save_lead_snapshot(state, session_id, req.mode, {
+                    "etapa": "contato_iniciado",
+                    "resultado": "em_andamento",
+                    "resumo": "Interesse comercial iniciado pelo WhatsApp; dados em coleta.",
+                })
+            except Exception as exc:
+                # O atendimento nao deve parar se o CRM estiver temporariamente fora.
+                print(f"[lead] Falha ao iniciar acompanhamento no CRM: {str(exc)[:300]}")
     state.messages.append({"role": "user", "content": req.pergunta.strip()})
 
     # Keep only the last N messages.
     if len(state.messages) > MAX_HISTORY_MESSAGES:
         state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
 
-    if _message_requires_completion_choice(req.pergunta, state.reservation_draft):
+    if not is_internal_operator and _message_requires_completion_choice(req.pergunta, state.reservation_draft):
         answer = (
             "Claro! Você prefere concluir a reserva comigo pelo WhatsApp "
             "ou pelo site oficial da Fazenda Vagafogo?"
@@ -1378,6 +1563,8 @@ def ask(req: AskRequest) -> AskResponse:
         verified_phone or _phone_from_session(session_id),
         state.contact_name_hint,
         state.reservation_draft,
+        state.operator_context,
+        req.internal_test,
     )
     answer = deepseek_chat(
         system_prompt=system_prompt,
