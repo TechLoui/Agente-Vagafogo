@@ -6,6 +6,7 @@ const path = require("path");
 const qrcode = require("qrcode");
 const qrcodeTerminal = require("qrcode-terminal");
 const pino = require("pino");
+const sharp = require("sharp");
 const {
   default: makeWASocket,
   DisconnectReason,
@@ -55,7 +56,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-09-30.11-identidade-whatsapp";
+const BUILD = "2026-10-01.12-fotos-mobile-compativeis";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -233,6 +234,8 @@ let contactModesLoadError = null;
 let contactModesRetryAt = 0;
 // Ids de mensagens que NOS enviamos, para distinguir bot x atendente humano.
 const botSentIds = new Set();
+const botMessageStatuses = new Map();
+const messageStatusWaiters = new Map();
 
 async function ensureContactModesLoaded() {
   if (contactModesLoaded) return;
@@ -310,6 +313,40 @@ function rememberBotSentId(id) {
   }
 }
 
+function rememberMessageStatus(id, status) {
+  if (!id || !Number.isFinite(Number(status))) return;
+  const numericStatus = Number(status);
+  botMessageStatuses.set(id, numericStatus);
+  if (botMessageStatuses.size > 500) {
+    const first = botMessageStatuses.keys().next().value;
+    botMessageStatuses.delete(first);
+  }
+  const waiter = messageStatusWaiters.get(id);
+  if (waiter && (numericStatus === 0 || numericStatus >= waiter.minimum)) {
+    clearTimeout(waiter.timer);
+    messageStatusWaiters.delete(id);
+    waiter.resolve(numericStatus);
+  }
+}
+
+function waitForMessageStatus(id, minimum = 2, timeoutMs = 8_000) {
+  if (!id) return Promise.resolve(null);
+  const current = botMessageStatuses.get(id);
+  if (current === 0 || current >= minimum) return Promise.resolve(current);
+  return new Promise((resolve) => {
+    const previous = messageStatusWaiters.get(id);
+    if (previous) {
+      clearTimeout(previous.timer);
+      previous.resolve(null);
+    }
+    const timer = setTimeout(() => {
+      messageStatusWaiters.delete(id);
+      resolve(null);
+    }, timeoutMs);
+    messageStatusWaiters.set(id, { minimum, resolve, timer });
+  });
+}
+
 let qrCodeBase64 = "";
 let connected = false;
 let ready = false;
@@ -328,6 +365,7 @@ let lastReplyAt = null;
 let lastReplyTo = null;
 let lastReplyPreview = null;
 let lastReplyError = null;
+let lastMediaDelivery = null;
 
 const recentMessageIds = new Set();
 function seenMessageId(id) {
@@ -502,6 +540,45 @@ async function reconcileConversationAliases(items) {
   return changed;
 }
 
+async function prepareMobileCompatibleImage(buffer, mimeType, filename) {
+  const originalMime = String(mimeType || "").toLowerCase();
+  const image = sharp(buffer, { failOn: "error", limitInputPixels: 40_000_000 }).rotate();
+  let output = buffer;
+  let outputMime = originalMime;
+  let outputFilename = String(filename || "vagafogo.jpg").slice(0, 120);
+
+  // WEBP funciona no WhatsApp Web, mas algumas versoes do aplicativo movel
+  // nao sincronizam a midia corretamente. Fotos JPEG tambem sao reencodadas
+  // para remover perfis de cor/metadados incompatíveis. PNG fica preservado
+  // para nao reduzir a nitidez do QR Code PIX.
+  if (originalMime === "image/webp" || originalMime === "image/jpeg") {
+    output = await image
+      .flatten({ background: "#ffffff" })
+      .resize({ width: 1_920, height: 1_920, fit: "inside", withoutEnlargement: true })
+      .jpeg({ quality: 86, progressive: false, chromaSubsampling: "4:2:0" })
+      .toBuffer();
+    outputMime = "image/jpeg";
+    outputFilename = outputFilename.replace(/\.(webp|png|jpe?g)$/i, "") + ".jpg";
+  }
+
+  if (!output.length || output.length > 5 * 1024 * 1024) throw new Error("INVALID_IMAGE_SIZE_AFTER_NORMALIZATION");
+  const metadata = await sharp(output, { failOn: "error", limitInputPixels: 40_000_000 }).metadata();
+  const jpegThumbnail = await sharp(output, { failOn: "error", limitInputPixels: 40_000_000 })
+    .rotate()
+    .flatten({ background: "#ffffff" })
+    .resize({ width: 96, height: 96, fit: "inside", withoutEnlargement: true })
+    .jpeg({ quality: 62, progressive: false })
+    .toBuffer();
+  return {
+    buffer: output,
+    mimeType: outputMime,
+    filename: outputFilename,
+    width: Number(metadata.width || 0) || undefined,
+    height: Number(metadata.height || 0) || undefined,
+    jpegThumbnail,
+  };
+}
+
 async function safeSendImage(remoteJid, media, caption) {
   const mode = await getContactMode(remoteJid);
   if (mode === "blocked" || mode === "unavailable") {
@@ -514,19 +591,52 @@ async function safeSendImage(remoteJid, media, caption) {
   const buffer = Buffer.from(match[2], "base64");
   if (!buffer.length || buffer.length > 5 * 1024 * 1024) return { ok: false, error: "INVALID_IMAGE_SIZE" };
   try {
+    const compatible = await prepareMobileCompatibleImage(
+      buffer,
+      match[1],
+      String(media?.filename || "vagafogo.jpg"),
+    );
     getContact(remoteJid).lastBotSendAt = Date.now();
     const sent = await sock.sendMessage(remoteJid, {
-      image: buffer,
-      mimetype: match[1],
-      fileName: String(media?.filename || "vagafogo.png").slice(0, 120),
+      image: compatible.buffer,
+      mimetype: compatible.mimeType,
+      fileName: compatible.filename,
       caption: String(caption || "").slice(0, 4096),
+      width: compatible.width,
+      height: compatible.height,
+      jpegThumbnail: compatible.jpegThumbnail,
     }, { timeoutMs: 25_000 });
-    rememberBotSentId(sent?.key?.id);
+    const messageId = sent?.key?.id || null;
+    rememberBotSentId(messageId);
+    // Evita empilhar tres uploads antes de o servidor confirmar o primeiro.
+    // Status 2 e o ACK do servidor; status 3 confirma chegada ao aparelho.
+    const ack = await waitForMessageStatus(messageId, 2, 8_000);
+    if (ack === 0) {
+      lastMediaDelivery = { messageId, at: new Date().toISOString(), mimeType: compatible.mimeType, status: 0, error: "IMAGE_REJECTED_BY_WHATSAPP" };
+      return { ok: false, error: "IMAGE_REJECTED_BY_WHATSAPP", messageId };
+    }
     markActivity(remoteJid);
-    return { ok: true, error: null, messageId: sent?.key?.id || null };
+    lastMediaDelivery = {
+      messageId,
+      at: new Date().toISOString(),
+      mimeType: compatible.mimeType,
+      status: ack,
+      serverAcknowledged: ack !== null && ack >= 2,
+      deliveredToDevice: ack !== null && ack >= 3,
+      error: null,
+    };
+    return {
+      ok: true,
+      error: null,
+      messageId,
+      serverAcknowledged: ack !== null && ack >= 2,
+      deliveredToDevice: ack !== null && ack >= 3,
+      normalizedMimeType: compatible.mimeType,
+    };
   } catch (e) {
     const message = e?.message || String(e);
     lastError = `sendImage failed: ${message}`;
+    lastMediaDelivery = { messageId: null, at: new Date().toISOString(), status: 0, error: message };
     return { ok: false, error: message };
   }
 }
@@ -538,7 +648,18 @@ const WA_STATUS_LABEL = { 0: "ERROR", 1: "PENDING", 2: "SERVER_ACK (1 tick)", 3:
 function handleMessageStatusUpdate(updates) {
   for (const u of updates || []) {
     const id = u?.key?.id;
-    if (!id || !botSentIds.has(id) || u.update?.status === undefined) continue;
+    if (!id || u.update?.status === undefined) continue;
+    rememberMessageStatus(id, u.update.status);
+    if (lastMediaDelivery?.messageId === id) {
+      lastMediaDelivery = {
+        ...lastMediaDelivery,
+        status: Number(u.update.status),
+        serverAcknowledged: Number(u.update.status) >= 2,
+        deliveredToDevice: Number(u.update.status) >= 3,
+        error: Number(u.update.status) === 0 ? "IMAGE_REJECTED_BY_WHATSAPP" : null,
+      };
+    }
+    if (!botSentIds.has(id)) continue;
     if (LOG_LIFECYCLE) {
       console.log("[WA] Status da mensagem:", {
         to: u.key.remoteJid,
@@ -1645,6 +1766,7 @@ function resetMemoryState() {
   lastReplyTo = null;
   lastReplyPreview = null;
   lastReplyError = null;
+  lastMediaDelivery = null;
   recentMessageIds.clear();
   decryptFailures.clear();
   knownPhones.clear();
@@ -1686,6 +1808,7 @@ app.get("/api/whatsapp/status", requireUserOrService, (req, res) => {
     lastReplyTo,
     lastReplyPreview,
     lastReplyError,
+    lastMediaDelivery,
     handover: { modo: "manual", bloqueioPorContato: true },
     contactControls: {
       ready: contactModesLoaded && !contactModesLoadError,
