@@ -155,7 +155,7 @@ async function updateMeta(jid, fields = {}) {
   await persist(session);
 }
 
-async function addMessage(jid, { from, text, name, incUnread, mediaType } = {}) {
+async function addMessage(jid, { from, text, name, incUnread, mediaType, sourceId, sourceTimestamp } = {}) {
   await hydrate();
   const session = ensure(jid);
   const ts = now();
@@ -166,6 +166,8 @@ async function addMessage(jid, { from, text, name, incUnread, mediaType } = {}) 
     text: clean,
     ts,
     ...(mediaType ? { mediaType: String(mediaType).slice(0, 40) } : {}),
+    ...(sourceId ? { sourceId: String(sourceId).slice(0, 200) } : {}),
+    ...(sourceTimestamp ? { sourceTimestamp: Number(sourceTimestamp) } : {}),
   };
   session.messages.push(message);
   if (session.messages.length > MAX_MESSAGES_PER_SESSION) {
@@ -176,6 +178,11 @@ async function addMessage(jid, { from, text, name, incUnread, mediaType } = {}) 
   session.lastFrom = from;
   session.lastActivityAt = ts;
   session.updatedAt = ts;
+  if (from === "client") {
+    session.inactivityStage = 0;
+    session.awaitingClientSince = null;
+    session.suspendedAt = null;
+  }
   if (name) session.name = name;
   if (incUnread) session.unread = Number(session.unread || 0) + 1;
   await persist(session);
@@ -193,6 +200,14 @@ async function getMessages(jid, after = 0) {
   await purgeExpired();
   const messages = sessions.get(jid)?.messages || [];
   return messages.filter((message) => Number(message.ts || 0) > Number(after));
+}
+
+async function hasMessageSource(jid, sourceId) {
+  if (!sourceId) return false;
+  await purgeExpired();
+  const expected = String(sourceId);
+  const messages = sessions.get(jid)?.messages || [];
+  return messages.some((message) => String(message.sourceId || "") === expected);
 }
 
 async function markRead(jid) {
@@ -225,6 +240,7 @@ module.exports = {
   updateMeta,
   listConversations,
   getMessages,
+  hasMessageSource,
   markRead,
   remove,
   purgeExpired,

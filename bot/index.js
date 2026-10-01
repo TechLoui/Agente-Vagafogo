@@ -55,7 +55,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-09-30.7-contexto-reserva";
+const BUILD = "2026-09-30.8-retomada-galeria";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -110,6 +110,21 @@ const REPLY_DEBOUNCE_MS = envNumber("REPLY_DEBOUNCE_MS", 8000);
 // errado: uma mensagem RECEM-ENVIADA tambem chega como "append" quando existe
 // fila acumulada, e era descartada em silencio, sem nem aparecer no log.
 const REPLY_MAX_AGE_MS = envNumber("REPLY_MAX_AGE_SECONDS", 300) * 1000;
+
+// Acompanhamento leve de inatividade. Uma unica varredura atende todos os
+// contatos; nao criamos timers por conversa, evitando o consumo e os
+// travamentos da implementacao antiga. Os marcos ficam no documento efemero e
+// sobrevivem a um redeploy enquanto o historico de sete dias existir.
+const INACTIVITY_ENABLED = envFlag("INACTIVITY_FOLLOWUP_ENABLED", true);
+const INACTIVITY_FIRST_MS = Math.max(5 * 60 * 1000, envNumber("INACTIVITY_FIRST_MINUTES", 30) * 60 * 1000);
+const INACTIVITY_SECOND_MS = Math.max(INACTIVITY_FIRST_MS + 5 * 60 * 1000, envNumber("INACTIVITY_SECOND_MINUTES", 75) * 60 * 1000);
+const INACTIVITY_SUSPEND_MS = Math.max(INACTIVITY_SECOND_MS + 5 * 60 * 1000, envNumber("INACTIVITY_SUSPEND_MINUTES", 120) * 60 * 1000);
+const INACTIVITY_SWEEP_MS = Math.max(30_000, envNumber("INACTIVITY_SWEEP_SECONDS", 60) * 1000);
+const INACTIVITY_MESSAGES = {
+  1: "Oi! So passando para saber se voce gostaria de continuar. Posso seguir de onde paramos e ajudar com sua duvida ou reserva. 🌿",
+  2: "Ainda estou por aqui. Se quiser prosseguir, e so me responder; as informacoes que voce ja enviou continuam neste atendimento.",
+  3: "Como nao tive retorno, vou pausar este atendimento por agora. Se voce voltar dentro dos proximos dias, e so mandar uma mensagem e retomamos de onde paramos, sem precisar repetir o que ja informou.",
+};
 
 // ----- Autenticacao das rotas do painel -----
 const REQUIRE_AUTH = envFlag("REQUIRE_AUTH", false);
@@ -520,6 +535,15 @@ function msgAgeMs(msg) {
   return Date.now() - sec * 1000;
 }
 
+function messageTimestampMs(msg) {
+  const ts = msg && msg.messageTimestamp;
+  let sec = 0;
+  if (typeof ts === "number") sec = ts;
+  else if (ts && typeof ts.toNumber === "function") sec = ts.toNumber();
+  else if (ts) sec = Number(ts) || 0;
+  return sec > 0 ? Math.round(sec * 1000) : Date.now();
+}
+
 // Rotulo curto para mensagens sem texto (audio/imagem/etc.), para aparecerem na inbox.
 function describeMedia(message) {
   const m = unwrapMessageContent(message);
@@ -653,6 +677,34 @@ async function safeSendText(remoteJid, text) {
   }
 }
 
+function normalizeReplyFingerprint(value) {
+  return String(value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/https?:\/\/\S+/g, " <link> ")
+    .replace(/[^a-z0-9<>]+/g, " ")
+    .trim();
+}
+
+function shouldAwaitClient(reply) {
+  const normalized = normalizeReplyFingerprint(reply);
+  return /\?|\b(quer|prefere|pode me|me diga|me conte|me informe|responda|para prosseguir|se quiser)\b/i.test(String(reply || ""))
+    || /\b(aguardo|fico no aguardo|continuar|prosseguir)\b/.test(normalized);
+}
+
+async function isRecentExactBotReply(remoteJid, reply) {
+  const expected = normalizeReplyFingerprint(reply);
+  if (!expected) return false;
+  const messages = await conv.getMessages(remoteJid);
+  const previous = [...messages].reverse().find((item) => item.from === "bot");
+  return Boolean(
+    previous
+    && Date.now() - Number(previous.ts || 0) <= 2 * 60 * 1000
+    && normalizeReplyFingerprint(previous.text) === expected
+  );
+}
+
 // Qualquer falha em responder (backend fora, DeepSeek fora, resposta vazia,
 // envio no WhatsApp falhou) passa por aqui: tenta avisar o cliente com um
 // texto generico E SEMPRE grava no painel com a bolinha, para um humano ver.
@@ -720,10 +772,26 @@ async function answerWithBackend(remoteJid, currentMessages) {
       return;
     }
 
-    lastError = null;
     const media = response?.data?.media;
+    if (!media && await isRecentExactBotReply(remoteJid, reply)) {
+      if (LOG_LIFECYCLE) console.log("[DEDUP] Resposta identica recente suprimida:", { jid: remoteJid });
+      return;
+    }
+
+    lastError = null;
     let sent;
-    if (media?.type === "image" && media?.dataUrl) {
+    if (media?.type === "gallery" && Array.isArray(media?.items) && media.items.length) {
+      sent = { ok: true, error: null };
+      for (const item of media.items.slice(0, 3)) {
+        const caption = String(item?.legenda || item?.titulo || "").trim().slice(0, 500);
+        const imageSent = await safeSendImage(remoteJid, item, caption);
+        if (!imageSent.ok) {
+          sent = imageSent;
+          break;
+        }
+      }
+      if (sent.ok && reply) sent = await humanizedSend(remoteJid, reply);
+    } else if (media?.type === "image" && media?.dataUrl) {
       // PIX: primeiro a imagem limpa do QR Code; depois, em outra mensagem,
       // somente o texto/copia e cola. Nao mistura orientacoes na legenda.
       const imageSent = await safeSendImage(remoteJid, media, "");
@@ -734,7 +802,13 @@ async function answerWithBackend(remoteJid, currentMessages) {
     if (sent.ok) {
       await conv.addMessage(remoteJid, { from: "bot", text: reply });
       // Bot respondeu -> sem bolinha de notificacao nesta conversa.
-      await conv.setStatus(remoteJid, "bot", { lastActivityAt: Date.now(), unread: 0 });
+      await conv.setStatus(remoteJid, "bot", {
+        lastActivityAt: Date.now(),
+        unread: 0,
+        inactivityStage: 0,
+        awaitingClientSince: shouldAwaitClient(reply) ? Date.now() : null,
+        suspendedAt: null,
+      });
     } else {
       // NAO grava como se tivesse enviado: o cliente nao recebeu nada no WhatsApp.
       // Acende a bolinha para um humano ver e responder manualmente.
@@ -806,6 +880,61 @@ async function flushPendingReplies(jid) {
     } else if (!p.timer) {
       pendingReplies.delete(jid);
     }
+  }
+}
+
+let inactivitySweepRunning = false;
+async function processInactiveConversations() {
+  if (!INACTIVITY_ENABLED || inactivitySweepRunning || !ready) return;
+  inactivitySweepRunning = true;
+  try {
+    const conversations = await conv.listConversations();
+    const now = Date.now();
+    for (const item of conversations) {
+      const jid = item.jid;
+      const awaitingSince = Number(item.awaitingClientSince || 0);
+      const currentStage = Number(item.inactivityStage || 0);
+      if (!jid || !awaitingSince || currentStage >= 3 || item.lastFrom !== "bot") continue;
+      if (pendingReplies.has(jid)) continue;
+      if (await getContactMode(jid) !== "bot") continue;
+
+      const elapsed = now - awaitingSince;
+      const nextStage = currentStage === 0 && elapsed >= INACTIVITY_FIRST_MS
+        ? 1
+        : currentStage === 1 && elapsed >= INACTIVITY_SECOND_MS
+          ? 2
+          : currentStage === 2 && elapsed >= INACTIVITY_SUSPEND_MS
+            ? 3
+            : 0;
+      if (!nextStage) continue;
+
+      // Rele o estado antes de enviar para nao lembrar um contato que acabou
+      // de responder enquanto a varredura percorria a lista.
+      const fresh = await conv.getConversation(jid);
+      if (!fresh
+        || Number(fresh.awaitingClientSince || 0) !== awaitingSince
+        || Number(fresh.inactivityStage || 0) !== currentStage
+        || fresh.lastFrom !== "bot") continue;
+
+      const text = INACTIVITY_MESSAGES[nextStage];
+      const sent = await safeSendText(jid, text);
+      if (!sent.ok) {
+        if (LOG_LIFECYCLE) console.warn("[INACTIVITY] Lembrete nao enviado:", { jid, stage: nextStage, error: sent.error });
+        continue;
+      }
+      await conv.addMessage(jid, { from: "bot", text });
+      await conv.setStatus(jid, "bot", {
+        inactivityStage: nextStage,
+        awaitingClientSince: awaitingSince,
+        suspendedAt: nextStage === 3 ? Date.now() : null,
+        unread: 0,
+      });
+      if (LOG_LIFECYCLE) console.log("[INACTIVITY] Etapa enviada:", { jid, stage: nextStage });
+    }
+  } catch (error) {
+    console.error("[INACTIVITY] Falha na varredura:", error?.message || error);
+  } finally {
+    inactivitySweepRunning = false;
   }
 }
 
@@ -963,6 +1092,10 @@ async function handleIncomingMessage(msg) {
     if (LOG_IGNORED) console.log("[IGNORED]", { reason: "duplicate", from: remoteJid, id: msgId });
     return;
   }
+  if (msgId && await conv.hasMessageSource(remoteJid, msgId)) {
+    if (LOG_IGNORED) console.log("[IGNORED]", { reason: "duplicate_persisted", from: remoteJid, id: msgId });
+    return;
+  }
 
   // Foto de perfil do cliente (throttle interno) -> aparece durante a sessao ativa.
   void maybeFetchPhoto(remoteJid);
@@ -1010,6 +1143,8 @@ async function handleIncomingMessage(msg) {
         text: label,
         name: msg.pushName,
         incUnread: humano || bloqueado || velha || Boolean(m && !m.audioMessage),
+        sourceId: msgId,
+        sourceTimestamp: messageTimestampMs(msg),
       });
 
       if (m && m.audioMessage && podeResponder) {
@@ -1018,8 +1153,16 @@ async function handleIncomingMessage(msg) {
         const c = getContact(remoteJid);
         if (Date.now() - (c.lastAudioNoticeAt || 0) >= AUDIO_NOTICE_COOLDOWN_MS) {
           c.lastAudioNoticeAt = Date.now();
-          await humanizedSend(remoteJid, AUDIO_NOTICE_TEXT);
-          await conv.addMessage(remoteJid, { from: "bot", text: AUDIO_NOTICE_TEXT });
+          const noticeSent = await humanizedSend(remoteJid, AUDIO_NOTICE_TEXT);
+          if (noticeSent.ok) {
+            await conv.addMessage(remoteJid, { from: "bot", text: AUDIO_NOTICE_TEXT });
+            await conv.setStatus(remoteJid, "bot", {
+              inactivityStage: 0,
+              awaitingClientSince: Date.now(),
+              suspendedAt: null,
+              unread: 0,
+            });
+          }
         }
       }
     }
@@ -1045,7 +1188,14 @@ async function handleIncomingMessage(msg) {
   lastMessageFrom = remoteJid;
 
   // Notifica (bolinha) so quando precisa de humano. Se o bot vai responder, nao notifica.
-  const storedMessage = await conv.addMessage(remoteJid, { from: "client", text, name: msg.pushName, incUnread: !podeResponder });
+  const storedMessage = await conv.addMessage(remoteJid, {
+    from: "client",
+    text,
+    name: msg.pushName,
+    incUnread: !podeResponder,
+    sourceId: msgId,
+    sourceTimestamp: messageTimestampMs(msg),
+  });
 
   if (!podeResponder) {
     if (humano && LOG_LIFECYCLE) console.log("[PAUSED] Conversa em atendimento humano:", remoteJid);
@@ -1624,6 +1774,8 @@ app.listen(PORT, () => {
   void conv.hydrate();
   const conversationPurgeTimer = setInterval(() => void conv.purgeExpired(), 60 * 60 * 1000);
   conversationPurgeTimer.unref?.();
+  const inactivityTimer = setInterval(() => void processInactiveConversations(), INACTIVITY_SWEEP_MS);
+  inactivityTimer.unref?.();
   void ensureContactModesLoaded().catch((error) => {
     console.error("[contact-controls] Indisponivel; envios permanecerao bloqueados ate recuperar:", error?.message || error);
   });

@@ -33,7 +33,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-09-30.7"
+PROMPT_SCHEMA_VERSION = "2026-09-30.8"
 TEST_LEAD_PHONE = "5500000000000"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
@@ -153,7 +153,7 @@ class SessionState:
     last_access: float = field(default_factory=lambda: time.time())
     payment_fingerprint: str = ""
     payment_created: bool = False
-    outbound_media: Optional[Dict[str, str]] = None
+    outbound_media: Optional[Dict[str, Any]] = None
     forced_reply: Optional[str] = None
     contact_name_hint: str = ""
     verified_phone: str = ""
@@ -187,6 +187,25 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
             "name": "listar_experiencias",
             "description": "Lista o catalogo completo do Vagafogo: experiencias individuais, combos, categorias, precos, horarios, regras e perguntas atuais.",
             "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "enviar_fotos_galeria",
+            "description": "Seleciona e envia fotos reais cadastradas pela equipe. Use quando o cliente pedir fotos, imagens, galeria ou quiser ver o local, o brunch, a trilha, o combo ou a educacao ambiental.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "categoria": {
+                        "type": "string",
+                        "enum": ["brunch", "trilha", "espacos", "combo", "educacao_ambiental"],
+                    },
+                    "quantidade": {"type": "integer", "minimum": 1, "maximum": 3},
+                },
+                "required": ["categoria", "quantidade"],
+                "additionalProperties": False,
+            },
         },
     },
     {
@@ -602,6 +621,32 @@ def _execute_agent_tool(
 ) -> Dict[str, Any]:
     if name == "listar_experiencias":
         return _vagafogo_request("GET", "/internal/agente/ferramentas/pacotes")
+    if name == "enviar_fotos_galeria":
+        category = str(arguments.get("categoria") or "").strip()
+        amount = max(1, min(3, int(arguments.get("quantidade") or 3)))
+        result = _vagafogo_request(
+            "GET",
+            f"/internal/agente/ferramentas/galeria?categoria={category}&limite={amount}",
+        )
+        photos_value = result.pop("fotos", [])
+        photos = photos_value if isinstance(photos_value, list) else []
+        valid_photos = [
+            photo for photo in photos
+            if isinstance(photo, dict) and str(photo.get("dataUrl") or "").startswith("data:image/")
+        ][:amount]
+        if valid_photos:
+            state.outbound_media = {"type": "gallery", "items": valid_photos}
+            return {
+                "enviadas": len(valid_photos),
+                "categoria": category,
+                "titulos": [str(photo.get("titulo") or "") for photo in valid_photos],
+                "orientacao": "As imagens serao enviadas pelo gateway. Responda com uma frase curta e nao repita o link da galeria.",
+            }
+        return {
+            "enviadas": 0,
+            "categoria": category,
+            "orientacao": "Ainda nao ha fotos cadastradas nesta categoria. Informe isso brevemente e ofereca outra categoria ou o site oficial.",
+        }
     if name == "atualizar_checklist_reserva":
         state.reservation_draft = _merge_draft(state.reservation_draft, arguments)
         return _draft_checklist(state.reservation_draft)
@@ -834,6 +879,8 @@ def build_system_prompt(user_prompt: str, phone: str = "", contact_name: str = "
         f"- Voce pode concluir reservas usando as ferramentas conectadas ao sistema oficial.\n"
         f"- O catalogo inclui experiencias individuais e combos. Consulte-o antes de oferecer opcoes e nunca omita um combo ativo aplicavel.\n"
         f"- Nunca invente preco, horario ou vaga: consulte as ferramentas.\n"
+        f"- Quando o cliente pedir fotos ou imagens, use enviar_fotos_galeria. Para um pedido generico sobre o local, use espacos. Envie no maximo tres fotos e responda depois com apenas uma frase curta; nunca diga que nao consegue enviar imagens se a ferramenta estiver disponivel.\n"
+        f"- Se uma pergunta ja foi respondida, nao repita a explicacao completa. Reconheca brevemente e acrescente apenas informacao nova. Nunca produza duas respostas para a mesma solicitacao.\n"
         f"- O cliente pode enviar dados em qualquer ordem. Atualize o checklist temporario a cada novo dado, preserve o que ja foi coletado e pergunte somente o que falta.\n"
         f"- O historico temporario pode ser restaurado depois de um reinicio. Antes de perguntar algo, releia todo o historico recebido, reconstrua o checklist com os dados ja informados e nunca peca novamente experiencia, data, horario, participantes, nome, e-mail, CPF, pet ou consentimento que ja estejam claros.\n"
         f"- Cotacao, disponibilidade confirmada ou dados em coleta ainda fazem parte da nova reserva atual; so trate como reserva existente depois que o sistema confirmar o pagamento e fornecer a reserva. Expressoes como 'essa de agora' retomam o fluxo atual.\n"
@@ -876,7 +923,7 @@ class AskRequest(BaseModel):
 class AskResponse(BaseModel):
     resposta: str
     session_id: str
-    media: Optional[Dict[str, str]] = None
+    media: Optional[Dict[str, Any]] = None
 
 
 class PromptRequest(BaseModel):
