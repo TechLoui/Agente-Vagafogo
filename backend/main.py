@@ -33,7 +33,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-10-01.10"
+PROMPT_SCHEMA_VERSION = "2026-10-01.11"
 TEST_LEAD_PHONE = "5500000000000"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
@@ -519,6 +519,78 @@ def _message_has_commercial_lead_signal(message: str) -> bool:
     return any(term in normalized for term in terms)
 
 
+def _normalized_customer_message(message: str) -> str:
+    normalized = unicodedata.normalize("NFD", str(message or "").lower())
+    normalized = "".join(char for char in normalized if unicodedata.category(char) != "Mn")
+    return re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+
+
+def _completion_channel_from_message(message: str) -> str:
+    """Recognize only an explicit answer to the WhatsApp/site choice."""
+    normalized = _normalized_customer_message(message)
+    if not normalized or "?" in str(message or "") or " ou " in f" {normalized} ":
+        return ""
+    site_patterns = (
+        r"^(site|pelo site|no site|site oficial)( por favor)?$",
+        r"\b(prefiro|quero|vou) (fazer |concluir )?(pelo|no) site\b",
+    )
+    whatsapp_patterns = (
+        r"^(whatsapp|pelo whatsapp|no whatsapp|por aqui|aqui)( por favor)?$",
+        r"\b(prefiro|quero|pode|vou) (fazer |concluir )?(por aqui|aqui|pelo whatsapp|no whatsapp|com voce)\b",
+        r"\bpode ser (por aqui|aqui|pelo whatsapp|no whatsapp|com voce)\b",
+    )
+    if any(re.search(pattern, normalized) for pattern in site_patterns):
+        return "site"
+    if any(re.search(pattern, normalized) for pattern in whatsapp_patterns):
+        return "whatsapp"
+    return ""
+
+
+def _message_requires_completion_choice(message: str, draft: Dict[str, Any]) -> bool:
+    if draft.get("canalConclusao") in {"whatsapp", "site"}:
+        return False
+    normalized = _normalized_customer_message(message)
+    booking_terms = (
+        "quero reservar",
+        "gostaria de reservar",
+        "quero agendar",
+        "gostaria de agendar",
+        "quero marcar",
+        "gostaria de marcar",
+        "fazer uma reserva",
+        "fazer reserva",
+        "fechar uma reserva",
+        "fechar a reserva",
+        "pode reservar",
+        "pode agendar",
+        "reserva para",
+        "reservar para",
+        "agendar para",
+        "garantir vaga",
+        "tem vaga",
+        "verificar vaga",
+        "consultar disponibilidade",
+        "disponibilidade para",
+    )
+    has_structured_draft = any(
+        draft.get(key) not in (None, "", [], {})
+        for key in ("tipoOferta", "ofertaId", "data", "participantesPorTipo")
+    )
+    has_experience = any(
+        term in normalized
+        for term in ("brunch", "trilha", "combo", "educacao ambiental")
+    )
+    has_booking_detail = bool(
+        re.search(r"\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b", normalized)
+        or re.search(r"\b\d+\s+(pessoa|pessoas|adulto|adultos|crianca|criancas)\b", normalized)
+    )
+    return (
+        has_structured_draft
+        or any(term in normalized for term in booking_terms)
+        or (has_experience and has_booking_detail)
+    )
+
+
 def _merge_draft(current: Dict[str, Any], update: Dict[str, Any]) -> Dict[str, Any]:
     merged = dict(current)
     for key, value in update.items():
@@ -583,6 +655,7 @@ def _draft_checklist(draft: Dict[str, Any]) -> Dict[str, Any]:
         }
 
     required = [
+        ("canal de conclusao", draft.get("canalConclusao") in {"whatsapp", "site"}),
         ("oferta", bool(draft.get("tipoOferta") and draft.get("ofertaId"))),
         ("data", bool(draft.get("data"))),
         ("participantes por categoria", bool(draft.get("participantesPorTipo"))),
@@ -590,7 +663,6 @@ def _draft_checklist(draft: Dict[str, Any]) -> Dict[str, Any]:
         ("e-mail", bool(draft.get("email"))),
         ("CPF", bool(draft.get("cpf"))),
         ("presenca de pet", isinstance(draft.get("temPet"), bool)),
-        ("canal de conclusao", draft.get("canalConclusao") in {"whatsapp", "site"}),
         ("forma de pagamento", bool(draft.get("formaPagamento"))),
         ("consentimento de marketing", isinstance(draft.get("whatsappMarketingOptIn"), bool)),
     ]
@@ -748,6 +820,12 @@ def _execute_agent_tool(
         merged_arguments = _merge_draft(state.reservation_draft, arguments)
         state.reservation_draft = merged_arguments
         _persist_reservation_draft(state, session_id, mode)
+        if merged_arguments.get("canalConclusao") != "whatsapp":
+            return {
+                "url": None,
+                "motivo": "canal_de_conclusao_nao_confirmado",
+                "orientacao": "Pergunte se o cliente prefere concluir pelo WhatsApp ou pelo site. Gere o link assistido somente se ele escolher WhatsApp.",
+            }
         session_phone = _session_phone(state, session_id)
         if mode == "whatsapp" and not session_phone:
             return {
@@ -790,6 +868,12 @@ def _execute_agent_tool(
         merged_arguments = _merge_draft(state.reservation_draft, arguments)
         state.reservation_draft = merged_arguments
         _persist_reservation_draft(state, session_id, mode)
+        if merged_arguments.get("canalConclusao") != "whatsapp":
+            return {
+                "criado": False,
+                "motivo": "canal_de_conclusao_nao_confirmado",
+                "orientacao": "Pergunte se o cliente prefere concluir pelo WhatsApp ou pelo site. Crie PIX somente se ele escolher WhatsApp.",
+            }
         availability = _vagafogo_request("POST", "/internal/agente/ferramentas/disponibilidade", merged_arguments)
         if not availability.get("disponivel"):
             return {"criado": False, "disponibilidade": availability}
@@ -1045,7 +1129,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-09-30.9-checklist-persistente",
+        "build": "2026-10-01.11-escolha-canal-obrigatoria",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -1253,6 +1337,16 @@ def ask(req: AskRequest) -> AskResponse:
     # que o agente solicite novamente dados ja coletados.
     _hydrate_reservation_draft(state, session_id, req.mode)
 
+    # A escolha do canal e uma etapa funcional, nao apenas uma sugestao ao
+    # modelo. Uma resposta explicita e persistida antes da proxima inferencia.
+    completion_channel = _completion_channel_from_message(req.pergunta)
+    if completion_channel:
+        state.reservation_draft = _merge_draft(
+            state.reservation_draft,
+            {"canalConclusao": completion_channel},
+        )
+        _persist_reservation_draft(state, session_id, req.mode)
+
     # Garante que o acompanhamento apareca no CRM ja no primeiro sinal
     # comercial, mesmo antes de a IA terminar as demais consultas do turno.
     if not state.lead_draft and _message_has_commercial_lead_signal(req.pergunta):
@@ -1270,6 +1364,14 @@ def ask(req: AskRequest) -> AskResponse:
     # Keep only the last N messages.
     if len(state.messages) > MAX_HISTORY_MESSAGES:
         state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
+
+    if _message_requires_completion_choice(req.pergunta, state.reservation_draft):
+        answer = (
+            "Claro! Você prefere concluir a reserva comigo pelo WhatsApp "
+            "ou pelo site oficial da Fazenda Vagafogo?"
+        )
+        state.messages.append({"role": "assistant", "content": answer})
+        return AskResponse(resposta=answer, session_id=session_id, media=None)
 
     system_prompt = build_system_prompt(
         prompt_in_memory,
