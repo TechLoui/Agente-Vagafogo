@@ -55,7 +55,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-09-30.10-envio-estavel";
+const BUILD = "2026-09-30.11-identidade-whatsapp";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -424,6 +424,84 @@ function realPhone(jid, msg) {
   return candidates.find(Boolean) || null;
 }
 
+function phoneIdentityKey(value) {
+  const phone = normalizeRealPhone(value);
+  if (!phone) return null;
+  // O mesmo celular brasileiro pode aparecer com ou sem o nono digito em
+  // fontes antigas. A identidade abaixo serve apenas para localizar aliases;
+  // o envio continua usando o numero real mais recente da sessao do WhatsApp.
+  if (phone.startsWith("55") && phone.length === 13 && phone[4] === "9") {
+    return `${phone.slice(0, 4)}${phone.slice(5)}`;
+  }
+  return phone;
+}
+
+function conversationPhone(item) {
+  return normalizeRealPhone(item?.phone)
+    || knownPhones.get(item?.jid)
+    || phoneFromJid(item?.jid);
+}
+
+function samePhoneIdentity(left, right) {
+  const leftKey = phoneIdentityKey(left);
+  return Boolean(leftKey && leftKey === phoneIdentityKey(right));
+}
+
+function bestConversationJid(items, fallbackJid) {
+  const sorted = [...items].sort((a, b) => {
+    const lidDifference = Number(String(b?.jid || "").endsWith("@lid"))
+      - Number(String(a?.jid || "").endsWith("@lid"));
+    if (lidDifference) return lidDifference;
+    return Number(b?.lastMessageAt || b?.updatedAt || 0) - Number(a?.lastMessageAt || a?.updatedAt || 0);
+  });
+  return sorted[0]?.jid || fallbackJid;
+}
+
+async function resolveOutboundContact(rawPhone) {
+  const phone = normalizeRealPhone(rawPhone);
+  const fallbackJid = `${phone || String(rawPhone || "").replace(/\D/g, "")}@s.whatsapp.net`;
+  const conversations = await conv.listConversations();
+  const matches = conversations.filter((item) => samePhoneIdentity(conversationPhone(item), phone));
+  try {
+    await ensureContactModesLoaded();
+  } catch {
+    return { jid: fallbackJid, aliases: [fallbackJid], blocked: false, controlsUnavailable: true };
+  }
+  const controls = [...contactModes.values()].filter((item) =>
+    samePhoneIdentity(item?.phone || knownPhones.get(item?.jid) || phoneFromJid(item?.jid), phone)
+  );
+  const controlCandidates = controls.map((item) => ({
+    jid: item.jid,
+    lastMessageAt: item.updatedAt,
+  }));
+  const jid = bestConversationJid([...matches, ...controlCandidates], fallbackJid);
+  const aliases = [...new Set([jid, fallbackJid, ...matches.map((item) => item.jid), ...controls.map((item) => item.jid)])];
+  const blocked = controls.some((item) => item.mode === "blocked");
+  if (phone) knownPhones.set(jid, phone);
+  return { jid, aliases, blocked, controlsUnavailable: false };
+}
+
+async function reconcileConversationAliases(items) {
+  const groups = new Map();
+  for (const item of items) {
+    const key = phoneIdentityKey(conversationPhone(item));
+    if (!key) continue;
+    const group = groups.get(key) || [];
+    group.push(item);
+    groups.set(key, group);
+  }
+  let changed = false;
+  for (const group of groups.values()) {
+    if (group.length < 2 || !group.some((item) => String(item.jid || "").endsWith("@lid"))) continue;
+    const targetJid = bestConversationJid(group);
+    for (const source of group) {
+      if (source.jid === targetJid) continue;
+      changed = await conv.merge(source.jid, targetJid) || changed;
+    }
+  }
+  return changed;
+}
+
 async function safeSendImage(remoteJid, media, caption) {
   const mode = await getContactMode(remoteJid);
   if (mode === "blocked" || mode === "unavailable") {
@@ -718,15 +796,20 @@ async function safeSendText(remoteJid, text) {
 // backend principal. O requestId tambem fica no historico temporario; assim um
 // retry apos timeout/redeploy nao dispara a mesma mensagem novamente.
 const outboundSendLocks = new Map();
-async function sendRecordedText(remoteJid, text, from, requestId) {
+async function sendRecordedText(remoteJid, text, from, requestId, aliasJids = []) {
   const normalizedRequestId = String(requestId || "").trim().slice(0, 160);
-  if (normalizedRequestId && await conv.hasMessageSource(remoteJid, normalizedRequestId)) {
+  const idempotencyJids = [...new Set([remoteJid, ...aliasJids].filter(Boolean))];
+  if (normalizedRequestId && (await Promise.all(
+    idempotencyJids.map((jid) => conv.hasMessageSource(jid, normalizedRequestId))
+  )).some(Boolean)) {
     return { ok: true, error: null, messageId: null, duplicate: true };
   }
   const lockKey = normalizedRequestId ? `${remoteJid}\0${normalizedRequestId}` : null;
   if (lockKey && outboundSendLocks.has(lockKey)) return outboundSendLocks.get(lockKey);
   const operation = (async () => {
-    if (normalizedRequestId && await conv.hasMessageSource(remoteJid, normalizedRequestId)) {
+    if (normalizedRequestId && (await Promise.all(
+      idempotencyJids.map((jid) => conv.hasMessageSource(jid, normalizedRequestId))
+    )).some(Boolean)) {
       return { ok: true, error: null, messageId: null, duplicate: true };
     }
     const sent = await safeSendText(remoteJid, text);
@@ -1652,7 +1735,10 @@ app.post("/api/whatsapp/campaign-send", requireService, async (req, res) => {
   const media = req.body?.media;
   if (!rawPhone || !text) return res.status(400).json({ ok: false, error: "phone e text sao obrigatorios" });
   if (!sock || !ready) return res.status(409).json({ ok: false, error: "WhatsApp nao conectado" });
-  const jid = `${rawPhone}@s.whatsapp.net`;
+  const target = await resolveOutboundContact(rawPhone);
+  if (target.controlsUnavailable) return res.status(503).json({ ok: false, error: "CONTACT_CONTROLS_UNAVAILABLE" });
+  if (target.blocked) return res.status(409).json({ ok: false, error: "CONTACT_BLOCKED" });
+  const jid = target.jid;
   const sent = media?.dataUrl ? await safeSendImage(jid, media, text) : await safeSendText(jid, text);
   if (!sent.ok) return res.status(sent.error === "CONTACT_BLOCKED" ? 409 : 502).json(sent);
   return res.json({ ok: true, jid, messageId: sent.messageId || null, mediaSent: Boolean(media?.dataUrl) });
@@ -1666,8 +1752,11 @@ app.post("/api/whatsapp/transactional-send", requireService, async (req, res) =>
   const requestId = String((req.body && req.body.requestId) || "").trim().slice(0, 160);
   if (!rawPhone || !text) return res.status(400).json({ ok: false, error: "phone e text sao obrigatorios" });
   if (!sock || !ready) return res.status(409).json({ ok: false, error: "WhatsApp nao conectado" });
-  const jid = `${rawPhone}@s.whatsapp.net`;
-  const sent = await sendRecordedText(jid, text, "bot", requestId);
+  const target = await resolveOutboundContact(rawPhone);
+  if (target.controlsUnavailable) return res.status(503).json({ ok: false, error: "CONTACT_CONTROLS_UNAVAILABLE" });
+  if (target.blocked) return res.status(409).json({ ok: false, error: "CONTACT_BLOCKED" });
+  const jid = target.jid;
+  const sent = await sendRecordedText(jid, text, "bot", requestId, target.aliases);
   if (!sent.ok) return res.status(sent.error === "CONTACT_BLOCKED" ? 409 : 502).json(sent);
   return res.json({ ok: true, jid, messageId: sent.messageId || null, duplicate: sent.duplicate === true });
 });
@@ -1678,7 +1767,10 @@ app.post("/api/whatsapp/test", requireService, async (req, res) => {
   const text = String((req.body && req.body.text) || "").trim();
   if (!rawPhone || !text) return res.status(400).json({ ok: false, error: "phone e text sao obrigatorios" });
   if (!sock || !ready) return res.status(409).json({ ok: false, error: "WhatsApp nao conectado" });
-  const jid = `${rawPhone}@s.whatsapp.net`;
+  const target = await resolveOutboundContact(rawPhone);
+  if (target.controlsUnavailable) return res.status(503).json({ ok: false, error: "CONTACT_CONTROLS_UNAVAILABLE" });
+  if (target.blocked) return res.status(409).json({ ok: false, error: "CONTACT_BLOCKED" });
+  const jid = target.jid;
   const sent = await safeSendText(jid, text);
   if (!sent.ok) return res.status(sent.error === "CONTACT_BLOCKED" ? 409 : 502).json(sent);
   return res.json({ ok: true, jid });
@@ -1690,7 +1782,8 @@ app.get("/api/contacts", requireUserOrService, async (_req, res) => {
   } catch (error) {
     return res.status(503).json({ ok: false, error: error?.message || "CONTACT_CONTROLS_UNAVAILABLE" });
   }
-  const active = await conv.listConversations();
+  let active = await conv.listConversations();
+  if (await reconcileConversationAliases(active)) active = await conv.listConversations();
   const byJid = new Map(active.map((item) => [item.jid, item]));
   for (const [jid, control] of contactModes) {
     const current = byJid.get(jid);

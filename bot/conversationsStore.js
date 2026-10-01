@@ -105,14 +105,16 @@ function ensure(jid) {
 
 async function persist(session) {
   const col = collection();
-  if (!col) return;
+  if (!col) return true;
   const jid = session.jid;
   const payload = firestorePayload(session);
-  await enqueue(jid, async () => {
+  return enqueue(jid, async () => {
     try {
       await col.doc(fixId(jid)).set(payload, { merge: false });
+      return true;
     } catch (error) {
       console.error("[conversations] Falha ao salvar sessao:", error?.message || error);
+      return false;
     }
   });
 }
@@ -233,6 +235,62 @@ async function remove(jid) {
   return existed;
 }
 
+function messageMergeKey(message) {
+  if (message?.sourceId) return `source:${message.sourceId}`;
+  return [
+    message?.from || "",
+    Number(message?.sourceTimestamp || message?.ts || 0),
+    String(message?.text || ""),
+  ].join("\0");
+}
+
+// Consolida aliases do mesmo contato (por exemplo, @lid e @s.whatsapp.net)
+// sem perder o historico temporario. O destino e sempre a conversa real que o
+// painel ja conhecia; a origem so e removida depois de a gravacao ser aceita.
+async function merge(sourceJid, targetJid) {
+  await hydrate();
+  if (!sourceJid || !targetJid || sourceJid === targetJid) return false;
+  const source = sessions.get(sourceJid);
+  if (!source) return false;
+  const target = ensure(targetJid);
+  const messages = [...(target.messages || []), ...(source.messages || [])]
+    .sort((a, b) => Number(a.ts || 0) - Number(b.ts || 0));
+  const unique = [];
+  const seen = new Set();
+  for (const message of messages) {
+    const key = messageMergeKey(message);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(message);
+  }
+  target.messages = unique.slice(-MAX_MESSAGES_PER_SESSION);
+  const last = target.messages[target.messages.length - 1];
+  target.createdAt = Math.min(
+    Number(target.createdAt || Number.MAX_SAFE_INTEGER),
+    Number(source.createdAt || Number.MAX_SAFE_INTEGER),
+  );
+  target.updatedAt = Math.max(Number(target.updatedAt || 0), Number(source.updatedAt || 0), now());
+  target.lastActivityAt = Math.max(Number(target.lastActivityAt || 0), Number(source.lastActivityAt || 0));
+  target.unread = Math.max(Number(target.unread || 0), Number(source.unread || 0));
+  if (!target.phone && source.phone) target.phone = source.phone;
+  if (!target.name && source.name) target.name = source.name;
+  if (last) {
+    target.lastMessage = String(last.text || "").replace(/\s+/g, " ").slice(0, 200);
+    target.lastMessageAt = Number(last.ts || target.lastMessageAt || 0);
+    target.lastFrom = last.from;
+  }
+  const saved = await persist(target);
+  if (!saved) return false;
+  sessions.delete(sourceJid);
+  const col = collection();
+  if (col) {
+    await enqueue(sourceJid, () => col.doc(fixId(sourceJid)).delete().catch((error) => {
+      console.error("[conversations] Falha ao remover alias consolidado:", error?.message || error);
+    }));
+  }
+  return true;
+}
+
 module.exports = {
   hydrate,
   getConversation,
@@ -244,5 +302,6 @@ module.exports = {
   hasMessageSource,
   markRead,
   remove,
+  merge,
   purgeExpired,
 };
