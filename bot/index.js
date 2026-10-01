@@ -55,7 +55,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-09-30.6-leads-teste-retencao-7d";
+const BUILD = "2026-09-30.7-contexto-reserva";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
