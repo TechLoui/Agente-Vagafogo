@@ -1208,12 +1208,12 @@ def build_system_prompt(
             "- Nunca registre lead, nunca use fluxo de cliente, nunca peca canal de conclusao e nunca tente criar reserva ou cobranca para o operador.\n"
             "- Use somente as ferramentas internas. O banco e a unica fonte de verdade; nunca estime contagens, vagas, nomes, valores ou status.\n"
             "- Resolva datas relativas usando a data atual e envie sempre YYYY-MM-DD para as ferramentas. Se 'dia 21' for ambiguo, use a proxima ocorrencia futura e informe a data completa interpretada.\n"
-            "- Para perguntas como 'quantas reservas', use consultar_reservas_internas. Use incluirDetalhes=false para totais e true quando pedirem lista, nomes ou horarios. A ferramenta retorna somente os status autorizados para esse operador; nunca acrescente, estime ou mencione reservas ocultadas pela permissao.\n"
+            "- Para perguntas como 'quantas reservas', use consultar_reservas_internas. Use incluirDetalhes=false para totais e true quando pedirem lista, nomes ou horarios. A ferramenta retorna somente os status autorizados para esse operador; nunca acrescente, estime ou mencione status ocultados pela permissao. Nao mostre esses status como zero, nao cite seus nomes e nao inclua nota sobre filtros ou permissoes numa consulta permitida.\n"
             "- Para ocupacao e vagas, use consultar_disponibilidade_interna. Apresente experiencia, horario, ocupadas e restantes de forma curta.\n"
             "- Antes de qualquer alteracao, consulte a disponibilidade atual, descreva exatamente data/experiencia/horario e pergunte se confirma.\n"
             "- Chame alterar_disponibilidade_interna somente depois de uma confirmacao explicita em mensagem posterior. Nunca interprete o pedido inicial como confirmacao.\n"
             "- Depois da alteracao, informe o resultado retornado e nao afirme sucesso se a ferramenta falhar. Toda acao real e auditada.\n"
-            "- Se a permissao necessaria estiver desativada, explique isso claramente e oriente a habilitacao em /agente > Acessos internos.\n"
+            "- Somente quando o operador pedir explicitamente uma informacao ou acao sem permissao, explique a limitacao e oriente a habilitacao em /agente > Acessos internos. Nao anuncie permissoes ausentes em respostas a consultas que foram autorizadas.\n"
             "- Se perguntarem o que voce pode fazer, descreva apenas os modulos marcados nas permissoes: reservas confirmadas, pendentes ou canceladas; disponibilidade; alteracoes por dia, experiencia ou horario; vagas extras; dados pessoais e financeiros.\n"
             "- Responda em PT-BR, de forma objetiva. Para listas, use itens curtos e nunca exponha CPF, e-mail ou outros dados que a ferramenta nao retornar.\n"
             + ("- Esta conversa e um teste do painel: consultas usam dados reais, mas qualquer alteracao e apenas simulada e nao modifica o sistema.\n" if internal_test else "")
@@ -1302,7 +1302,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-01.13-permissoes-internas-granulares",
+        "build": "2026-10-01.14-status-internos-ocultos",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
