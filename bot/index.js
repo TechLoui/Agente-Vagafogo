@@ -966,6 +966,71 @@ function shouldAwaitClient(reply) {
     || /\b(aguardo|fico no aguardo|continuar|prosseguir)\b/.test(normalized);
 }
 
+function isTerminalCustomerAcknowledgement(value) {
+  const normalized = normalizeReplyFingerprint(value);
+  if (!normalized || String(value || "").includes("?")) return false;
+  const words = normalized.split(/\s+/).filter(Boolean);
+  if (words.length > 9) return false;
+  const continuation = new Set([
+    "mas", "porem", "ainda", "tambem", "quero", "gostaria", "preciso",
+    "pode", "podem", "como", "quando", "onde", "qual", "quanto",
+    "reserva", "reservar", "pagamento", "pix", "cartao", "site",
+    "horario", "data", "valor", "vaga", "disponibilidade",
+  ]);
+  if (words.some((word) => continuation.has(word))) return false;
+  const acknowledgements = new Set([
+    "obrigado", "obrigada", "obg", "agradeco", "valeu", "vlw", "otimo",
+    "otima", "perfeito", "perfeita", "entendi", "certo", "beleza", "show",
+  ]);
+  return words.some((word) => acknowledgements.has(word)) || words.includes("tchau") || words.includes("ate");
+}
+
+function hasCommercialConversationContext(messages) {
+  const text = normalizeReplyFingerprint(
+    (Array.isArray(messages) ? messages : [])
+      .map((item) => String(item?.text || ""))
+      .join(" ")
+  );
+  return /\b(reserva|reservar|disponibilidade|vaga|preco|valor|brunch|trilha|combo|visita|educacao ambiental)\b/.test(text);
+}
+
+async function reportResolvedConversation(remoteJid, customerText, botReply, history = []) {
+  if (!isTerminalCustomerAcknowledgement(customerText) || shouldAwaitClient(botReply)) return false;
+  if (!hasCommercialConversationContext(history)) return false;
+  const phone = realPhone(remoteJid);
+  if (!phone) return false;
+  await notifyMainBackend("/internal/agente/eventos/atendimento-resolvido", { telefone: phone });
+  return true;
+}
+
+let resolvedHistoryReconciled = false;
+async function reconcileResolvedConversationsFromHistory() {
+  if (resolvedHistoryReconciled) return;
+  resolvedHistoryReconciled = true;
+  try {
+    const conversations = await conv.listConversations();
+    for (const item of conversations) {
+      if (!item?.jid || item.lastFrom !== "bot") continue;
+      if (await getContactMode(item.jid) !== "bot") continue;
+      const messages = await conv.getMessages(item.jid);
+      if (messages.length < 3) continue;
+      const last = messages[messages.length - 1];
+      let clientIndex = messages.length - 2;
+      while (clientIndex >= 0 && messages[clientIndex]?.from !== "client") clientIndex -= 1;
+      if (clientIndex < 0) continue;
+      const clientMessage = messages[clientIndex];
+      await reportResolvedConversation(
+        item.jid,
+        clientMessage.text,
+        last.text,
+        messages.slice(0, clientIndex + 1),
+      );
+    }
+  } catch (error) {
+    console.error("[LEADS] Falha ao reconciliar atendimentos resolvidos:", error?.message || error);
+  }
+}
+
 async function isRecentExactBotReply(remoteJid, reply) {
   const expected = normalizeReplyFingerprint(reply);
   if (!expected) return false;
@@ -1083,6 +1148,7 @@ async function answerWithBackend(remoteJid, currentMessages) {
         inactivityLastSentAt: null,
         suspendedAt: null,
       });
+      void reportResolvedConversation(remoteJid, pergunta, reply, [...storedHistory, ...entries]);
     } else {
       // NAO grava como se tivesse enviado: o cliente nao recebeu nada no WhatsApp.
       // Acende a bolinha para um humano ver e responder manualmente.
@@ -1529,6 +1595,8 @@ async function onConnectionUpdate(update) {
     connectedNumber = normalizeConnectedNumber(connectedWid);
     lastError = null;
     if (LOG_LIFECYCLE && connectedNumber) console.log("[WA] Connected number:", connectedNumber);
+    const reconciliationTimer = setTimeout(() => void reconcileResolvedConversationsFromHistory(), 1500);
+    reconciliationTimer.unref?.();
     return;
   }
 
