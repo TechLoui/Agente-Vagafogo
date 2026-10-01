@@ -1,0 +1,122 @@
+import unittest
+
+import main
+
+
+class ReservationFlowTests(unittest.TestCase):
+    def test_natural_channel_choice_inside_batched_question(self):
+        self.assertEqual(
+            main._completion_channel_from_message("Contigo\nAceita cartao?"),
+            "whatsapp",
+        )
+
+    def test_channel_choice_survives_a_follow_up_question_in_same_batch(self):
+        self.assertEqual(
+            main._completion_channel_from_message(
+                "Pode ser contigo\nMas queria saber\n11h seria o brunch ou a trilha?"
+            ),
+            "whatsapp",
+        )
+
+    def test_existing_reservation_question_does_not_restart_booking(self):
+        self.assertFalse(
+            main._message_requires_completion_choice(
+                "Estamos com reserva hoje. Podemos chegar mais cedo?",
+                {},
+            )
+        )
+
+    def test_summary_confirmation_must_be_explicit_and_current(self):
+        self.assertTrue(main._message_confirms_reservation_summary("Sim, está certo. Pode gerar o PIX."))
+        self.assertFalse(main._message_confirms_reservation_summary("E agora, como faz para fechar?"))
+        self.assertFalse(main._message_confirms_reservation_summary("Não, preciso trocar o horário."))
+
+    def test_direct_question_is_not_replaced_by_channel_prompt(self):
+        self.assertFalse(
+            main._message_requires_completion_choice(
+                "11h seria o brunch ou a trilha?",
+                {"tipoOferta": "combo", "ofertaId": "combo-1"},
+            )
+        )
+
+    def test_flow_advances_in_server_owned_order(self):
+        state = main.SessionState()
+        state.current_user_message = "Quero fazer uma reserva"
+        draft = {}
+        self.assertEqual(main._reservation_flow_snapshot(draft, state)["etapa"], "escolher_canal")
+
+        draft.update({"canalConclusao": "whatsapp"})
+        self.assertEqual(main._reservation_flow_snapshot(draft, state)["etapa"], "escolher_experiencia")
+
+        draft.update({"tipoOferta": "pacote", "ofertaId": "trilha"})
+        self.assertEqual(main._reservation_flow_snapshot(draft, state)["etapa"], "coletar_data")
+
+        draft.update({"data": "2026-10-05"})
+        self.assertEqual(main._reservation_flow_snapshot(draft, state)["etapa"], "coletar_participantes")
+
+        draft.update({"participantesPorTipo": {"adulto": 2}})
+        self.assertEqual(main._reservation_flow_snapshot(draft, state)["etapa"], "validar_disponibilidade")
+
+        state.availability_fingerprint = main._availability_fingerprint(draft)
+        state.availability_result = {
+            "disponivel": True,
+            "prontoParaPagamento": True,
+            "requisitosPendentes": [],
+        }
+        self.assertEqual(main._reservation_flow_snapshot(draft, state)["etapa"], "coletar_dados_cliente")
+
+        draft.update({
+            "nome": "Cliente Teste",
+            "email": "cliente@example.com",
+            "cpf": "12345678901",
+            "temPet": False,
+            "whatsappMarketingOptIn": False,
+        })
+        state.availability_fingerprint = main._availability_fingerprint(draft)
+        self.assertEqual(main._reservation_flow_snapshot(draft, state)["etapa"], "confirmar_resumo")
+
+        draft["confirmouResumo"] = True
+        self.assertEqual(main._reservation_flow_snapshot(draft, state)["etapa"], "escolher_pagamento")
+
+        draft["formaPagamento"] = "PIX"
+        self.assertEqual(main._reservation_flow_snapshot(draft, state)["etapa"], "gerar_pagamento")
+
+    def test_booking_change_invalidates_availability_identity(self):
+        base = {
+            "tipoOferta": "pacote",
+            "ofertaId": "trilha",
+            "data": "2026-10-05",
+            "participantesPorTipo": {"adulto": 2},
+        }
+        changed = {**base, "data": "2026-10-06"}
+        self.assertNotEqual(
+            main._availability_fingerprint(base),
+            main._availability_fingerprint(changed),
+        )
+
+    def test_whatsapp_formatting_groups_sections_and_call_to_action(self):
+        raw = (
+            "**Brunch**\n"
+            "\\- Adulto: R$ 130\n"
+            "\\- Crianca: R$ 55\n"
+            "**Trilha**\n"
+            "- Adulto: R$ 40\n"
+            "- Crianca: R$ 20\n"
+            "Qual opcao voce prefere?"
+        )
+        self.assertEqual(
+            main._normalize_customer_reply_format(raw),
+            "*Brunch*\n• Adulto: R$ 130\n• Crianca: R$ 55\n\n"
+            "*Trilha*\n• Adulto: R$ 40\n• Crianca: R$ 20\n\n"
+            "Qual opcao voce prefere?",
+        )
+
+    def test_tool_signature_is_stable_for_argument_order(self):
+        self.assertEqual(
+            main._tool_call_signature("consultar", {"data": "2026-10-05", "pessoas": 2}),
+            main._tool_call_signature("consultar", {"pessoas": 2, "data": "2026-10-05"}),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
