@@ -685,6 +685,14 @@ def _message_requires_completion_choice(message: str, draft: Dict[str, Any]) -> 
     if draft.get("canalConclusao") in {"whatsapp", "site"}:
         return False
     normalized = _normalized_customer_message(message)
+    existing_reservation_patterns = (
+        r"\b(tenho|temos|estou com|estamos com|possuo|possuimos) (uma )?reserva\b",
+        r"\b(minha|nossa) reserva\b",
+        r"\breserva (ja )?(feita|confirmada|paga|aprovada)\b",
+        r"\b(ja fiz|ja fizemos|fiz|fizemos) (uma )?reserva\b",
+    )
+    if any(re.search(pattern, normalized) for pattern in existing_reservation_patterns):
+        return False
     booking_terms = (
         "quero reservar",
         "gostaria de reservar",
@@ -1351,7 +1359,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-01.15-encerramento-duvida-resolvida",
+        "build": "2026-10-01.16-distingue-reserva-existente",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
