@@ -56,7 +56,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-01.16-reconciliacao-telefone-persistido";
+const BUILD = "2026-10-01.17-estrategia-ciclo-lead";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -1004,6 +1004,15 @@ async function reportResolvedConversation(remoteJid, customerText, botReply, his
   return notifyMainBackend("/internal/agente/eventos/atendimento-resolvido", { telefone: phone });
 }
 
+async function reportInactivityStage(remoteJid, phoneOverride, stage) {
+  const phone = String(phoneOverride || realPhone(remoteJid) || "").replace(/\D/g, "");
+  if (!phone) return false;
+  return notifyMainBackend("/internal/agente/eventos/inatividade", {
+    telefone: phone,
+    tentativa: stage,
+  });
+}
+
 let resolvedHistoryReconciled = false;
 async function reconcileResolvedConversationsFromHistory() {
   if (resolvedHistoryReconciled) return;
@@ -1177,6 +1186,7 @@ async function answerWithBackend(remoteJid, currentMessages) {
         awaitingClientSince: shouldAwaitClient(reply) ? Date.now() : null,
         inactivityLastSentAt: null,
         suspendedAt: null,
+        leadClosureReportedAt: null,
       });
       void reportResolvedConversation(remoteJid, pergunta, reply, [...storedHistory, ...entries]);
     } else {
@@ -1266,9 +1276,21 @@ async function processInactiveConversations() {
       const jid = item.jid;
       const awaitingSince = Number(item.awaitingClientSince || 0);
       const currentStage = Number(item.inactivityStage || 0);
-      if (!jid || !awaitingSince || currentStage >= 3 || item.lastFrom !== "bot") continue;
+      if (!jid || !awaitingSince || item.lastFrom !== "bot") continue;
       if (pendingReplies.has(jid)) continue;
       if (await getContactMode(jid) !== "bot") continue;
+
+      // Se a mensagem de suspensao ja saiu, repete somente o evento interno
+      // ate o CRM confirmar o fechamento; nunca reenvia texto ao cliente.
+      if (currentStage >= 3) {
+        if (!item.leadClosureReportedAt) {
+          const reported = await reportInactivityStage(jid, item.phone, 3);
+          if (reported) {
+            await conv.setStatus(jid, "bot", { leadClosureReportedAt: Date.now() });
+          }
+        }
+        continue;
+      }
 
       const lastFollowupAt = Number(item.inactivityLastSentAt || 0);
       const stageStartedAt = currentStage === 0 ? awaitingSince : lastFollowupAt || awaitingSince;
@@ -1308,8 +1330,13 @@ async function processInactiveConversations() {
         awaitingClientSince: awaitingSince,
         inactivityLastSentAt: Date.now(),
         suspendedAt: nextStage === 3 ? Date.now() : null,
+        leadClosureReportedAt: null,
         unread: 0,
       });
+      const reported = await reportInactivityStage(jid, fresh.phone || item.phone, nextStage);
+      if (reported && nextStage === 3) {
+        await conv.setStatus(jid, "bot", { leadClosureReportedAt: Date.now() });
+      }
       if (LOG_LIFECYCLE) console.log("[INACTIVITY] Etapa enviada:", { jid, stage: nextStage });
     }
   } catch (error) {
@@ -1542,6 +1569,7 @@ async function handleIncomingMessage(msg) {
               awaitingClientSince: Date.now(),
               inactivityLastSentAt: null,
               suspendedAt: null,
+              leadClosureReportedAt: null,
               unread: 0,
             });
           }
