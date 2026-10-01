@@ -168,14 +168,16 @@ function requireUserOrService(req, res, next) {
 const axiosClient = axios.create({ timeout: BACKEND_TIMEOUT_MS });
 
 async function notifyMainBackend(pathname, payload) {
-  if (!MAIN_BACKEND_URL || !INTERNAL_API_TOKEN) return;
+  if (!MAIN_BACKEND_URL || !INTERNAL_API_TOKEN) return false;
   try {
     await axios.post(`${MAIN_BACKEND_URL}${pathname}`, payload, {
       headers: { "X-Internal-Token": INTERNAL_API_TOKEN },
       timeout: 10000,
     });
+    return true;
   } catch (error) {
     if (LOG_LIFECYCLE) console.warn("[INTEGRACAO] Evento nao entregue ao Vagafogo:", error?.message || error);
+    return false;
   }
 }
 
@@ -999,14 +1001,14 @@ async function reportResolvedConversation(remoteJid, customerText, botReply, his
   if (!hasCommercialConversationContext(history)) return false;
   const phone = realPhone(remoteJid);
   if (!phone) return false;
-  await notifyMainBackend("/internal/agente/eventos/atendimento-resolvido", { telefone: phone });
-  return true;
+  return notifyMainBackend("/internal/agente/eventos/atendimento-resolvido", { telefone: phone });
 }
 
 let resolvedHistoryReconciled = false;
 async function reconcileResolvedConversationsFromHistory() {
   if (resolvedHistoryReconciled) return;
   resolvedHistoryReconciled = true;
+  let deliveryFailed = false;
   try {
     const conversations = await conv.listConversations();
     for (const item of conversations) {
@@ -1019,15 +1021,28 @@ async function reconcileResolvedConversationsFromHistory() {
       while (clientIndex >= 0 && messages[clientIndex]?.from !== "client") clientIndex -= 1;
       if (clientIndex < 0) continue;
       const clientMessage = messages[clientIndex];
-      await reportResolvedConversation(
+      const customerText = clientMessage.text;
+      const history = messages.slice(0, clientIndex + 1);
+      const eligible = isTerminalCustomerAcknowledgement(customerText)
+        && !shouldAwaitClient(last.text)
+        && hasCommercialConversationContext(history);
+      const reported = await reportResolvedConversation(
         item.jid,
-        clientMessage.text,
+        customerText,
         last.text,
-        messages.slice(0, clientIndex + 1),
+        history,
       );
+      if (eligible && !reported) deliveryFailed = true;
     }
   } catch (error) {
+    deliveryFailed = true;
     console.error("[LEADS] Falha ao reconciliar atendimentos resolvidos:", error?.message || error);
+  } finally {
+    if (deliveryFailed) {
+      resolvedHistoryReconciled = false;
+      const retryTimer = setTimeout(() => void reconcileResolvedConversationsFromHistory(), 10000);
+      retryTimer.unref?.();
+    }
   }
 }
 
