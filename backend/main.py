@@ -1144,6 +1144,9 @@ class ConfigRequest(BaseModel):
     typingMsPerChar: Optional[int] = Field(None, ge=0, le=2000)
     typingMinMs: Optional[int] = Field(None, ge=0, le=60000)
     typingMaxMs: Optional[int] = Field(None, ge=0, le=120000)
+    followupStartTime: Optional[str] = Field(None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    followupEndTime: Optional[str] = Field(None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    followupTimezone: Optional[str] = Field(None, min_length=1, max_length=80)
 
 
 @app.get("/api/config", dependencies=[Depends(require_user_or_service)])

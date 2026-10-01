@@ -181,6 +181,7 @@ async function addMessage(jid, { from, text, name, incUnread, mediaType, sourceI
   if (from === "client") {
     session.inactivityStage = 0;
     session.awaitingClientSince = null;
+    session.inactivityLastSentAt = null;
     session.suspendedAt = null;
   }
   if (name) session.name = name;

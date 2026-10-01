@@ -1,7 +1,9 @@
 """Configuracoes ajustaveis do bot (tempo de resposta / digitacao), no Firestore."""
 
 import os
+import re
 from typing import Any, Dict
+from zoneinfo import ZoneInfo
 
 import firebase_store
 
@@ -14,6 +16,9 @@ DEFAULTS: Dict[str, Any] = {
     "typingMsPerChar": 45,
     "typingMinMs": 1500,
     "typingMaxMs": 9000,
+    "followupStartTime": "07:45",
+    "followupEndTime": "18:00",
+    "followupTimezone": "America/Sao_Paulo",
 }
 
 
@@ -54,6 +59,16 @@ def set_config(data: Dict[str, Any]) -> bool:
                 payload[k] = max(0, int(data[k]))
             except Exception:
                 pass
+    for k in ("followupStartTime", "followupEndTime"):
+        if k in data and re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", str(data[k] or "")):
+            payload[k] = str(data[k])
+    if "followupTimezone" in data:
+        timezone = str(data["followupTimezone"] or "").strip()
+        try:
+            ZoneInfo(timezone)
+            payload["followupTimezone"] = timezone
+        except Exception:
+            pass
     if not payload:
         return True
     try:

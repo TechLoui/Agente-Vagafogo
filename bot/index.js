@@ -55,7 +55,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-09-30.8-retomada-galeria";
+const BUILD = "2026-09-30.10-envio-estavel";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -592,6 +592,9 @@ const CONFIG_DEFAULTS = {
   typingMsPerChar: 45,   // velocidade da "digitacao"
   typingMinMs: 1500,
   typingMaxMs: 9000,
+  followupStartTime: "07:45",
+  followupEndTime: "18:00",
+  followupTimezone: "America/Sao_Paulo",
 };
 let _cfg = null;
 let _cfgAt = 0;
@@ -610,6 +613,9 @@ async function getBotConfig() {
         typingMsPerChar: Number.isFinite(d.typingMsPerChar) ? d.typingMsPerChar : CONFIG_DEFAULTS.typingMsPerChar,
         typingMinMs: Number.isFinite(d.typingMinMs) ? d.typingMinMs : CONFIG_DEFAULTS.typingMinMs,
         typingMaxMs: Number.isFinite(d.typingMaxMs) ? d.typingMaxMs : CONFIG_DEFAULTS.typingMaxMs,
+        followupStartTime: /^\d{2}:\d{2}$/.test(String(d.followupStartTime || "")) ? String(d.followupStartTime) : CONFIG_DEFAULTS.followupStartTime,
+        followupEndTime: /^\d{2}:\d{2}$/.test(String(d.followupEndTime || "")) ? String(d.followupEndTime) : CONFIG_DEFAULTS.followupEndTime,
+        followupTimezone: String(d.followupTimezone || CONFIG_DEFAULTS.followupTimezone).slice(0, 80),
       };
     }
   } catch {
@@ -617,6 +623,37 @@ async function getBotConfig() {
   }
   if (!_cfg) _cfg = { ...CONFIG_DEFAULTS };
   return _cfg;
+}
+
+function clockMinutes(value, fallback) {
+  const match = /^(\d{2}):(\d{2})$/.exec(String(value || ""));
+  if (!match) return fallback;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  return hours >= 0 && hours <= 23 && minutes >= 0 && minutes <= 59 ? hours * 60 + minutes : fallback;
+}
+
+function withinFollowupWindow(config, timestamp = Date.now()) {
+  const timeZone = String(config.followupTimezone || CONFIG_DEFAULTS.followupTimezone);
+  let parts;
+  try {
+    parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone,
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(new Date(timestamp));
+  } catch {
+    return false;
+  }
+  const hours = Number(parts.find((part) => part.type === "hour")?.value);
+  const minutes = Number(parts.find((part) => part.type === "minute")?.value);
+  if (!Number.isFinite(hours) || !Number.isFinite(minutes)) return false;
+  const current = hours * 60 + minutes;
+  const start = clockMinutes(config.followupStartTime, 7 * 60 + 45);
+  const end = clockMinutes(config.followupEndTime, 18 * 60);
+  if (start === end) return false;
+  return start < end ? current >= start && current < end : current >= start || current < end;
 }
 
 // Envia a resposta do bot simulando "digitando..." e respeitando o atraso configurado.
@@ -674,6 +711,38 @@ async function safeSendText(remoteJid, text) {
     lastReplyError = msg;
     console.error("[WA] sendMessage failed:", msg);
     return { ok: false, error: msg };
+  }
+}
+
+// Serializa e torna idempotentes os envios iniciados pelo painel ou pelo
+// backend principal. O requestId tambem fica no historico temporario; assim um
+// retry apos timeout/redeploy nao dispara a mesma mensagem novamente.
+const outboundSendLocks = new Map();
+async function sendRecordedText(remoteJid, text, from, requestId) {
+  const normalizedRequestId = String(requestId || "").trim().slice(0, 160);
+  if (normalizedRequestId && await conv.hasMessageSource(remoteJid, normalizedRequestId)) {
+    return { ok: true, error: null, messageId: null, duplicate: true };
+  }
+  const lockKey = normalizedRequestId ? `${remoteJid}\0${normalizedRequestId}` : null;
+  if (lockKey && outboundSendLocks.has(lockKey)) return outboundSendLocks.get(lockKey);
+  const operation = (async () => {
+    if (normalizedRequestId && await conv.hasMessageSource(remoteJid, normalizedRequestId)) {
+      return { ok: true, error: null, messageId: null, duplicate: true };
+    }
+    const sent = await safeSendText(remoteJid, text);
+    if (!sent.ok) return sent;
+    await conv.addMessage(remoteJid, {
+      from,
+      text,
+      ...(normalizedRequestId ? { sourceId: normalizedRequestId } : {}),
+    });
+    return { ...sent, duplicate: false };
+  })();
+  if (lockKey) outboundSendLocks.set(lockKey, operation);
+  try {
+    return await operation;
+  } finally {
+    if (lockKey && outboundSendLocks.get(lockKey) === operation) outboundSendLocks.delete(lockKey);
   }
 }
 
@@ -807,6 +876,7 @@ async function answerWithBackend(remoteJid, currentMessages) {
         unread: 0,
         inactivityStage: 0,
         awaitingClientSince: shouldAwaitClient(reply) ? Date.now() : null,
+        inactivityLastSentAt: null,
         suspendedAt: null,
       });
     } else {
@@ -890,6 +960,8 @@ async function processInactiveConversations() {
   try {
     const conversations = await conv.listConversations();
     const now = Date.now();
+    const config = await getBotConfig();
+    if (!withinFollowupWindow(config, now)) return;
     for (const item of conversations) {
       const jid = item.jid;
       const awaitingSince = Number(item.awaitingClientSince || 0);
@@ -898,12 +970,19 @@ async function processInactiveConversations() {
       if (pendingReplies.has(jid)) continue;
       if (await getContactMode(jid) !== "bot") continue;
 
-      const elapsed = now - awaitingSince;
-      const nextStage = currentStage === 0 && elapsed >= INACTIVITY_FIRST_MS
+      const lastFollowupAt = Number(item.inactivityLastSentAt || 0);
+      const stageStartedAt = currentStage === 0 ? awaitingSince : lastFollowupAt || awaitingSince;
+      const stageWait = currentStage === 0
+        ? INACTIVITY_FIRST_MS
+        : currentStage === 1
+          ? INACTIVITY_SECOND_MS - INACTIVITY_FIRST_MS
+          : INACTIVITY_SUSPEND_MS - INACTIVITY_SECOND_MS;
+      const elapsed = now - stageStartedAt;
+      const nextStage = currentStage === 0 && elapsed >= stageWait
         ? 1
-        : currentStage === 1 && elapsed >= INACTIVITY_SECOND_MS
+        : currentStage === 1 && elapsed >= stageWait
           ? 2
-          : currentStage === 2 && elapsed >= INACTIVITY_SUSPEND_MS
+          : currentStage === 2 && elapsed >= stageWait
             ? 3
             : 0;
       if (!nextStage) continue;
@@ -914,6 +993,7 @@ async function processInactiveConversations() {
       if (!fresh
         || Number(fresh.awaitingClientSince || 0) !== awaitingSince
         || Number(fresh.inactivityStage || 0) !== currentStage
+        || Number(fresh.inactivityLastSentAt || 0) !== lastFollowupAt
         || fresh.lastFrom !== "bot") continue;
 
       const text = INACTIVITY_MESSAGES[nextStage];
@@ -926,6 +1006,7 @@ async function processInactiveConversations() {
       await conv.setStatus(jid, "bot", {
         inactivityStage: nextStage,
         awaitingClientSince: awaitingSince,
+        inactivityLastSentAt: Date.now(),
         suspendedAt: nextStage === 3 ? Date.now() : null,
         unread: 0,
       });
@@ -1159,6 +1240,7 @@ async function handleIncomingMessage(msg) {
             await conv.setStatus(remoteJid, "bot", {
               inactivityStage: 0,
               awaitingClientSince: Date.now(),
+              inactivityLastSentAt: null,
               suspendedAt: null,
               unread: 0,
             });
@@ -1544,19 +1626,19 @@ app.post("/api/whatsapp/send", requireService, async (req, res) => {
   try {
     const jid = stripQuotes((req.body && req.body.jid) || "");
     const text = String((req.body && req.body.text) || "").trim();
+    const requestId = String((req.body && req.body.requestId) || "").trim().slice(0, 160);
     if (!jid || !text) {
       return res.status(400).json({ ok: false, error: "jid e text sao obrigatorios" });
     }
     if (!sock || !ready) {
       return res.status(409).json({ ok: false, error: "WhatsApp nao conectado" });
     }
-    const sent = await safeSendText(jid, text);
+    const sent = await sendRecordedText(jid, text, "agent", requestId);
     if (!sent.ok) {
       return res.status(502).json({ ok: false, error: sent.error });
     }
-    await conv.addMessage(jid, { from: "agent", text });
     await conv.setStatus(jid, "human", { lastActivityAt: Date.now() });
-    res.json({ ok: true });
+    res.json({ ok: true, messageId: sent.messageId || null, duplicate: sent.duplicate === true });
   } catch (e) {
     res.status(500).json({ ok: false, error: e?.message || String(e) });
   }
@@ -1581,12 +1663,13 @@ app.post("/api/whatsapp/campaign-send", requireService, async (req, res) => {
 app.post("/api/whatsapp/transactional-send", requireService, async (req, res) => {
   const rawPhone = stripQuotes((req.body && req.body.phone) || "").replace(/\D/g, "");
   const text = String((req.body && req.body.text) || "").trim();
+  const requestId = String((req.body && req.body.requestId) || "").trim().slice(0, 160);
   if (!rawPhone || !text) return res.status(400).json({ ok: false, error: "phone e text sao obrigatorios" });
   if (!sock || !ready) return res.status(409).json({ ok: false, error: "WhatsApp nao conectado" });
   const jid = `${rawPhone}@s.whatsapp.net`;
-  const sent = await safeSendText(jid, text);
+  const sent = await sendRecordedText(jid, text, "bot", requestId);
   if (!sent.ok) return res.status(sent.error === "CONTACT_BLOCKED" ? 409 : 502).json(sent);
-  return res.json({ ok: true, jid, messageId: sent.messageId || null });
+  return res.json({ ok: true, jid, messageId: sent.messageId || null, duplicate: sent.duplicate === true });
 });
 
 // Envio de teste nao altera o modo do contato.
