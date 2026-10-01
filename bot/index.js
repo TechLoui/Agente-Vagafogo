@@ -56,7 +56,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-01.17-estrategia-ciclo-lead";
+const BUILD = "2026-10-01.18-channel-quote-context";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -962,6 +962,49 @@ function normalizeReplyFingerprint(value) {
     .trim();
 }
 
+const REPLY_OVERLAP_STOP_WORDS = new Set([
+  "a", "as", "ao", "aos", "com", "da", "das", "de", "do", "dos", "e", "em", "essa", "esse",
+  "esta", "este", "eu", "foi", "na", "nas", "no", "nos", "o", "os", "ou", "para", "por", "que",
+  "se", "ser", "sua", "seu", "um", "uma", "voce", "voces",
+]);
+
+function meaningfulReplyWords(value) {
+  return new Set(
+    normalizeReplyFingerprint(value)
+      .split(/\s+/)
+      .filter((word) => word.length >= 3 && !REPLY_OVERLAP_STOP_WORDS.has(word))
+  );
+}
+
+function replyParagraphsOverlap(left, right) {
+  const leftNormalized = normalizeReplyFingerprint(left);
+  const rightNormalized = normalizeReplyFingerprint(right);
+  if (!leftNormalized || !rightNormalized) return false;
+  if (leftNormalized === rightNormalized) return true;
+  const leftWords = meaningfulReplyWords(left);
+  const rightWords = meaningfulReplyWords(right);
+  if (leftWords.size < 8 || rightWords.size < 8) return false;
+  let intersection = 0;
+  for (const word of leftWords) if (rightWords.has(word)) intersection += 1;
+  const containment = intersection / Math.min(leftWords.size, rightWords.size);
+  const jaccard = intersection / (leftWords.size + rightWords.size - intersection);
+  return containment >= 0.82 && jaccard >= 0.6;
+}
+
+function compactReplyAgainstRecentBot(reply, history) {
+  const previous = [...(Array.isArray(history) ? history : [])]
+    .reverse()
+    .find((item) => item?.from === "bot" && Date.now() - Number(item?.ts || 0) <= 3 * 60 * 1000);
+  if (!previous?.text) return reply;
+  const previousParagraphs = String(previous.text).split(/\n\s*\n+/).map((item) => item.trim()).filter(Boolean);
+  const kept = [];
+  for (const paragraph of String(reply).split(/\n\s*\n+/).map((item) => item.trim()).filter(Boolean)) {
+    const duplicate = [...previousParagraphs, ...kept].some((reference) => replyParagraphsOverlap(paragraph, reference));
+    if (!duplicate) kept.push(paragraph);
+  }
+  return kept.join("\n\n").trim();
+}
+
 function shouldAwaitClient(reply) {
   const normalized = normalizeReplyFingerprint(reply);
   return /\?|\b(quer|prefere|pode me|me diga|me conte|me informe|responda|para prosseguir|se quiser)\b/i.test(String(reply || ""))
@@ -1143,13 +1186,21 @@ async function answerWithBackend(remoteJid, currentMessages) {
       INTERNAL_API_TOKEN ? { headers: { "X-Internal-Token": INTERNAL_API_TOKEN } } : undefined
     );
 
-    const reply = String(response?.data?.resposta || "").trim();
+    let reply = String(response?.data?.resposta || "").trim();
     if (!reply) {
       await notifyReplyFailure(remoteJid, "resposta vazia do backend", "Desculpe, nao consegui gerar uma resposta agora.");
       return;
     }
 
     const media = response?.data?.media;
+    if (!media) {
+      const compactedReply = compactReplyAgainstRecentBot(reply, storedHistory);
+      if (!compactedReply) {
+        if (LOG_LIFECYCLE) console.log("[DEDUP] Resposta recente semanticamente repetida suprimida:", { jid: remoteJid });
+        return;
+      }
+      reply = compactedReply;
+    }
     if (!media && await isRecentExactBotReply(remoteJid, reply)) {
       if (LOG_LIFECYCLE) console.log("[DEDUP] Resposta identica recente suprimida:", { jid: remoteJid });
       return;
