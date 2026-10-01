@@ -351,6 +351,7 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
                             "pagamento_pendente",
                             "concluida",
                             "atendimento_humano",
+                            "atendimento_concluido",
                             "encerrado_sem_reserva",
                         ],
                     },
@@ -361,6 +362,7 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
                             "aguardando_cliente",
                             "pagamento_pendente",
                             "reserva_confirmada",
+                            "duvida_resolvida",
                             "nao_convertido",
                             "atendimento_humano",
                         ],
@@ -610,6 +612,52 @@ def _normalized_customer_message(message: str) -> str:
     normalized = unicodedata.normalize("NFD", str(message or "").lower())
     normalized = "".join(char for char in normalized if unicodedata.category(char) != "Mn")
     return re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+
+
+def _is_terminal_customer_acknowledgement(message: str) -> bool:
+    """Recognize a short, unambiguous thank-you/farewell that ends the topic."""
+    normalized = _normalized_customer_message(message)
+    if not normalized or "?" in str(message or ""):
+        return False
+    words = normalized.split()
+    if len(words) > 9:
+        return False
+    continuation_terms = {
+        "mas", "porem", "ainda", "tambem", "quero", "gostaria", "preciso",
+        "pode", "podem", "como", "quando", "onde", "qual", "quanto",
+        "reserva", "reservar", "pagamento", "pix", "cartao", "site",
+        "horario", "data", "valor", "vaga", "disponibilidade",
+    }
+    if any(word in continuation_terms for word in words):
+        return False
+    acknowledgement_terms = {
+        "obrigado", "obrigada", "obg", "agradeco", "valeu", "vlw",
+        "otimo", "otima", "perfeito", "perfeita", "entendi", "certo",
+        "beleza", "show",
+    }
+    farewell_terms = {"tchau", "ate", "logo", "dia", "tarde", "noite"}
+    return any(word in acknowledgement_terms for word in words) or (
+        "ate" in words and any(word in farewell_terms for word in words)
+    )
+
+
+def _lead_can_close_after_acknowledgement(state: SessionState) -> bool:
+    stage = str(state.lead_draft.get("etapa") or "").strip().lower()
+    outcome = str(state.lead_draft.get("resultado") or "").strip().lower()
+    if not state.lead_draft:
+        return False
+    if state.payment_created or stage in {
+        "dados_em_coleta",
+        "aguardando_confirmacao",
+        "pagamento_pendente",
+        "atendimento_humano",
+    }:
+        return False
+    return outcome not in {
+        "pagamento_pendente",
+        "reserva_confirmada",
+        "atendimento_humano",
+    }
 
 
 def _completion_channel_from_message(message: str) -> str:
@@ -1254,7 +1302,8 @@ def build_system_prompt(
         f"- O telefone do WhatsApp ja esta disponivel pela sessao; nao obrigue o cliente a repeti-lo.\n"
         f"- Assim que houver o primeiro sinal comercial, chame registrar_lead. O mesmo lead fica visivel no CRM e deve ser atualizado com os novos dados ao longo de todo o atendimento.\n"
         f"- Antes de cada resposta final em que houver novos dados comerciais, atualize esse mesmo lead considerando todo o atendimento. Ele e unico por telefone; nunca tente criar varios leads durante a conversa.\n"
-        f"- O sistema fecha o lead somente ao encerrar o atendimento, apos 2 horas sem resposta ou quando o pagamento for confirmado. Pagamento pendente continua em acompanhamento.\n"
+        f"- Quando uma duvida estiver resolvida e o cliente responder apenas com agradecimento, confirmacao curta ou despedida, encerre imediatamente como atendimento_concluido/duvida_resolvida. Nao aguarde duas horas nesse caso.\n"
+        f"- Nao encerre por agradecimento se houver dados obrigatorios, confirmacao ou pagamento pendente. Esses casos continuam em acompanhamento; os demais fecham apos 2 horas sem resposta ou quando o pagamento for confirmado.\n"
         f"- Saudacoes, recados, fornecedores, curriculos, avisos e assuntos sem relacao com reserva ou duvidas das experiencias nao sao leads; nao chame registrar_lead nesses casos.\n"
         f"- Para etapa e resultado do lead, use apenas os valores enumerados pela ferramenta; nunca invente tags ou sinonimos.\n"
         f"- Registre apenas o lead estruturado; nao copie nem resuma a conversa palavra por palavra.\n"
@@ -1302,7 +1351,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-01.14-status-internos-ocultos",
+        "build": "2026-10-01.15-encerramento-duvida-resolvida",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -1573,6 +1622,29 @@ def ask(req: AskRequest) -> AskResponse:
         session_id=session_id,
         mode=req.mode,
     )
+
+    # Uma despedida inequivoca apos uma duvida resolvida fecha o acompanhamento
+    # sem apagar o historico temporario. Fluxos de reserva ou pagamento ainda
+    # pendentes permanecem abertos e continuam sujeitos a retomada/inatividade.
+    if (
+        not is_internal_operator
+        and _is_terminal_customer_acknowledgement(req.pergunta)
+        and _lead_can_close_after_acknowledgement(state)
+    ):
+        try:
+            result = _save_lead_snapshot(state, session_id, req.mode, {
+                "etapa": "atendimento_concluido",
+                "resultado": "duvida_resolvida",
+                "motivo": "duvida_resolvida_pelo_bot",
+                "proximaAcao": "Nenhuma acao pendente",
+                "resumo": "Duvida atendida e atendimento encerrado apos confirmacao do cliente.",
+            })
+            if result.get("registrado") is True:
+                # Uma nova mensagem comercial reabre o mesmo lead por telefone,
+                # sem perder o historico temporario usado para dar continuidade.
+                state.lead_draft = {}
+        except Exception as exc:
+            print(f"[lead] Falha ao encerrar duvida resolvida: {str(exc)[:300]}")
 
     state.messages.append({"role": "assistant", "content": answer})
     if len(state.messages) > MAX_HISTORY_MESSAGES:
