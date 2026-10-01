@@ -307,7 +307,7 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "gerar_link_cartao",
-            "description": "Gera somente um link oficial vagafogo.com.br com experiencia ou combo, data e horario selecionados. Nunca use ou envie link do Asaas.",
+            "description": "Gera um link temporario oficial vagafogo.com.br que leva os dados ja coletados e validados diretamente para a etapa final do cartao. Nunca use ou envie link do Asaas.",
             "parameters": {
                 "type": "object",
                 "properties": {
