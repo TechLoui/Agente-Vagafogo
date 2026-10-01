@@ -56,7 +56,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-01.15-reconciliacao-resumo-sessao";
+const BUILD = "2026-10-01.16-reconciliacao-telefone-persistido";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -996,10 +996,10 @@ function hasCommercialConversationContext(messages) {
   return /\b(reserva|reservar|disponibilidade|vaga|preco|valor|brunch|trilha|combo|visita|educacao ambiental)\b/.test(text);
 }
 
-async function reportResolvedConversation(remoteJid, customerText, botReply, history = []) {
+async function reportResolvedConversation(remoteJid, customerText, botReply, history = [], phoneOverride = "") {
   if (!isTerminalCustomerAcknowledgement(customerText) || shouldAwaitClient(botReply)) return false;
   if (!hasCommercialConversationContext(history)) return false;
-  const phone = realPhone(remoteJid);
+  const phone = String(phoneOverride || realPhone(remoteJid) || "").replace(/\D/g, "");
   if (!phone) return false;
   return notifyMainBackend("/internal/agente/eventos/atendimento-resolvido", { telefone: phone });
 }
@@ -1045,6 +1045,7 @@ async function reconcileResolvedConversationsFromHistory() {
         customerText,
         last.text,
         history,
+        item.phone,
       );
       if (eligible && !reported) deliveryFailed = true;
     }
