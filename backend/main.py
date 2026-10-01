@@ -33,7 +33,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-10-01.14"
+PROMPT_SCHEMA_VERSION = "2026-10-01.15"
 TEST_LEAD_PHONE = "5500000000000"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
@@ -629,8 +629,26 @@ def _normalize_customer_reply_format(message: str) -> str:
     text = re.sub(r"(?m)^[ \t]*\\?-\s+", "• ", text)
     text = re.sub(r"\\\*", "*", text)
     text = re.sub(r"\*\*([^\n*]+)\*\*", r"*\1*", text)
-    text = re.sub(r"\n[ \t]+\n", "\n\n", text)
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
+    lines = [line.strip() for line in text.split("\n")]
+    formatted: List[str] = []
+    previous_kind = ""
+    for line in lines:
+        if not line:
+            if formatted and formatted[-1] != "":
+                formatted.append("")
+            continue
+        kind = "heading" if re.fullmatch(r"\*[^*\n]+\*", line) else "bullet" if line.startswith("• ") else "plain"
+        if kind == "heading" and formatted and formatted[-1] != "":
+            formatted.append("")
+        elif kind == "bullet" and previous_kind == "plain" and formatted and formatted[-1] != "":
+            formatted.append("")
+        elif kind == "plain" and previous_kind == "bullet" and formatted and formatted[-1] != "":
+            formatted.append("")
+        formatted.append(line)
+        previous_kind = kind
+    while formatted and formatted[-1] == "":
+        formatted.pop()
+    return "\n".join(formatted).strip()
 
 
 def _is_terminal_customer_acknowledgement(message: str) -> bool:
@@ -1321,6 +1339,7 @@ def build_system_prompt(
         f"- Responda normalmente em 1 a 3 paragrafos curtos. Use o nome do cliente raramente e no maximo uma vez na resposta; nao repita saudacoes, dados, regras ou links ja compreendidos.\n"
         f"- Na primeira mensagem, se o cliente enviar somente uma saudacao, responda apenas com boas-vindas curtas e 'Como posso te ajudar?'. Nao apresente o catalogo, nao liste experiencias e nao explique suas capacidades antes de o cliente dizer o que deseja.\n"
         f"- Quando precisar listar tres ou mais opcoes, categorias ou precos, organize em blocos: titulo curto em *negrito do WhatsApp*, uma informacao por linha com o marcador • e uma linha em branco entre experiencias. Nunca use barras de escape, '\\-' ou Markdown com dois asteriscos.\n"
+        f"- Use quebras de linha por significado: titulo sozinho; topicos relacionados juntos, sem linha vazia entre eles; uma linha vazia ao mudar de assunto ou experiencia; chamada/pergunta final em paragrafo separado. Nunca crie um bloco visualmente denso nem espalhe cada frase com espacamento excessivo.\n"
         f"- Nao despeje todas as experiencias quando o interesse ja estiver claro. Mostre primeiro somente a opcao pedida e, se for relevante, o combo diretamente relacionado. Termine com uma unica pergunta objetiva.\n"
         f"- Responda primeiro ao que foi perguntado e solicite somente o proximo conjunto curto de dados pendentes. Textos mais detalhados ficam reservados para cotacao, recapitulacao antes do pagamento e orientacoes indispensaveis.\n"
         f"- Uma pergunta, duvida, contestacao, sugestao ou correcao do cliente sempre vem antes do checklist. Responda diretamente e so depois, se fizer sentido, retome um unico dado pendente. Nunca substitua a resposta pela pergunta de canal de conclusao.\n"
@@ -1399,7 +1418,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-01.19-organized-whatsapp-messages",
+        "build": "2026-10-01.20-smart-whatsapp-spacing",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
