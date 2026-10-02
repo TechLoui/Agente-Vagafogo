@@ -56,7 +56,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-01.18-channel-quote-context";
+const BUILD = "2026-10-02.19-institutional-handoff";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -859,7 +859,7 @@ function withinFollowupWindow(config, timestamp = Date.now()) {
 
 // Envia a resposta do bot simulando "digitando..." e respeitando o atraso configurado.
 // Retorna { ok, error } -- NUNCA assuma que foi entregue so por nao ter lancado excecao.
-async function humanizedSend(remoteJid, text) {
+async function humanizedSend(remoteJid, text, options = {}) {
   const cfg = await getBotConfig();
   if (cfg.replyDelayMs > 0) await sleep(Math.min(cfg.replyDelayMs, 30000));
   if (cfg.typingEnabled && sock) {
@@ -875,7 +875,60 @@ async function humanizedSend(remoteJid, text) {
       await sock.sendPresenceUpdate("paused", remoteJid);
     } catch {}
   }
+  if (options.botOnly === true && await getContactMode(remoteJid) !== "bot") {
+    return { ok: false, error: "BOT_MODE_CHANGED", cancelled: true };
+  }
   return safeSendText(remoteJid, text);
+}
+
+function isExplicitHumanHandoffRequest(value) {
+  const normalized = normalizeReplyFingerprint(value);
+  if (!normalized) return false;
+  if (/\b(nao|nem)\s+(quero|preciso|gostaria)\b.{0,25}\b(atendente|humano|pessoa da equipe)\b/.test(normalized)) {
+    return false;
+  }
+  return /\b(falar|conversar)\s+(com\s+)?(um|uma)?\s*(atendente|humano|pessoa da equipe)\b/.test(normalized)
+    || /\b(quero|gostaria|preciso|prefiro|pode|podem|consigo|tem como)\b.{0,45}\b(atendente|atendimento humano|pessoa da equipe)\b/.test(normalized)
+    || /\b(me\s+)?(transfere|encaminha|passa)\b.{0,35}\b(atendente|equipe|humano)\b/.test(normalized)
+    || /^(atendente|atendimento humano|falar com atendente)$/i.test(normalized);
+}
+
+async function handoffRequestedByCustomer(remoteJid, phone, contactName) {
+  const confirmation = "Claro! Encaminhei seu atendimento para nossa equipe. Assim que alguém estiver disponível, continuará por aqui com as informações que você já enviou.";
+  await setContactMode(remoteJid, "human", {
+    phone,
+    name: contactName,
+    reason: "cliente_solicitou_atendente",
+    updatedBy: "customer",
+  });
+  const sent = await humanizedSend(remoteJid, confirmation);
+  if (sent.ok) {
+    await conv.addMessage(remoteJid, { from: "bot", text: confirmation });
+  } else {
+    await conv.addMessage(remoteJid, {
+      from: "bot",
+      text: `⚠️ Atendimento humano solicitado, mas a confirmação não foi entregue (${sent.error}).`,
+    });
+  }
+  await conv.setStatus(remoteJid, "human", {
+    lastActivityAt: Date.now(),
+    unread: 1,
+    awaitingClientSince: null,
+    inactivityStage: 0,
+    inactivityLastSentAt: null,
+    suspendedAt: null,
+  });
+  if (phone) {
+    await notifyMainBackend("/internal/agente/ferramentas/lead", {
+      sessionId: `whatsapp_${phone}`,
+      telefone: phone,
+      nome: contactName || undefined,
+      etapa: "atendimento_humano",
+      resultado: "atendimento_humano",
+      motivo: "cliente_solicitou_atendente",
+      proximaAcao: "Equipe deve assumir e continuar o atendimento pelo WhatsApp",
+    });
+  }
 }
 
 // Retorna { ok, error, messageId }. Erros (timeout, sessao invalida, desconexao) NAO sao
@@ -1192,6 +1245,19 @@ async function answerWithBackend(remoteJid, currentMessages) {
       return;
     }
 
+    if (await getContactMode(remoteJid) !== "bot") {
+      if (LOG_LIFECYCLE) console.log("[PAUSED] Resposta da IA suprimida apos troca de modo:", { jid: remoteJid });
+      return;
+    }
+
+    // Se o cliente enviou outra mensagem enquanto a IA elaborava esta resposta,
+    // esta resposta ficou desatualizada. O proximo lote recebe o historico inteiro
+    // e responde ao contexto consolidado, evitando duas respostas contraditorias.
+    if (pendingReplies.get(remoteJid)?.texts?.length) {
+      if (LOG_LIFECYCLE) console.log("[STALE] Resposta suprimida; ha novas mensagens do cliente:", { jid: remoteJid });
+      return;
+    }
+
     const media = response?.data?.media;
     if (!media) {
       const compactedReply = compactReplyAgainstRecentBot(reply, storedHistory);
@@ -1225,7 +1291,11 @@ async function answerWithBackend(remoteJid, currentMessages) {
       const imageSent = await safeSendImage(remoteJid, media, "");
       sent = imageSent.ok ? await humanizedSend(remoteJid, reply) : imageSent;
     } else {
-      sent = await humanizedSend(remoteJid, reply);
+      sent = await humanizedSend(remoteJid, reply, { botOnly: true });
+    }
+    if (sent.cancelled === true) {
+      if (LOG_LIFECYCLE) console.log("[PAUSED] Envio automatico cancelado apos troca de modo:", { jid: remoteJid });
+      return;
     }
     if (sent.ok) {
       await conv.addMessage(remoteJid, { from: "bot", text: reply });
@@ -1657,6 +1727,11 @@ async function handleIncomingMessage(msg) {
     sourceId: msgId,
     sourceTimestamp: messageTimestampMs(msg),
   });
+
+  if (podeResponder && isExplicitHumanHandoffRequest(text)) {
+    await handoffRequestedByCustomer(remoteJid, phone, contactName);
+    return;
+  }
 
   if (!podeResponder) {
     if (humano && LOG_LIFECYCLE) console.log("[PAUSED] Conversa em atendimento humano:", remoteJid);
