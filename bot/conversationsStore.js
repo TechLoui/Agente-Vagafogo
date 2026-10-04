@@ -187,7 +187,9 @@ async function addMessage(jid, { from, text, name, incUnread, mediaType, sourceI
     session.suspendedAt = null;
     session.leadClosureReportedAt = null;
   }
-  if (name) session.name = name;
+  // Somente uma mensagem recebida do cliente pode atualizar a identidade da
+  // conversa. Em mensagens fromMe, o pushName e o nome da conta da Fazenda.
+  if (name && from === "client") session.name = name;
   if (incUnread) session.unread = Number(session.unread || 0) + 1;
   await persist(session);
   return message;

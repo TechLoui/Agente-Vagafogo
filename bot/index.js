@@ -56,7 +56,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-02.19-institutional-handoff";
+const BUILD = "2026-10-04.3-contact-name-guard";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -284,7 +284,13 @@ async function setContactMode(jid, mode, extra = {}) {
     saved = await contactControlStore.save(jid, mode, extra);
     contactModes.set(jid, saved);
   }
-  await conv.setStatus(jid, mode, { lastActivityAt: Date.now() });
+  const phone = normalizeRealPhone(extra.phone);
+  const name = normalizeContactName(extra.name);
+  await conv.setStatus(jid, mode, {
+    lastActivityAt: Date.now(),
+    ...(phone ? { phone } : {}),
+    ...(name ? { name } : {}),
+  });
   if (mode !== "bot") {
     const pending = pendingReplies.get(jid);
     if (pending?.timer) clearTimeout(pending.timer);
@@ -407,6 +413,16 @@ function normalizeContactName(value) {
   const name = String(value || "").replace(/\s+/g, " ").trim().slice(0, 120);
   if (name.length < 2 || /^\+?[\d\s().-]+$/.test(name)) return null;
   if (/^(contato|cliente|usuario|usuário|whatsapp|sem nome)$/i.test(name)) return null;
+  const key = name.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const ownName = String(sock?.user?.name || sock?.user?.verifiedName || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+  // O pushName de mensagens fromMe pertence a conta da Fazenda, nao ao
+  // destinatario. Ele nunca pode substituir o nome real de um cliente.
+  if (key === "fazenda vagafogo" || key === "vagafogo" || (ownName && key === ownName)) return null;
   return name;
 }
 
@@ -1611,7 +1627,6 @@ async function handleIncomingMessage(msg) {
       await conv.addMessage(remoteJid, {
         from: "agent",
         text: aText,
-        name: msg.pushName,
       });
     }
     return;
@@ -2159,15 +2174,21 @@ app.get("/api/contacts", requireUserOrService, async (_req, res) => {
   }
   let active = await conv.listConversations();
   if (await reconcileConversationAliases(active)) active = await conv.listConversations();
-  const byJid = new Map(active.map((item) => [item.jid, item]));
+  const byJid = new Map(active.map((item) => [item.jid, {
+    ...item,
+    name: normalizeContactName(item.name),
+  }]));
   for (const [jid, control] of contactModes) {
     const current = byJid.get(jid);
+    const currentName = normalizeContactName(current?.name);
+    const rememberedName = normalizeContactName(knownNames.get(jid));
+    const controlName = normalizeContactName(control.name);
     byJid.set(jid, {
       ...(current || { id: String(jid).replace(/\//g, "__").replace(/:/g, "-"), jid }),
       status: control.mode,
       mode: control.mode,
       phone: current?.phone || knownPhones.get(jid) || control.phone || phoneFromJid(jid) || "",
-      name: current?.name || knownNames.get(jid) || control.name || null,
+      name: currentName || rememberedName || controlName || null,
       blockReason: control.reason || null,
       controlUpdatedAt: control.updatedAt || null,
     });
