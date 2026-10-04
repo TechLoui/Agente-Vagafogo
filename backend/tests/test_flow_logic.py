@@ -12,6 +12,11 @@ class ReservationFlowTests(unittest.TestCase):
         self.assertFalse(main._is_valid_cpf("123"))
         self.assertFalse(main._is_valid_cpf("529982247250"))
 
+    def test_detects_request_for_separate_pix_page(self):
+        self.assertTrue(main._message_requests_separate_pix_page("Pode me mandar um link separado?"))
+        self.assertTrue(main._message_requests_separate_pix_page("Tem como abrir o PIX no site?"))
+        self.assertFalse(main._message_requests_separate_pix_page("Pode gerar o PIX?"))
+
     def test_natural_channel_choice_inside_batched_question(self):
         self.assertEqual(
             main._completion_channel_from_message("Contigo\nAceita cartao?"),
@@ -88,6 +93,13 @@ class ReservationFlowTests(unittest.TestCase):
 
         draft["formaPagamento"] = "PIX"
         self.assertEqual(main._reservation_flow_snapshot(draft, state)["etapa"], "gerar_pagamento")
+
+        draft["reservaId"] = "reserva-1"
+        draft["pagamentoId"] = "pay-1"
+        pending_flow = main._reservation_flow_snapshot(draft, state)
+        self.assertEqual(pending_flow["etapa"], "pagamento_pix_pendente")
+        self.assertIn("obter_link_pix", pending_flow["ferramentasPermitidas"])
+        self.assertNotIn("criar_pix", pending_flow["ferramentasPermitidas"])
 
     def test_invalid_cpf_blocks_summary_and_payment(self):
         state = main.SessionState()

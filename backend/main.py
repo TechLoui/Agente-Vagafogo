@@ -33,7 +33,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-10-04.2-cpf-prevalidation"
+PROMPT_SCHEMA_VERSION = "2026-10-04.3-pix-link-tone"
 TEST_LEAD_PHONE = "5500000000000"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
@@ -310,6 +310,18 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
                     "perguntasPersonalizadas": {"type": "array", "items": {"type": "object"}},
                 },
                 "required": ["tipoOferta", "ofertaId", "data", "horariosPorPacote", "participantesPorTipo", "idadesPorTipo", "confirmouCarteirinhaBariatrica", "nome", "email", "cpf", "temPet", "whatsappMarketingOptIn", "perguntasPersonalizadas"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "obter_link_pix",
+            "description": "Gera uma pagina temporaria oficial da Fazenda Vagafogo para visualizar o mesmo PIX ja criado. Use somente quando o cliente pedir link, pagina separada, site ou forma de abrir o PIX no navegador.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
                 "additionalProperties": False,
             },
         },
@@ -760,6 +772,15 @@ def _is_valid_cpf(value: Any) -> bool:
     return calculate_digit(9, 10) == int(cpf[9]) and calculate_digit(10, 11) == int(cpf[10])
 
 
+def _message_requests_separate_pix_page(message: str) -> bool:
+    normalized = unicodedata.normalize("NFD", str(message or ""))
+    normalized = "".join(char for char in normalized if unicodedata.category(char) != "Mn").casefold()
+    asks_for_link = bool(re.search(r"\b(link|pagina|site|navegador)\b", normalized))
+    mentions_pix = bool(re.search(r"\b(pix|pagamento|qr(?:\s*code)?|cobranca)\b", normalized))
+    asks_separately = bool(re.search(r"\b(separad[oa]|abrir|acessar|manda|envia|passa)\b", normalized))
+    return asks_for_link and (mentions_pix or asks_separately)
+
+
 def _message_requires_completion_choice(message: str, draft: Dict[str, Any]) -> bool:
     if draft.get("canalConclusao") in {"whatsapp", "site"}:
         return False
@@ -961,6 +982,12 @@ def _reservation_flow_snapshot(draft: Dict[str, Any], state: Optional[SessionSta
             "etapa": "escolher_canal",
             "proximaAcao": "Perguntar uma unica vez se prefere concluir pelo WhatsApp ou pelo site.",
             "ferramentasPermitidas": ["listar_experiencias", "atualizar_checklist_reserva", "registrar_lead", "enviar_fotos_galeria"],
+        }
+    if draft.get("formaPagamento") == "PIX" and draft.get("reservaId") and draft.get("pagamentoId"):
+        return {
+            "etapa": "pagamento_pix_pendente",
+            "proximaAcao": "Aguardar a confirmacao automatica. Se o cliente pedir uma pagina separada ou um link, usar obter_link_pix e responder com acolhimento.",
+            "ferramentasPermitidas": ["obter_link_pix", "registrar_lead"],
         }
     if not draft.get("tipoOferta") or not draft.get("ofertaId"):
         return {
@@ -1361,6 +1388,50 @@ def _execute_agent_tool(
                 "orientacao": "Nao crie lead com numero generico ou identificador LID.",
             }
         return _save_lead_snapshot(state, session_id, mode, arguments)
+    if name == "obter_link_pix":
+        session_phone = _session_phone(state, session_id)
+        reservation_id = str(state.reservation_draft.get("reservaId") or "").strip()
+        payment_id = str(state.reservation_draft.get("pagamentoId") or "").strip()
+        if not session_phone or not reservation_id or not payment_id:
+            return {
+                "gerado": False,
+                "motivo": "pix_ainda_nao_criado",
+                "orientacao": "A pagina separada fica disponivel somente depois que o PIX tiver sido criado.",
+            }
+        if mode == "test":
+            url = "https://vagafogo.com.br/reservar"
+            state.forced_reply = (
+                "[SIMULAÇÃO PRIVADA] A página separada do PIX seria enviada aqui. "
+                "Nenhum link real foi criado."
+            )
+            return {"gerado": False, "simulado": True, "url": url}
+        result = _vagafogo_request(
+            "POST",
+            "/internal/agente/ferramentas/link-pix-existente",
+            {
+                "reservaId": reservation_id,
+                "paymentId": payment_id,
+                "telefone": session_phone,
+            },
+        )
+        url = str(result.get("url") or "").strip()
+        if not url.startswith("https://vagafogo.com.br/"):
+            return {
+                "gerado": False,
+                "motivo": "link_oficial_indisponivel",
+                "orientacao": "Nao envie URL de terceiros. Oriente o cliente a usar o QR Code ou o copia e cola ja recebido.",
+            }
+        state.reservation_draft["pixLinkVagafogo"] = url
+        _persist_reservation_draft(state, session_id, mode)
+        state.forced_reply = (
+            "Claro! 🌿\n\n"
+            "Se preferir, você pode abrir o pagamento em uma página separada da Fazenda Vagafogo:\n\n"
+            f"{url}\n\n"
+            "É o mesmo PIX que enviei por aqui. Assim que o pagamento for identificado, "
+            "sua reserva será confirmada automaticamente.\n\n"
+            "Se precisar de ajuda, estou por aqui."
+        )
+        return {**result, "gerado": True}
     if name == "criar_pix":
         previous_summary_fingerprint = _summary_fingerprint(state.reservation_draft)
         merged_arguments = _merge_draft(state.reservation_draft, arguments)
@@ -1443,6 +1514,14 @@ def _execute_agent_tool(
             state.forced_reply = pix_copy_paste
         state.payment_fingerprint = payment_fingerprint
         state.payment_created = True
+        reservation_id = str(result.get("reservaId") or result.get("reservationId") or "").strip()
+        payment_id = str(result.get("pagamentoId") or result.get("paymentId") or charge.get("id") or "").strip()
+        if reservation_id:
+            state.reservation_draft["reservaId"] = reservation_id
+        if payment_id:
+            state.reservation_draft["pagamentoId"] = payment_id
+        if reservation_id or payment_id:
+            _persist_reservation_draft(state, session_id, mode)
         _save_payment_lead(state, session_id, mode, merged_arguments, availability, "PIX", result)
         return result
     return {"error": "ferramenta_desconhecida"}
@@ -1644,6 +1723,7 @@ def build_system_prompt(
         f"- Nunca solicite numero, validade ou CVV do cartao; para cartao, envie somente o link seguro do site.\n"
         f"- Nunca envie URL do Asaas ou de outro provedor. PIX e somente QR Code e copia e cola; cartao usa somente vagafogo.com.br.\n"
         f"- Quando criar PIX, a resposta daquele turno deve conter somente o codigo copia e cola; o gateway envia a imagem do QR separadamente antes do texto.\n"
+        f"- Se o cliente pedir um link, pagina separada, site ou forma de abrir o PIX no navegador depois que ele ja foi criado, use obter_link_pix. Apresente o link com acolhimento, diga apenas que e o mesmo PIX enviado por aqui e que a confirmacao sera automatica; nunca use linguagem tecnica como 'nao cria nova cobranca'.\n"
         f"- Depois de criar um PIX, nunca chame a ferramenta novamente para a mesma reserva e nunca reenvie a cobranca. Aguarde o webhook.\n"
         f"- O pagamento e confirmado automaticamente. Nunca peca comprovante; apos o webhook, o sistema envia o resumo e a confirmacao da reserva. Antes disso, nao diga que a reserva esta garantida.\n"
         f"- Separe consentimento operacional de marketing. Marketing so e true com aceite explicito.\n"
@@ -1699,7 +1779,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-04.2-cpf-prevalidation",
+        "build": "2026-10-04.3-pix-link-tone",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -1947,6 +2027,19 @@ def ask(req: AskRequest) -> AskResponse:
     # Keep only the last N messages.
     if len(state.messages) > MAX_HISTORY_MESSAGES:
         state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
+
+    if (
+        not is_internal_operator
+        and state.reservation_draft.get("formaPagamento") == "PIX"
+        and state.reservation_draft.get("reservaId")
+        and state.reservation_draft.get("pagamentoId")
+        and _message_requests_separate_pix_page(req.pergunta)
+    ):
+        result = _execute_agent_tool("obter_link_pix", {}, state, session_id, req.mode)
+        answer = state.forced_reply or str(result.get("orientacao") or "Não consegui abrir a página separada agora. Você pode usar o QR Code ou o PIX copia e cola que já enviei.")
+        state.forced_reply = None
+        state.messages.append({"role": "assistant", "content": answer})
+        return AskResponse(resposta=answer, session_id=session_id, media=None)
 
     if not is_internal_operator and is_opening_turn and _is_pure_greeting(req.pergunta):
         answer = "🌼 Olá! Boas-vindas à Fazenda Vagafogo. 🌿\n\nComo posso te ajudar?"
