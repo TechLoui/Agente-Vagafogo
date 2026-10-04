@@ -56,7 +56,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-04.3-contact-name-guard";
+const BUILD = "2026-10-04.4-message-batching";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -103,7 +103,7 @@ const AUDIO_NOTICE_COOLDOWN_MS = envNumber("AUDIO_NOTICE_COOLDOWN_MS", 10 * 60 *
 // Janela de agrupamento: o bot espera o cliente terminar de digitar (X ms apos a
 // ULTIMA mensagem) e responde TUDO de uma vez. Sem isso, 3 mensagens seguidas
 // viravam 3 respostas separadas (flood sem sentido).
-const REPLY_DEBOUNCE_MS = envNumber("REPLY_DEBOUNCE_MS", 8000);
+const REPLY_DEBOUNCE_MS = envNumber("REPLY_DEBOUNCE_MS", 12000);
 // Idade maxima para o bot AINDA responder. Toda mensagem e registrada na inbox,
 // mas uma que ficou horas parada na fila do WhatsApp nao deve gerar resposta
 // automatica agora -- responder um lote atrasado de uma vez e pior que o bug.
@@ -805,7 +805,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Config do bot (tempo de resposta / digitacao), lida do Firestore com cache de 60s.
 const CONFIG_DEFAULTS = {
   typingEnabled: true,
-  replyDelayMs: 0,       // atraso fixo antes de comecar a responder
+  // Janela de silencio depois da ULTIMA mensagem recebida. Cada nova mensagem
+  // reinicia a contagem para que o cliente possa concluir o raciocinio.
+  replyDelayMs: 12000,
   typingMsPerChar: 45,   // velocidade da "digitacao"
   typingMinMs: 1500,
   typingMaxMs: 9000,
@@ -826,7 +828,7 @@ async function getBotConfig() {
       const d = (snap.exists && snap.data()) || {};
       _cfg = {
         typingEnabled: d.typingEnabled !== undefined ? !!d.typingEnabled : CONFIG_DEFAULTS.typingEnabled,
-        replyDelayMs: Number.isFinite(d.replyDelayMs) ? d.replyDelayMs : CONFIG_DEFAULTS.replyDelayMs,
+        replyDelayMs: Number.isFinite(d.replyDelayMs) && d.replyDelayMs > 0 ? d.replyDelayMs : CONFIG_DEFAULTS.replyDelayMs,
         typingMsPerChar: Number.isFinite(d.typingMsPerChar) ? d.typingMsPerChar : CONFIG_DEFAULTS.typingMsPerChar,
         typingMinMs: Number.isFinite(d.typingMinMs) ? d.typingMinMs : CONFIG_DEFAULTS.typingMinMs,
         typingMaxMs: Number.isFinite(d.typingMaxMs) ? d.typingMaxMs : CONFIG_DEFAULTS.typingMaxMs,
@@ -873,11 +875,21 @@ function withinFollowupWindow(config, timestamp = Date.now()) {
   return start < end ? current >= start && current < end : current >= start || current < end;
 }
 
-// Envia a resposta do bot simulando "digitando..." e respeitando o atraso configurado.
+function queuedClientMessages(remoteJid) {
+  return Boolean(pendingReplies.get(remoteJid)?.texts?.length);
+}
+
+// Envia a resposta do bot simulando "digitando...". A janela configurada para
+// agrupar mensagens e aplicada ANTES da consulta a IA, em scheduleFlush.
 // Retorna { ok, error } -- NUNCA assuma que foi entregue so por nao ter lancado excecao.
 async function humanizedSend(remoteJid, text, options = {}) {
   const cfg = await getBotConfig();
-  if (cfg.replyDelayMs > 0) await sleep(Math.min(cfg.replyDelayMs, 30000));
+  if (options.botOnly === true && await getContactMode(remoteJid) !== "bot") {
+    return { ok: false, error: "BOT_MODE_CHANGED", cancelled: true };
+  }
+  if (options.cancelIfPending === true && queuedClientMessages(remoteJid)) {
+    return { ok: false, error: "NEW_CLIENT_MESSAGES_PENDING", cancelled: true, stale: true };
+  }
   if (cfg.typingEnabled && sock) {
     try {
       await sock.sendPresenceUpdate("composing", remoteJid);
@@ -890,6 +902,12 @@ async function humanizedSend(remoteJid, text, options = {}) {
     try {
       await sock.sendPresenceUpdate("paused", remoteJid);
     } catch {}
+  }
+  // O cliente pode ter complementado a pergunta enquanto o bot simulava a
+  // digitacao. Nesse caso a resposta pronta ja esta desatualizada e o novo lote
+  // deve ser interpretado junto, sem o bot falar por cima do cliente.
+  if (options.cancelIfPending === true && queuedClientMessages(remoteJid)) {
+    return { ok: false, error: "NEW_CLIENT_MESSAGES_PENDING", cancelled: true, stale: true };
   }
   if (options.botOnly === true && await getContactMode(remoteJid) !== "bot") {
     return { ok: false, error: "BOT_MODE_CHANGED", cancelled: true };
@@ -1201,10 +1219,13 @@ async function isRecentExactBotReply(remoteJid, reply) {
 // no painel -- o cliente recebia o aviso generico, mas ninguem na equipe sabia.
 async function notifyReplyFailure(remoteJid, reason, fallbackText) {
   console.error("[BOT] Falha ao responder:", reason);
-  // Usa humanizedSend (nao safeSendText direto): respeita o mesmo atraso e
-  // simulacao de digitacao configurados no painel para QUALQUER mensagem do
-  // bot, em vez do aviso de erro sair na hora, fora do ritmo configurado.
-  const sent = await humanizedSend(remoteJid, fallbackText);
+  // Usa humanizedSend (nao safeSendText direto): respeita a simulacao de
+  // digitacao e nao envia um aviso obsoleto se o cliente complementou a fala.
+  const sent = await humanizedSend(remoteJid, fallbackText, { botOnly: true, cancelIfPending: true });
+  if (sent.cancelled === true) {
+    if (LOG_LIFECYCLE) console.log("[STALE] Aviso de falha suprimido; conversa mudou:", { jid: remoteJid, reason: sent.error });
+    return;
+  }
   const sendNote = sent.ok ? "" : ` | aviso tambem falhou ao enviar: ${sent.error}`;
   await conv.addMessage(remoteJid, {
     from: "bot",
@@ -1269,7 +1290,7 @@ async function answerWithBackend(remoteJid, currentMessages) {
     // Se o cliente enviou outra mensagem enquanto a IA elaborava esta resposta,
     // esta resposta ficou desatualizada. O proximo lote recebe o historico inteiro
     // e responde ao contexto consolidado, evitando duas respostas contraditorias.
-    if (pendingReplies.get(remoteJid)?.texts?.length) {
+    if (queuedClientMessages(remoteJid)) {
       if (LOG_LIFECYCLE) console.log("[STALE] Resposta suprimida; ha novas mensagens do cliente:", { jid: remoteJid });
       return;
     }
@@ -1293,6 +1314,10 @@ async function answerWithBackend(remoteJid, currentMessages) {
     if (media?.type === "gallery" && Array.isArray(media?.items) && media.items.length) {
       sent = { ok: true, error: null };
       for (const item of media.items.slice(0, 3)) {
+        if (queuedClientMessages(remoteJid)) {
+          sent = { ok: false, error: "NEW_CLIENT_MESSAGES_PENDING", cancelled: true, stale: true };
+          break;
+        }
         const caption = String(item?.legenda || item?.titulo || "").trim().slice(0, 500);
         const imageSent = await safeSendImage(remoteJid, item, caption);
         if (!imageSent.ok) {
@@ -1300,17 +1325,22 @@ async function answerWithBackend(remoteJid, currentMessages) {
           break;
         }
       }
-      if (sent.ok && reply) sent = await humanizedSend(remoteJid, reply);
+      if (sent.ok && reply) sent = await humanizedSend(remoteJid, reply, { botOnly: true, cancelIfPending: true });
     } else if (media?.type === "image" && media?.dataUrl) {
       // PIX: primeiro a imagem limpa do QR Code; depois, em outra mensagem,
       // somente o texto/copia e cola. Nao mistura orientacoes na legenda.
-      const imageSent = await safeSendImage(remoteJid, media, "");
-      sent = imageSent.ok ? await humanizedSend(remoteJid, reply) : imageSent;
+      const imageSent = queuedClientMessages(remoteJid)
+        ? { ok: false, error: "NEW_CLIENT_MESSAGES_PENDING", cancelled: true, stale: true }
+        : await safeSendImage(remoteJid, media, "");
+      sent = imageSent.ok
+        ? await humanizedSend(remoteJid, reply, { botOnly: true, cancelIfPending: true })
+        : imageSent;
     } else {
-      sent = await humanizedSend(remoteJid, reply, { botOnly: true });
+      sent = await humanizedSend(remoteJid, reply, { botOnly: true, cancelIfPending: true });
     }
     if (sent.cancelled === true) {
-      if (LOG_LIFECYCLE) console.log("[PAUSED] Envio automatico cancelado apos troca de modo:", { jid: remoteJid });
+      const event = sent.stale ? "[STALE] Envio automatico cancelado; cliente complementou a mensagem:" : "[PAUSED] Envio automatico cancelado apos troca de modo:";
+      if (LOG_LIFECYCLE) console.log(event, { jid: remoteJid, reason: sent.error });
       return;
     }
     if (sent.ok) {
@@ -1348,36 +1378,56 @@ async function answerWithBackend(remoteJid, currentMessages) {
 
 // Fila de mensagens por contato aguardando resposta. Cada mensagem nova reinicia
 // o timer; quando o cliente para de mandar, o lote inteiro vira UMA pergunta.
-const pendingReplies = new Map(); // jid -> { texts: [], timer, processing }
+const pendingReplies = new Map(); // jid -> { texts: [], timer, processing, scheduleVersion }
 const BACKEND_HISTORY_MESSAGES = Math.max(
   10,
   Math.min(80, Number(process.env.BACKEND_HISTORY_MESSAGES || 50))
 );
 
+async function configuredReplyWindowMs() {
+  try {
+    const cfg = await getBotConfig();
+    const configured = Number(cfg.replyDelayMs);
+    const value = Number.isFinite(configured) && configured > 0 ? configured : REPLY_DEBOUNCE_MS;
+    return Math.min(60000, Math.max(1000, value));
+  } catch {
+    return Math.min(60000, Math.max(1000, REPLY_DEBOUNCE_MS));
+  }
+}
+
 function scheduleFlush(jid, p) {
   if (p.timer) clearTimeout(p.timer);
-  p.timer = setTimeout(() => {
-    p.timer = null;
-    void flushPendingReplies(jid);
-  }, REPLY_DEBOUNCE_MS);
+  p.timer = null;
+  const version = Number(p.scheduleVersion || 0) + 1;
+  p.scheduleVersion = version;
+  void configuredReplyWindowMs().then((delayMs) => {
+    // Uma mensagem mais nova, a troca de contato ou o inicio de um processamento
+    // invalida este agendamento assincrono.
+    if (pendingReplies.get(jid) !== p || p.scheduleVersion !== version || p.processing || !p.texts.length) return;
+    p.timer = setTimeout(() => {
+      p.timer = null;
+      void flushPendingReplies(jid);
+    }, delayMs);
+    if (LOG_LIFECYCLE) {
+      console.log("[QUEUE] Janela de mensagens reiniciada:", { from: jid, aguardando: `${delayMs}ms`, total: p.texts.length });
+    }
+  });
 }
 
 function queueForReply(jid, message) {
   let p = pendingReplies.get(jid);
   if (!p) {
-    p = { texts: [], timer: null, processing: false };
+    p = { texts: [], timer: null, processing: false, scheduleVersion: 0 };
     pendingReplies.set(jid, p);
   }
   p.texts.push(message);
   scheduleFlush(jid, p);
-  if (LOG_LIFECYCLE) {
-    console.log("[QUEUE] Mensagem enfileirada:", { from: jid, aguardando: `${REPLY_DEBOUNCE_MS}ms`, total: p.texts.length });
-  }
 }
 
 async function flushPendingReplies(jid) {
   const p = pendingReplies.get(jid);
   if (!p || p.processing || !p.texts.length) return;
+  p.scheduleVersion = Number(p.scheduleVersion || 0) + 1;
   p.processing = true;
   const texts = p.texts.splice(0);
   if (LOG_LIFECYCLE) console.log("[QUEUE] Processando lote:", { from: jid, mensagens: texts.length });
@@ -1697,7 +1747,7 @@ async function handleIncomingMessage(msg) {
         const c = getContact(remoteJid);
         if (Date.now() - (c.lastAudioNoticeAt || 0) >= AUDIO_NOTICE_COOLDOWN_MS) {
           c.lastAudioNoticeAt = Date.now();
-          const noticeSent = await humanizedSend(remoteJid, AUDIO_NOTICE_TEXT);
+          const noticeSent = await humanizedSend(remoteJid, AUDIO_NOTICE_TEXT, { botOnly: true, cancelIfPending: true });
           if (noticeSent.ok) {
             await conv.addMessage(remoteJid, { from: "bot", text: AUDIO_NOTICE_TEXT });
             await conv.setStatus(remoteJid, "bot", {

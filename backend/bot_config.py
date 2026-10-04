@@ -12,7 +12,8 @@ DOC = (os.getenv("CONFIG_DOC", "config") or "config").strip() or "config"
 
 DEFAULTS: Dict[str, Any] = {
     "typingEnabled": True,
-    "replyDelayMs": 0,
+    # Janela de silencio apos a ultima mensagem; cada nova mensagem reinicia-a.
+    "replyDelayMs": 12000,
     "typingMsPerChar": 45,
     "typingMinMs": 1500,
     "typingMaxMs": 9000,
@@ -40,6 +41,14 @@ def get_config() -> Dict[str, Any]:
             d = snap.to_dict() or {}
             for k in DEFAULTS:
                 if k in d and d[k] is not None:
+                    # Configuracoes antigas usavam zero como atraso posterior a
+                    # inferencia. Agora zero significa usar a janela segura padrao.
+                    if k == "replyDelayMs":
+                        try:
+                            if int(d[k]) <= 0:
+                                continue
+                        except (TypeError, ValueError):
+                            continue
                     cfg[k] = d[k]
     except Exception as e:
         print(f"[config] get failed: {e}")

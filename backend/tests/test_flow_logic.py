@@ -23,6 +23,17 @@ class ReservationFlowTests(unittest.TestCase):
             "whatsapp",
         )
 
+    def test_batched_greeting_with_question_is_not_reduced_to_greeting_only(self):
+        self.assertTrue(main._is_pure_greeting("Bom dia"))
+        self.assertFalse(main._is_pure_greeting("Bom dia\nVocês estão abertos hoje?"))
+
+    def test_opening_prompt_introduces_jatoba_and_consolidates_the_batch(self):
+        prompt = main.build_system_prompt("Prompt base", is_opening_turn=True)
+        self.assertIn("primeira resposta visivel desta conversa: sim", prompt)
+        self.assertIn("Jatoba, atendente da Fazenda Vagafogo", prompt)
+        self.assertIn("varias mensagens consecutivas", prompt)
+        self.assertIn("responda cada pergunta distinta uma unica vez", prompt)
+
     def test_channel_choice_survives_a_follow_up_question_in_same_batch(self):
         self.assertEqual(
             main._completion_channel_from_message(

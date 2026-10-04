@@ -24,7 +24,7 @@ function Campo({
 
 export default function Configuracoes() {
   const [typingEnabled, setTypingEnabled] = useState(true);
-  const [replyDelaySec, setReplyDelaySec] = useState(0);
+  const [replyDelaySec, setReplyDelaySec] = useState(12);
   const [typingMinSec, setTypingMinSec] = useState(1.5);
   const [typingMaxSec, setTypingMaxSec] = useState(9);
   const [msPerChar, setMsPerChar] = useState(45);
@@ -36,7 +36,7 @@ export default function Configuracoes() {
       .then((r) => r.json())
       .then((c) => {
         setTypingEnabled(c.typingEnabled !== false);
-        setReplyDelaySec((c.replyDelayMs || 0) / 1000);
+        setReplyDelaySec((c.replyDelayMs || 12000) / 1000);
         setTypingMinSec((c.typingMinMs ?? 1500) / 1000);
         setTypingMaxSec((c.typingMaxMs ?? 9000) / 1000);
         setMsPerChar(c.typingMsPerChar ?? 45);
@@ -73,7 +73,7 @@ export default function Configuracoes() {
       <div className="mb-6">
         <h2 className="text-xl font-bold text-neutral-900">Tempo de resposta do bot</h2>
         <p className="text-neutral-500 text-sm mt-1">
-          Deixe as respostas mais naturais com um atraso e o efeito de "digitando…".
+          Agrupe mensagens consecutivas e deixe as respostas mais naturais com o efeito de "digitando…".
         </p>
       </div>
 
@@ -91,10 +91,11 @@ export default function Configuracoes() {
         </label>
 
         <Campo
-          label="Atraso antes de responder (segundos)"
-          hint="Pausa fixa entre a mensagem do cliente e o início da resposta."
+          label="Tempo para agrupar mensagens (segundos)"
+          hint="A contagem reinicia a cada nova mensagem. Padrão recomendado: 12 segundos."
           value={replyDelaySec}
           onChange={setReplyDelaySec}
+          min={1}
         />
 
         <div className="grid grid-cols-2 gap-4">
