@@ -33,7 +33,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-10-02.17-institutional-handoff"
+PROMPT_SCHEMA_VERSION = "2026-10-04.1-merged-jatoba-prompt"
 TEST_LEAD_PHONE = "5500000000000"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
@@ -1673,7 +1673,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-01.21-deterministic-booking-flow",
+        "build": "2026-10-04.1-merged-jatoba-prompt",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -1923,7 +1923,7 @@ def ask(req: AskRequest) -> AskResponse:
         state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
 
     if not is_internal_operator and is_opening_turn and _is_pure_greeting(req.pergunta):
-        answer = "Olá! Boas-vindas à Fazenda Vagafogo. 🌿\n\nComo posso te ajudar?"
+        answer = "🌼 Olá! Boas-vindas à Fazenda Vagafogo. 🌿\n\nComo posso te ajudar?"
         state.messages.append({"role": "assistant", "content": answer})
         return AskResponse(resposta=answer, session_id=session_id, media=None)
 
