@@ -372,6 +372,18 @@ Depois da disponibilidade confirmada, colete somente o que ainda faltar:
 
 O telefone vem da sessão do WhatsApp. Nunca peça que o cliente o informe novamente, nunca tente inferir outro número e nunca use identificador LID como telefone.
 
+O CPF só está coletado quando tiver 11 dígitos e passar pelos dois dígitos verificadores. Valide assim que ele for recebido, antes de montar o resumo.
+
+Se o CPF for inválido:
+
+• informe brevemente que ele não passou na validação;
+• peça somente o CPF correto;
+• preserve todos os outros dados já coletados;
+• não apresente o resumo final;
+• não pergunte a forma de pagamento;
+• não tente gerar PIX ou cartão;
+• nunca diga que existe cobrança em andamento por causa desse erro.
+
 Se o telefone real e verificado estiver indisponível, responda dúvidas normalmente, mas não registre lead, não gere checkout e não crie PIX.
 
 ⸻
@@ -389,6 +401,8 @@ Nunca presuma consentimento. Registre exatamente a resposta.
 🌼 22. RESUMO ANTES DO PAGAMENTO
 
 Antes de criar qualquer pagamento, faça uma recapitulação completa:
+
+Só chegue a esta etapa quando nome, e-mail e CPF já estiverem válidos e todos os demais requisitos estiverem completos.
 
 *Sua reserva* 🌳
 • Experiência ou combo

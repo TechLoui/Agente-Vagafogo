@@ -33,7 +33,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-10-04.1-merged-jatoba-prompt"
+PROMPT_SCHEMA_VERSION = "2026-10-04.2-cpf-prevalidation"
 TEST_LEAD_PHONE = "5500000000000"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
@@ -743,6 +743,23 @@ def _message_is_direct_question(message: str) -> bool:
     ))
 
 
+def _cpf_digits(value: Any) -> str:
+    return re.sub(r"\D", "", str(value or ""))
+
+
+def _is_valid_cpf(value: Any) -> bool:
+    cpf = _cpf_digits(value)
+    if len(cpf) != 11 or len(set(cpf)) == 1:
+        return False
+
+    def calculate_digit(length: int, initial_weight: int) -> int:
+        total = sum(int(cpf[index]) * (initial_weight - index) for index in range(length))
+        digit = (total * 10) % 11
+        return 0 if digit == 10 else digit
+
+    return calculate_digit(9, 10) == int(cpf[9]) and calculate_digit(10, 11) == int(cpf[10])
+
+
 def _message_requires_completion_choice(message: str, draft: Dict[str, Any]) -> bool:
     if draft.get("canalConclusao") in {"whatsapp", "site"}:
         return False
@@ -876,7 +893,7 @@ def _draft_checklist(draft: Dict[str, Any]) -> Dict[str, Any]:
         ("participantes por categoria", bool(draft.get("participantesPorTipo"))),
         ("nome", bool(draft.get("nome"))),
         ("e-mail", bool(draft.get("email"))),
-        ("CPF", bool(draft.get("cpf"))),
+        ("CPF valido", _is_valid_cpf(draft.get("cpf"))),
         ("presenca de pet", isinstance(draft.get("temPet"), bool)),
         ("forma de pagamento", bool(draft.get("formaPagamento"))),
         ("consentimento de marketing", isinstance(draft.get("whatsappMarketingOptIn"), bool)),
@@ -995,16 +1012,22 @@ def _reservation_flow_snapshot(draft: Dict[str, Any], state: Optional[SessionSta
     personal_fields = (
         ("nome", bool(draft.get("nome"))),
         ("e-mail", bool(draft.get("email"))),
-        ("CPF", bool(draft.get("cpf"))),
+        ("CPF valido", _is_valid_cpf(draft.get("cpf"))),
         ("presenca de pet", isinstance(draft.get("temPet"), bool)),
         ("consentimento de marketing", isinstance(draft.get("whatsappMarketingOptIn"), bool)),
     )
     missing_personal = [label for label, present in personal_fields if not present]
     if missing_personal:
+        invalid_fields = ["CPF"] if bool(draft.get("cpf")) and not _is_valid_cpf(draft.get("cpf")) else []
         return {
-            "etapa": "coletar_dados_cliente",
-            "proximaAcao": f"Coletar somente: {', '.join(missing_personal)}.",
+            "etapa": "corrigir_dados_cliente" if invalid_fields else "coletar_dados_cliente",
+            "proximaAcao": (
+                "Informar brevemente que o CPF nao passou na validacao dos digitos verificadores e solicitar somente o CPF correto. Nao apresentar resumo, nao perguntar forma de pagamento e nao sugerir que ja existe uma cobranca."
+                if invalid_fields
+                else f"Coletar somente: {', '.join(missing_personal)}."
+            ),
             "camposPendentes": missing_personal,
+            "camposInvalidos": invalid_fields,
             "ferramentasPermitidas": ["atualizar_checklist_reserva", "registrar_lead"],
         }
     if draft.get("confirmouResumo") is not True:
@@ -1233,6 +1256,8 @@ def _execute_agent_tool(
         summary_confirmation_requested = arguments.get("confirmouResumo") is True
         safe_arguments = dict(arguments)
         safe_arguments.pop("confirmouResumo", None)
+        if "cpf" in safe_arguments:
+            safe_arguments["cpf"] = _cpf_digits(safe_arguments.get("cpf"))
         state.reservation_draft = _merge_draft(state.reservation_draft, safe_arguments)
         if _availability_fingerprint(state.reservation_draft) != previous_fingerprint:
             state.availability_fingerprint = ""
@@ -1599,6 +1624,7 @@ def build_system_prompt(
         f"- Responda primeiro ao que foi perguntado e solicite somente o proximo conjunto curto de dados pendentes. Textos mais detalhados ficam reservados para cotacao, recapitulacao antes do pagamento e orientacoes indispensaveis.\n"
         f"- Uma pergunta, duvida, contestacao, sugestao ou correcao do cliente sempre vem antes do checklist. Responda diretamente e so depois, se fizer sentido, retome um unico dado pendente. Nunca substitua a resposta pela pergunta de canal de conclusao.\n"
         f"- Se o telefone verificado estiver indisponivel, responda duvidas normalmente, mas nao registre lead, nao gere link de checkout e nao crie PIX. Nunca use identificador LID como telefone.\n"
+        f"- CPF so conta como coletado quando tiver 11 digitos e passar pelos dois digitos verificadores. Se for invalido, solicite somente a correcao; nao apresente o resumo, nao pergunte a forma de pagamento, nao chame ferramenta de pagamento e nunca diga que ja existe cobranca em andamento por causa desse erro.\n"
         f"- Voce pode concluir reservas usando as ferramentas conectadas ao sistema oficial.\n"
         f"- O catalogo inclui experiencias individuais e combos. Consulte-o antes de oferecer opcoes e nunca omita um combo ativo aplicavel.\n"
         f"- Nunca invente preco, horario ou vaga: consulte as ferramentas.\n"
@@ -1673,7 +1699,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-04.1-merged-jatoba-prompt",
+        "build": "2026-10-04.2-cpf-prevalidation",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),

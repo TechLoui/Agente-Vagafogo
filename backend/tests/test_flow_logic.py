@@ -4,6 +4,14 @@ import main
 
 
 class ReservationFlowTests(unittest.TestCase):
+    def test_cpf_must_pass_both_check_digits(self):
+        self.assertTrue(main._is_valid_cpf("529.982.247-25"))
+        self.assertFalse(main._is_valid_cpf("970.560.661-15"))
+        self.assertFalse(main._is_valid_cpf("979.560.661-16"))
+        self.assertFalse(main._is_valid_cpf("111.111.111-11"))
+        self.assertFalse(main._is_valid_cpf("123"))
+        self.assertFalse(main._is_valid_cpf("529982247250"))
+
     def test_natural_channel_choice_inside_batched_question(self):
         self.assertEqual(
             main._completion_channel_from_message("Contigo\nAceita cartao?"),
@@ -68,7 +76,7 @@ class ReservationFlowTests(unittest.TestCase):
         draft.update({
             "nome": "Cliente Teste",
             "email": "cliente@example.com",
-            "cpf": "12345678901",
+            "cpf": "52998224725",
             "temPet": False,
             "whatsappMarketingOptIn": False,
         })
@@ -80,6 +88,36 @@ class ReservationFlowTests(unittest.TestCase):
 
         draft["formaPagamento"] = "PIX"
         self.assertEqual(main._reservation_flow_snapshot(draft, state)["etapa"], "gerar_pagamento")
+
+    def test_invalid_cpf_blocks_summary_and_payment(self):
+        state = main.SessionState()
+        state.current_user_message = "97056066115"
+        draft = {
+            "canalConclusao": "whatsapp",
+            "tipoOferta": "pacote",
+            "ofertaId": "brunch",
+            "data": "2026-10-05",
+            "horario": "13:00",
+            "participantesPorTipo": {"adulto": 3, "crianca": 1},
+            "nome": "Graziela Rodrigues",
+            "email": "graziela@example.com",
+            "cpf": "97056066115",
+            "temPet": False,
+            "whatsappMarketingOptIn": False,
+            "confirmouResumo": True,
+            "formaPagamento": "PIX",
+        }
+        state.availability_fingerprint = main._availability_fingerprint(draft)
+        state.availability_result = {
+            "disponivel": True,
+            "prontoParaPagamento": True,
+            "requisitosPendentes": [],
+        }
+
+        flow = main._reservation_flow_snapshot(draft, state)
+        self.assertEqual(flow["etapa"], "corrigir_dados_cliente")
+        self.assertEqual(flow["camposInvalidos"], ["CPF"])
+        self.assertNotIn("criar_pix", flow["ferramentasPermitidas"])
 
     def test_booking_change_invalidates_availability_identity(self):
         base = {
