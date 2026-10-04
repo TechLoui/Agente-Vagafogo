@@ -27,6 +27,16 @@ class ReservationFlowTests(unittest.TestCase):
         self.assertTrue(main._is_pure_greeting("Bom dia"))
         self.assertFalse(main._is_pure_greeting("Bom dia\nVocês estão abertos hoje?"))
 
+    def test_customer_defers_decision_without_scheduling_another_follow_up(self):
+        self.assertTrue(
+            main._is_customer_deferring_decision(
+                "Vou decidir e se for eu compro o ingresso ai"
+            )
+        )
+        self.assertTrue(main._is_customer_deferring_decision("Depois eu volto e falo com voces"))
+        self.assertFalse(main._is_customer_deferring_decision("Vou decidir agora pelo WhatsApp"))
+        self.assertFalse(main._is_customer_deferring_decision("Se eu for hoje, ainda tem vaga?"))
+
     def test_opening_prompt_introduces_jatoba_and_consolidates_the_batch(self):
         prompt = main.build_system_prompt("Prompt base", is_opening_turn=True)
         self.assertIn("primeira resposta visivel desta conversa: sim", prompt)

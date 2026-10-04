@@ -33,7 +33,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-10-04.3-pix-link-tone"
+PROMPT_SCHEMA_VERSION = "2026-10-04.4-client-deferment"
 TEST_LEAD_PHONE = "5500000000000"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
@@ -695,6 +695,24 @@ def _is_terminal_customer_acknowledgement(message: str) -> bool:
     return any(word in acknowledgement_terms for word in words) or (
         "ate" in words and any(word in farewell_terms for word in words)
     )
+
+
+def _is_customer_deferring_decision(message: str) -> bool:
+    """Recognize when the customer explicitly chooses to decide or return later."""
+    raw = str(message or "")
+    normalized = _normalized_customer_message(raw)
+    if not normalized or "?" in raw:
+        return False
+    patterns = (
+        r"\b(vou|vamos) (decidir|pensar|avaliar|ver|conversar|alinhar)( depois| primeiro| com\b| e\b|$)",
+        r"\bdepois (eu )?(volto|retorno|decido|vejo|confirmo|chamo|falo)\b",
+        r"\b(se|caso) (eu |a gente )?for\b",
+        r"\bqualquer coisa (eu )?(chamo|aviso|retorno|falo)\b",
+        r"\b(entro|entrarei) em contato\b",
+        r"\bnao (vou|quero|consigo) (reservar|fechar|decidir) (agora|hoje)\b",
+        r"\b(deixa|deixamos|vou deixar) para (depois|outro dia)\b",
+    )
+    return any(re.search(pattern, normalized) for pattern in patterns)
 
 
 def _lead_can_close_after_acknowledgement(state: SessionState) -> bool:
@@ -1734,6 +1752,7 @@ def build_system_prompt(
         f"- Assim que houver o primeiro sinal comercial, chame registrar_lead. O mesmo lead fica visivel no CRM e deve ser atualizado com os novos dados ao longo de todo o atendimento.\n"
         f"- Antes de cada resposta final em que houver novos dados comerciais, atualize esse mesmo lead considerando todo o atendimento. Ele e unico por telefone; nunca tente criar varios leads durante a conversa.\n"
         f"- Quando uma duvida estiver resolvida e o cliente responder apenas com agradecimento, confirmacao curta ou despedida, encerre imediatamente como atendimento_concluido/duvida_resolvida. Nao aguarde duas horas nesse caso.\n"
+        f"- Se o cliente disser que vai decidir, pensar, alinhar com outras pessoas, retornar depois ou chamar se resolver ir, responda brevemente e sem nova pergunta. Encerre o ciclo atual sem reserva e nao solicite retomada automatica; preserve o contexto para quando ele voltar por iniciativa propria.\n"
         f"- Nao encerre por agradecimento se houver dados obrigatorios, confirmacao ou pagamento pendente. Esses casos continuam em acompanhamento. Sem resposta, o gateway faz duas retomadas educadas dentro da janela permitida e so depois suspende; pagamento confirmado fecha automaticamente pelo webhook.\n"
         f"- Saudacoes, recados, fornecedores, curriculos, avisos e assuntos sem relacao com reserva ou duvidas das experiencias nao sao leads; nao chame registrar_lead nesses casos.\n"
         f"- Para etapa e resultado do lead, use apenas os valores enumerados pela ferramenta; nunca invente tags ou sinonimos.\n"
@@ -1782,7 +1801,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-04.4-opening-message-batching",
+        "build": "2026-10-04.6-client-deferment",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -2084,19 +2103,27 @@ def ask(req: AskRequest) -> AskResponse:
     # Uma despedida inequivoca apos uma duvida resolvida fecha o acompanhamento
     # sem apagar o historico temporario. Fluxos de reserva ou pagamento ainda
     # pendentes permanecem abertos e continuam sujeitos a retomada/inatividade.
+    customer_deferred = _is_customer_deferring_decision(req.pergunta)
     if (
         not is_internal_operator
-        and _is_terminal_customer_acknowledgement(req.pergunta)
+        and (_is_terminal_customer_acknowledgement(req.pergunta) or customer_deferred)
         and _lead_can_close_after_acknowledgement(state)
     ):
         try:
-            result = _save_lead_snapshot(state, session_id, req.mode, {
+            closure = {
+                "etapa": "encerrado_sem_reserva",
+                "resultado": "nao_convertido",
+                "motivo": "cliente_adiou_decisao",
+                "proximaAcao": "Aguardar nova iniciativa do cliente; nao realizar retomada automatica",
+                "resumo": "Cliente informou que vai decidir e retornar se desejar prosseguir.",
+            } if customer_deferred else {
                 "etapa": "atendimento_concluido",
                 "resultado": "duvida_resolvida",
                 "motivo": "duvida_resolvida_pelo_bot",
                 "proximaAcao": "Nenhuma acao pendente",
                 "resumo": "Duvida atendida e atendimento encerrado apos confirmacao do cliente.",
-            })
+            }
+            result = _save_lead_snapshot(state, session_id, req.mode, closure)
             if result.get("registrado") is True:
                 # Uma nova mensagem comercial reabre o mesmo lead por telefone,
                 # sem perder o historico temporario usado para dar continuidade.

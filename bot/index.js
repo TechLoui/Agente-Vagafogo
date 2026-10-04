@@ -20,6 +20,7 @@ const { firebaseEnabled, useFirestoreAuthState, initFirebase } = require("./fire
 const conv = require("./conversationsStore");
 const outboundIdempotency = require("./outboundIdempotencyStore");
 const contactControlStore = require("./contactControlStore");
+const { isCustomerDeferringDecision, shouldAwaitClient } = require("./conversationLifecycle");
 
 require("dotenv").config();
 
@@ -57,7 +58,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-04.5-outbound-idempotency";
+const BUILD = "2026-10-04.6-client-deferment";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -1141,12 +1142,6 @@ function compactReplyAgainstRecentBot(reply, history) {
   return kept.join("\n\n").trim();
 }
 
-function shouldAwaitClient(reply) {
-  const normalized = normalizeReplyFingerprint(reply);
-  return /\?|\b(quer|prefere|pode me|me diga|me conte|me informe|responda|para prosseguir|se quiser)\b/i.test(String(reply || ""))
-    || /\b(aguardo|fico no aguardo|continuar|prosseguir)\b/.test(normalized);
-}
-
 function isTerminalCustomerAcknowledgement(value) {
   const normalized = normalizeReplyFingerprint(value);
   if (!normalized || String(value || "").includes("?")) return false;
@@ -1176,11 +1171,16 @@ function hasCommercialConversationContext(messages) {
 }
 
 async function reportResolvedConversation(remoteJid, customerText, botReply, history = [], phoneOverride = "") {
-  if (!isTerminalCustomerAcknowledgement(customerText) || shouldAwaitClient(botReply)) return false;
+  const deferred = isCustomerDeferringDecision(customerText);
+  if (!isTerminalCustomerAcknowledgement(customerText) && !deferred) return false;
+  if (!deferred && shouldAwaitClient(botReply)) return false;
   if (!hasCommercialConversationContext(history)) return false;
   const phone = String(phoneOverride || realPhone(remoteJid) || "").replace(/\D/g, "");
   if (!phone) return false;
-  return notifyMainBackend("/internal/agente/eventos/atendimento-resolvido", { telefone: phone });
+  return notifyMainBackend("/internal/agente/eventos/atendimento-resolvido", {
+    telefone: phone,
+    motivo: deferred ? "cliente_adiou_decisao" : "duvida_resolvida",
+  });
 }
 
 async function reportInactivityStage(remoteJid, phoneOverride, stage) {
@@ -1225,8 +1225,9 @@ async function reconcileResolvedConversationsFromHistory() {
       const clientMessage = messages[clientIndex];
       const customerText = clientMessage.text;
       const history = messages.slice(0, clientIndex + 1);
-      const eligible = isTerminalCustomerAcknowledgement(customerText)
-        && !shouldAwaitClient(last.text)
+      const deferred = isCustomerDeferringDecision(customerText);
+      const eligible = (isTerminalCustomerAcknowledgement(customerText) || deferred)
+        && (deferred || !shouldAwaitClient(last.text))
         && hasCommercialConversationContext(history);
       const reported = await reportResolvedConversation(
         item.jid,
@@ -1235,6 +1236,17 @@ async function reconcileResolvedConversationsFromHistory() {
         history,
         item.phone,
       );
+      if (deferred) {
+        // Tambem corrige sessoes criadas antes desta regra: um redeploy nao
+        // pode manter uma retomada antiga armada para quem decidiu voltar depois.
+        await conv.setStatus(item.jid, "bot", {
+          awaitingClientSince: null,
+          inactivityStage: 0,
+          inactivityLastSentAt: null,
+          suspendedAt: null,
+          ...(reported ? { leadClosureReportedAt: Date.now() } : {}),
+        });
+      }
       if (eligible && !reported) deliveryFailed = true;
     }
   } catch (error) {
@@ -1394,12 +1406,15 @@ async function answerWithBackend(remoteJid, currentMessages) {
     }
     if (sent.ok) {
       await conv.addMessage(remoteJid, { from: "bot", text: reply });
+      const customerDeferred = isCustomerDeferringDecision(pergunta);
       // Bot respondeu -> sem bolinha de notificacao nesta conversa.
       await conv.setStatus(remoteJid, "bot", {
         lastActivityAt: Date.now(),
         unread: 0,
         inactivityStage: 0,
-        awaitingClientSince: shouldAwaitClient(reply) ? Date.now() : null,
+        // "Vou decidir/depois volto" encerra este ciclo por escolha do cliente.
+        // Mesmo que a IA deixe um convite passivo, nao devemos insistir.
+        awaitingClientSince: !customerDeferred && shouldAwaitClient(reply) ? Date.now() : null,
         inactivityLastSentAt: null,
         suspendedAt: null,
         leadClosureReportedAt: null,
@@ -1553,6 +1568,20 @@ async function processInactiveConversations() {
         || Number(fresh.inactivityStage || 0) !== currentStage
         || Number(fresh.inactivityLastSentAt || 0) !== lastFollowupAt
         || fresh.lastFrom !== "bot") continue;
+
+      const freshMessages = await conv.getMessages(jid);
+      const lastClient = [...freshMessages].reverse().find((message) => message?.from === "client");
+      if (lastClient && isCustomerDeferringDecision(lastClient.text)) {
+        await conv.setStatus(jid, "bot", {
+          awaitingClientSince: null,
+          inactivityStage: 0,
+          inactivityLastSentAt: null,
+          suspendedAt: null,
+        });
+        void reportResolvedConversation(jid, lastClient.text, fresh.lastMessage, freshMessages, fresh.phone || item.phone);
+        if (LOG_LIFECYCLE) console.log("[INACTIVITY] Retomada cancelada por decisao do cliente:", { jid });
+        continue;
+      }
 
       const text = INACTIVITY_MESSAGES[nextStage];
       const sent = await safeSendText(jid, text);
