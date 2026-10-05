@@ -33,8 +33,19 @@ function isCustomerDeferringDecision(value) {
     || /\b(deixa|deixamos|vou deixar) para (depois|outro dia)\b/.test(normalized);
 }
 
+function isCustomerReferringToCompletedVisit(value) {
+  const raw = String(value || "");
+  const normalized = normalizeLifecycleText(raw);
+  if (!normalized || raw.includes("?")) return false;
+  if (/\bja fui (ao|no) site\b/.test(normalized)) return false;
+  return /\b(mas )?ja fui( la| nessa (visita|experiencia)| na fazenda)?\b/.test(normalized)
+    || /\b(essa|a) reserva (ja )?(passou|e antiga|foi realizada)\b/.test(normalized)
+    || /\b(visita|reserva) ja (aconteceu|foi realizada|foi utilizada)\b/.test(normalized);
+}
+
 module.exports = {
   isCustomerDeferringDecision,
+  isCustomerReferringToCompletedVisit,
   normalizeLifecycleText,
   shouldAwaitClient,
 };

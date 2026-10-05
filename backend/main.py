@@ -715,6 +715,22 @@ def _is_customer_deferring_decision(message: str) -> bool:
     return any(re.search(pattern, normalized) for pattern in patterns)
 
 
+def _is_customer_referring_to_completed_visit(message: str) -> bool:
+    """Recognize an old reservation/visit that no longer needs follow-up."""
+    raw = str(message or "")
+    normalized = _normalized_customer_message(raw)
+    if not normalized or "?" in raw:
+        return False
+    if re.search(r"\bja fui (ao|no) site\b", normalized):
+        return False
+    patterns = (
+        r"\b(mas )?ja fui( la| nessa (visita|experiencia)| na fazenda)?\b",
+        r"\b(essa|a) reserva (ja )?(passou|e antiga|foi realizada)\b",
+        r"\b(visita|reserva) ja (aconteceu|foi realizada|foi utilizada)\b",
+    )
+    return any(re.search(pattern, normalized) for pattern in patterns)
+
+
 def _lead_can_close_after_acknowledgement(state: SessionState) -> bool:
     stage = str(state.lead_draft.get("etapa") or "").strip().lower()
     outcome = str(state.lead_draft.get("resultado") or "").strip().lower()
@@ -1753,6 +1769,7 @@ def build_system_prompt(
         f"- Antes de cada resposta final em que houver novos dados comerciais, atualize esse mesmo lead considerando todo o atendimento. Ele e unico por telefone; nunca tente criar varios leads durante a conversa.\n"
         f"- Quando uma duvida estiver resolvida e o cliente responder apenas com agradecimento, confirmacao curta ou despedida, encerre imediatamente como atendimento_concluido/duvida_resolvida. Nao aguarde duas horas nesse caso.\n"
         f"- Se o cliente disser que vai decidir, pensar, alinhar com outras pessoas, retornar depois ou chamar se resolver ir, responda brevemente e sem nova pergunta. Encerre o ciclo atual sem reserva e nao solicite retomada automatica; preserve o contexto para quando ele voltar por iniciativa propria.\n"
+        f"- Se o cliente informar que aquela reserva e antiga ou que a visita ja aconteceu, reconheca o engano de forma breve, nao ofereca outro assunto e nao faca nenhuma pergunta. Encerre o atendimento como visita_ja_realizada, sem retomadas automaticas.\n"
         f"- Nao encerre por agradecimento se houver dados obrigatorios, confirmacao ou pagamento pendente. Esses casos continuam em acompanhamento. Sem resposta, o gateway faz duas retomadas educadas dentro da janela permitida e so depois suspende; pagamento confirmado fecha automaticamente pelo webhook.\n"
         f"- Saudacoes, recados, fornecedores, curriculos, avisos e assuntos sem relacao com reserva ou duvidas das experiencias nao sao leads; nao chame registrar_lead nesses casos.\n"
         f"- Para etapa e resultado do lead, use apenas os valores enumerados pela ferramenta; nunca invente tags ou sinonimos.\n"
@@ -1801,7 +1818,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-04.6-client-deferment",
+        "build": "2026-10-05.2-past-reservation-guard",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -2104,9 +2121,10 @@ def ask(req: AskRequest) -> AskResponse:
     # sem apagar o historico temporario. Fluxos de reserva ou pagamento ainda
     # pendentes permanecem abertos e continuam sujeitos a retomada/inatividade.
     customer_deferred = _is_customer_deferring_decision(req.pergunta)
+    customer_completed_visit = _is_customer_referring_to_completed_visit(req.pergunta)
     if (
         not is_internal_operator
-        and (_is_terminal_customer_acknowledgement(req.pergunta) or customer_deferred)
+        and (_is_terminal_customer_acknowledgement(req.pergunta) or customer_deferred or customer_completed_visit)
         and _lead_can_close_after_acknowledgement(state)
     ):
         try:
@@ -2119,9 +2137,9 @@ def ask(req: AskRequest) -> AskResponse:
             } if customer_deferred else {
                 "etapa": "atendimento_concluido",
                 "resultado": "duvida_resolvida",
-                "motivo": "duvida_resolvida_pelo_bot",
+                "motivo": "visita_ja_realizada" if customer_completed_visit else "duvida_resolvida_pelo_bot",
                 "proximaAcao": "Nenhuma acao pendente",
-                "resumo": "Duvida atendida e atendimento encerrado apos confirmacao do cliente.",
+                "resumo": "Cliente informou que a visita ja foi realizada; atendimento encerrado sem retomada." if customer_completed_visit else "Duvida atendida e atendimento encerrado apos confirmacao do cliente.",
             }
             result = _save_lead_snapshot(state, session_id, req.mode, closure)
             if result.get("registrado") is True:

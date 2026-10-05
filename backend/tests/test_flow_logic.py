@@ -37,6 +37,11 @@ class ReservationFlowTests(unittest.TestCase):
         self.assertFalse(main._is_customer_deferring_decision("Vou decidir agora pelo WhatsApp"))
         self.assertFalse(main._is_customer_deferring_decision("Se eu for hoje, ainda tem vaga?"))
 
+    def test_customer_says_the_visit_already_happened(self):
+        self.assertTrue(main._is_customer_referring_to_completed_visit("07/09 fiz sim. Mas ja fui"))
+        self.assertTrue(main._is_customer_referring_to_completed_visit("Essa reserva ja passou"))
+        self.assertFalse(main._is_customer_referring_to_completed_visit("Ja fui ao site e quero reservar para amanha"))
+
     def test_opening_prompt_introduces_jatoba_and_consolidates_the_batch(self):
         prompt = main.build_system_prompt("Prompt base", is_opening_turn=True)
         self.assertIn("primeira resposta visivel desta conversa: sim", prompt)

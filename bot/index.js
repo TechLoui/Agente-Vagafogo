@@ -20,7 +20,11 @@ const { firebaseEnabled, useFirestoreAuthState, initFirebase } = require("./fire
 const conv = require("./conversationsStore");
 const outboundIdempotency = require("./outboundIdempotencyStore");
 const contactControlStore = require("./contactControlStore");
-const { isCustomerDeferringDecision, shouldAwaitClient } = require("./conversationLifecycle");
+const {
+  isCustomerDeferringDecision,
+  isCustomerReferringToCompletedVisit,
+  shouldAwaitClient,
+} = require("./conversationLifecycle");
 
 require("dotenv").config();
 
@@ -58,7 +62,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-05.1-checkout-followup";
+const BUILD = "2026-10-05.2-past-reservation-guard";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -1172,14 +1176,15 @@ function hasCommercialConversationContext(messages) {
 
 async function reportResolvedConversation(remoteJid, customerText, botReply, history = [], phoneOverride = "") {
   const deferred = isCustomerDeferringDecision(customerText);
-  if (!isTerminalCustomerAcknowledgement(customerText) && !deferred) return false;
-  if (!deferred && shouldAwaitClient(botReply)) return false;
+  const completedVisit = isCustomerReferringToCompletedVisit(customerText);
+  if (!isTerminalCustomerAcknowledgement(customerText) && !deferred && !completedVisit) return false;
+  if (!deferred && !completedVisit && shouldAwaitClient(botReply)) return false;
   if (!hasCommercialConversationContext(history)) return false;
   const phone = String(phoneOverride || realPhone(remoteJid) || "").replace(/\D/g, "");
   if (!phone) return false;
   return notifyMainBackend("/internal/agente/eventos/atendimento-resolvido", {
     telefone: phone,
-    motivo: deferred ? "cliente_adiou_decisao" : "duvida_resolvida",
+    motivo: deferred ? "cliente_adiou_decisao" : completedVisit ? "visita_ja_realizada" : "duvida_resolvida",
   });
 }
 
@@ -1236,8 +1241,9 @@ async function reconcileResolvedConversationsFromHistory() {
       const customerText = clientMessage.text;
       const history = messages.slice(0, clientIndex + 1);
       const deferred = isCustomerDeferringDecision(customerText);
-      const eligible = (isTerminalCustomerAcknowledgement(customerText) || deferred)
-        && (deferred || !shouldAwaitClient(last.text))
+      const completedVisit = isCustomerReferringToCompletedVisit(customerText);
+      const eligible = (isTerminalCustomerAcknowledgement(customerText) || deferred || completedVisit)
+        && (deferred || completedVisit || !shouldAwaitClient(last.text))
         && hasCommercialConversationContext(history);
       const reported = await reportResolvedConversation(
         item.jid,
@@ -1246,7 +1252,7 @@ async function reconcileResolvedConversationsFromHistory() {
         history,
         item.phone,
       );
-      if (deferred) {
+      if (deferred || completedVisit) {
         // Tambem corrige sessoes criadas antes desta regra: um redeploy nao
         // pode manter uma retomada antiga armada para quem decidiu voltar depois.
         await conv.setStatus(item.jid, "bot", {
@@ -1417,6 +1423,7 @@ async function answerWithBackend(remoteJid, currentMessages) {
     if (sent.ok) {
       await conv.addMessage(remoteJid, { from: "bot", text: reply });
       const customerDeferred = isCustomerDeferringDecision(pergunta);
+      const customerCompletedVisit = isCustomerReferringToCompletedVisit(pergunta);
       // Bot respondeu -> sem bolinha de notificacao nesta conversa.
       await conv.setStatus(remoteJid, "bot", {
         lastActivityAt: Date.now(),
@@ -1424,7 +1431,7 @@ async function answerWithBackend(remoteJid, currentMessages) {
         inactivityStage: 0,
         // "Vou decidir/depois volto" encerra este ciclo por escolha do cliente.
         // Mesmo que a IA deixe um convite passivo, nao devemos insistir.
-        awaitingClientSince: !customerDeferred && shouldAwaitClient(reply) ? Date.now() : null,
+        awaitingClientSince: !customerDeferred && !customerCompletedVisit && shouldAwaitClient(reply) ? Date.now() : null,
         inactivityLastSentAt: null,
         suspendedAt: null,
         leadClosureReportedAt: null,

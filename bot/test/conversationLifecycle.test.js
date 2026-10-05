@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
   isCustomerDeferringDecision,
+  isCustomerReferringToCompletedVisit,
   shouldAwaitClient,
 } = require("../conversationLifecycle");
 
@@ -36,4 +37,13 @@ test("convite passivo nao agenda retomada automatica", () => {
 test("pergunta ou solicitacao direta continua aguardando cliente", () => {
   assert.equal(shouldAwaitClient("Quer que eu faça a reserva para hoje?"), true);
   assert.equal(shouldAwaitClient("Pode me informar quantas pessoas irão?"), true);
+});
+
+test("reconhece que a reserva mencionada pertence a uma visita ja realizada", () => {
+  assert.equal(isCustomerReferringToCompletedVisit("07/09 fiz sim. Mas ja fui"), true);
+  assert.equal(isCustomerReferringToCompletedVisit("Essa reserva ja passou, eu ja visitei."), true);
+});
+
+test("nao confunde visita encerrada com acesso ao site", () => {
+  assert.equal(isCustomerReferringToCompletedVisit("Ja fui ao site e quero reservar para amanha"), false);
 });
