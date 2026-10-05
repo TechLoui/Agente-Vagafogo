@@ -58,7 +58,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-04.6-client-deferment";
+const BUILD = "2026-10-05.1-checkout-followup";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -1219,6 +1219,16 @@ async function reconcileResolvedConversationsFromHistory() {
         continue;
       }
       const last = messages[messages.length - 1];
+      if (item.awaitingClientSince && !shouldAwaitClient(last.text)) {
+        // Corrige sessoes antigas armadas apenas porque a URL do checkout
+        // continha um "?". Nenhuma mensagem e enviada nesta reconciliacao.
+        await conv.setStatus(item.jid, "bot", {
+          awaitingClientSince: null,
+          inactivityStage: 0,
+          inactivityLastSentAt: null,
+          suspendedAt: null,
+        });
+      }
       let clientIndex = messages.length - 2;
       while (clientIndex >= 0 && messages[clientIndex]?.from !== "client") clientIndex -= 1;
       if (clientIndex < 0) continue;

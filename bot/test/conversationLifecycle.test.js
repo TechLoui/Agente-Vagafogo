@@ -25,6 +25,12 @@ test("convite passivo nao agenda retomada automatica", () => {
     false,
   );
   assert.equal(shouldAwaitClient("Combinado! Fico à disposição."), false);
+  assert.equal(
+    shouldAwaitClient(
+      "Finalize pelo link https://vagafogo.com.br/reservar?agent_checkout=abc&data=2026-10-05. Assim que o pagamento for identificado, a confirmação será automática.",
+    ),
+    false,
+  );
 });
 
 test("pergunta ou solicitacao direta continua aguardando cliente", () => {

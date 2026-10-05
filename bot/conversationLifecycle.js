@@ -10,8 +10,11 @@ function normalizeLifecycleText(value) {
 
 function shouldAwaitClient(reply) {
   const raw = String(reply || "");
+  // URLs de checkout contem "?" nos query params. Isso nao transforma uma
+  // mensagem informativa em pergunta nem deve armar retomada automatica.
+  const rawWithoutUrls = raw.replace(/https?:\/\/\S+/g, " ");
   const normalized = normalizeLifecycleText(raw);
-  return /\?/.test(raw)
+  return /\?/.test(rawWithoutUrls)
     || /\b(quer|prefere|me diga|me conte|me informe|me confirme|responda|para prosseguir)\b/.test(normalized)
     || /\bpode me (dizer|informar|confirmar|passar|enviar)\b/.test(normalized)
     || /\b(aguardo|fico no aguardo|continuar|prosseguir)\b/.test(normalized);
