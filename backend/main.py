@@ -33,7 +33,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-10-06.3-experience-photo-followup"
+PROMPT_SCHEMA_VERSION = "2026-10-06.5-safe-conversation-flow"
 TEST_LEAD_PHONE = "5500000000000"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
@@ -207,7 +207,7 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "enviar_fotos_galeria",
-            "description": "Seleciona e envia fotos reais cadastradas pela equipe. Use quando o cliente pedir fotos, imagens, galeria ou quiser ver o local, o brunch, a trilha, o combo ou a educacao ambiental.",
+            "description": "Seleciona e envia fotos reais cadastradas pela equipe. Use quando o cliente pedir fotos, imagens, galeria ou quiser ver o local, o brunch, a trilha, o combo ou a educacao ambiental. Para combo, o sistema monta automaticamente uma foto do brunch e uma da trilha.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -683,6 +683,90 @@ def _message_explicitly_requests_prices(message: str) -> bool:
 def _message_explicitly_requests_photos(message: str) -> bool:
     normalized = _normalized_customer_message(message)
     return bool(re.search(r"\b(foto|fotos|imagem|imagens|galeria)\b", normalized))
+
+
+def _message_declines_table_merge(message: str) -> bool:
+    """Entende respostas naturais que significam 'nao juntar com outra reserva'."""
+    normalized = _normalized_customer_message(message)
+    patterns = (
+        r"\b(nao|nao queremos|nao quero) (juntar|sentar|ficar)\b",
+        r"\b(so|somente|apenas) (nos|a gente|nosso grupo|nossa familia)\b",
+        r"\bseremos (so|somente|apenas) (nos|a gente)\b",
+        r"\b(a principio|por enquanto) (seremos|vamos ser|somos) (so|somente|apenas)? ?(nos|a gente)\b",
+        r"\bsem (outro grupo|outra reserva|juntar mesa)\b",
+        r"\bmesa (so|somente|apenas) para (nos|a gente|nosso grupo)\b",
+    )
+    return any(re.search(pattern, normalized) for pattern in patterns)
+
+
+def _apply_table_merge_decline(state: SessionState, session_id: str, mode: str) -> bool:
+    questions_value = state.availability_result.get("perguntas")
+    questions = questions_value if isinstance(questions_value, list) else []
+    if not questions:
+        try:
+            catalog = _vagafogo_request("GET", "/internal/agente/ferramentas/pacotes")
+            packages_value = catalog.get("pacotes")
+            packages = packages_value if isinstance(packages_value, list) else []
+            offer_id = str(state.reservation_draft.get("ofertaId") or "")
+            relevant_package_ids = {offer_id} if state.reservation_draft.get("tipoOferta") == "pacote" else set()
+            if state.reservation_draft.get("tipoOferta") == "combo":
+                combos_value = catalog.get("combos")
+                combos = combos_value if isinstance(combos_value, list) else []
+                combo = next((item for item in combos if isinstance(item, dict) and str(item.get("id") or "") == offer_id), None)
+                if combo:
+                    relevant_package_ids = {str(item) for item in combo.get("pacoteIds", []) if str(item)}
+            for package in packages:
+                if not isinstance(package, dict):
+                    continue
+                package_id = str(package.get("id") or "")
+                if relevant_package_ids and package_id not in relevant_package_ids:
+                    continue
+                for question in package.get("perguntas", []):
+                    if isinstance(question, dict):
+                        questions.append(question)
+        except Exception as exc:
+            print(f"[reservation-draft] Falha ao localizar pergunta de mesa: {str(exc)[:300]}")
+
+    answers: List[Dict[str, Any]] = []
+    for question in questions:
+        if not isinstance(question, dict):
+            continue
+        question_text = _normalized_customer_message(str(question.get("pergunta") or ""))
+        is_table_merge = "juntar mesa" in question_text or (
+            "outra reserva" in question_text and ("sentar" in question_text or "mesa" in question_text)
+        )
+        if not is_table_merge:
+            continue
+        package_id = str(question.get("pacoteId") or "")
+        question_id = str(question.get("id") or question.get("perguntaId") or "")
+        if package_id and question_id:
+            answers.append({"pacoteId": package_id, "perguntaId": question_id, "resposta": "nao"})
+    if not answers:
+        return False
+
+    state.reservation_draft = _merge_draft(
+        state.reservation_draft,
+        {"perguntasPersonalizadas": answers, "confirmouResumo": False},
+    )
+    state.availability_fingerprint = ""
+    state.availability_result = {}
+    _persist_reservation_draft(state, session_id, mode)
+    return True
+
+
+def _reply_exposes_internal_workflow(message: str) -> bool:
+    normalized = _normalized_customer_message(message)
+    forbidden = (
+        "proximaacao",
+        "proxima acao indicada pelo fluxo",
+        "fluxo deterministico",
+        "etapa do fluxo",
+        "ferramenta ja foi executada",
+        "consultar disponibilidade e cotacao no sistema",
+        "evitei repetir a mesma etapa",
+        "limite de chamadas de ferramentas",
+    )
+    return any(term in normalized for term in forbidden)
 
 
 def _experience_intro_text(category: str) -> str:
@@ -1213,12 +1297,25 @@ def _reservation_flow_snapshot(draft: Dict[str, Any], state: Optional[SessionSta
 def _tool_loop_fallback_reply(draft: Dict[str, Any], state: SessionState) -> str:
     if state.operator_context.get("autorizado") is True:
         return "A consulta interna tentou repetir a mesma operacao. Nenhuma alteracao adicional foi executada; reformule o pedido ou tente novamente."
+    normalized = _normalized_customer_message(state.current_user_message)
+    if "cartao" in normalized or "credito" in normalized:
+        return (
+            "🌼 Sim! Você pode pagar com cartão de crédito pela página oficial e segura da Fazenda Vagafogo. "
+            "Antes de gerar o link, vou concluir somente os dados que ainda faltam na reserva."
+        )
     flow = _reservation_flow_snapshot(draft, state)
-    next_action = str(flow.get("proximaAcao") or "continuar o atendimento").strip()
-    return (
-        "Já registrei as informações recebidas e evitei repetir a mesma etapa. "
-        f"Para seguirmos com segurança: {next_action[:300]}"
-    )
+    stage = str(flow.get("etapa") or "")
+    if stage == "validar_disponibilidade":
+        return "🌼 Não consegui concluir a nova consulta de disponibilidade agora. Posso tentar novamente ou encaminhar para nossa equipe continuar por aqui."
+    if stage in {"coletar_dados_cliente", "corrigir_dados_cliente"}:
+        pending = flow.get("camposPendentes") if isinstance(flow.get("camposPendentes"), list) else []
+        if pending:
+            return f"🌼 Perfeito! Para continuar, preciso somente de: {', '.join(str(item) for item in pending)}."
+    if stage == "confirmar_resumo":
+        return "🌼 Perfeito! Vou apresentar o resumo da reserva para você conferir antes do pagamento."
+    if stage == "escolher_pagamento":
+        return "🌼 Você prefere pagar por PIX ou cartão de crédito?"
+    return "🌼 Não consegui concluir esta etapa agora. Posso tentar novamente ou encaminhar seu atendimento para nossa equipe continuar por aqui."
 
 
 def _tool_call_signature(name: str, arguments: Dict[str, Any]) -> str:
@@ -1399,16 +1496,29 @@ def _execute_agent_tool(
     if name == "enviar_fotos_galeria":
         category = str(arguments.get("categoria") or "").strip()
         amount = max(1, min(3, int(arguments.get("quantidade") or 3)))
-        result = _vagafogo_request(
-            "GET",
-            f"/internal/agente/ferramentas/galeria?categoria={category}&limite={amount}",
-        )
-        photos_value = result.pop("fotos", [])
-        photos = photos_value if isinstance(photos_value, list) else []
-        valid_photos = [
-            photo for photo in photos
-            if isinstance(photo, dict) and str(photo.get("dataUrl") or "").startswith("data:image/")
-        ][:amount]
+
+        def fetch_gallery(fetch_category: str, limit: int) -> List[Dict[str, Any]]:
+            result = _vagafogo_request(
+                "GET",
+                f"/internal/agente/ferramentas/galeria?categoria={fetch_category}&limite={limit}",
+            )
+            photos_value = result.get("fotos", [])
+            photos = photos_value if isinstance(photos_value, list) else []
+            return [
+                photo for photo in photos
+                if isinstance(photo, dict) and str(photo.get("dataUrl") or "").startswith("data:image/")
+            ][:limit]
+
+        if category == "combo" and amount >= 2:
+            # Um combo e visualmente melhor representado pelas duas experiencias.
+            # Nao depende de existir uma categoria "combo" separada na galeria.
+            valid_photos = fetch_gallery("brunch", 1) + fetch_gallery("trilha", 1)
+            amount = 2
+        else:
+            valid_photos = fetch_gallery(category, amount)
+            if category == "combo" and not valid_photos:
+                valid_photos = fetch_gallery("brunch", 1) or fetch_gallery("trilha", 1)
+        valid_photos = valid_photos[:amount]
         if valid_photos:
             state.outbound_media = {"type": "gallery", "items": valid_photos}
             return {
@@ -1932,7 +2042,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-06.3-experience-photo-followup",
+        "build": "2026-10-06.5-safe-conversation-flow",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -2163,6 +2273,17 @@ def ask(req: AskRequest) -> AskResponse:
             )
             _persist_reservation_draft(state, session_id, req.mode)
 
+        # Respostas como "seremos só nós três" encerram a pergunta sobre
+        # juntar mesa. O servidor grava a resposta obrigatória antes da IA para
+        # que ela nunca volte a fazer a mesma pergunta.
+        declined_table_merge = _message_declines_table_merge(req.pergunta) or any(
+            item.get("role") == "user"
+            and _message_declines_table_merge(str(item.get("content") or ""))
+            for item in state.messages[-12:]
+        )
+        if declined_table_merge:
+            _apply_table_merge_decline(state, session_id, req.mode)
+
         # Garante que o acompanhamento apareca no CRM ja no primeiro sinal
         # comercial, mesmo antes de a IA terminar as demais consultas do turno.
         if not state.lead_draft and _message_has_commercial_lead_signal(req.pergunta):
@@ -2277,6 +2398,8 @@ def ask(req: AskRequest) -> AskResponse:
         mode=req.mode,
     )
     answer = _normalize_customer_reply_format(answer)
+    if _reply_exposes_internal_workflow(answer):
+        answer = _tool_loop_fallback_reply(state.reservation_draft, state)
 
     if not is_internal_operator and state.handoff_request is None:
         detected_handoff_reason = _detect_human_support_reason(req.pergunta)

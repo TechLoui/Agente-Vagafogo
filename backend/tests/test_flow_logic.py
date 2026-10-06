@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 import main
 
@@ -45,6 +46,89 @@ class ReservationFlowTests(unittest.TestCase):
         self.assertIn("Brunch Gastronômico", brunch)
         self.assertIn("Trilha Vagafogo", trail)
         self.assertNotIn("R$", brunch + trail)
+
+    def test_combo_gallery_uses_one_brunch_and_one_trail_photo(self):
+        calls = []
+
+        def fake_request(method, path, payload=None):
+            calls.append((method, path))
+            category = "brunch" if "categoria=brunch" in path else "trilha"
+            return {
+                "fotos": [{
+                    "id": category,
+                    "titulo": category.title(),
+                    "dataUrl": "data:image/jpeg;base64,AA==",
+                }]
+            }
+
+        state = main.SessionState()
+        with patch.object(main, "_vagafogo_request", side_effect=fake_request):
+            result = main._execute_agent_tool(
+                "enviar_fotos_galeria",
+                {"categoria": "combo", "quantidade": 3},
+                state,
+                "test-gallery",
+                "test",
+            )
+
+        self.assertEqual(result["enviadas"], 2)
+        self.assertEqual([item["id"] for item in state.outbound_media["items"]], ["brunch", "trilha"])
+        self.assertEqual(len(calls), 2)
+
+    def test_natural_group_answer_declines_table_merge(self):
+        self.assertTrue(main._message_declines_table_merge("A princípio seremos só nós três"))
+        self.assertTrue(main._message_declines_table_merge("Somente nosso grupo"))
+        self.assertTrue(main._message_declines_table_merge("Não queremos juntar mesa"))
+        self.assertFalse(main._message_declines_table_merge("Seremos três adultos"))
+
+    def test_table_merge_decline_is_persisted_with_catalog_question_id(self):
+        state = main.SessionState()
+        state.reservation_draft = {
+            "tipoOferta": "combo",
+            "ofertaId": "combo-1",
+            "perguntasPersonalizadas": [],
+        }
+
+        def fake_request(method, path, payload=None):
+            if path.endswith("/pacotes"):
+                return {
+                    "combos": [{"id": "combo-1", "pacoteIds": ["brunch-1"]}],
+                    "pacotes": [{
+                        "id": "brunch-1",
+                        "perguntas": [{
+                            "pacoteId": "brunch-1",
+                            "id": "juntar-mesa",
+                            "pergunta": "Deseja juntar mesa com outra reserva?",
+                        }],
+                    }],
+                }
+            if path.endswith("/salvar"):
+                return {"encontrado": True}
+            raise AssertionError(path)
+
+        with patch.object(main, "_vagafogo_request", side_effect=fake_request):
+            applied = main._apply_table_merge_decline(state, "test-table", "test")
+
+        self.assertTrue(applied)
+        self.assertEqual(state.reservation_draft["perguntasPersonalizadas"], [{
+            "pacoteId": "brunch-1",
+            "perguntaId": "juntar-mesa",
+            "resposta": "nao",
+        }])
+
+    def test_internal_flow_language_is_blocked_from_customer_reply(self):
+        self.assertTrue(main._reply_exposes_internal_workflow(
+            "Consultar disponibilidade e cotacao no sistema antes de informar vaga ou total."
+        ))
+        self.assertTrue(main._reply_exposes_internal_workflow("Limite de chamadas de ferramentas excedido"))
+        self.assertFalse(main._reply_exposes_internal_workflow("Vou consultar a disponibilidade para você."))
+
+    def test_tool_loop_fallback_answers_credit_card_without_internal_terms(self):
+        state = main.SessionState(current_user_message="Posso pagar com cartão de crédito?")
+        answer = main._tool_loop_fallback_reply({}, state)
+        self.assertIn("cartão de crédito", answer)
+        self.assertNotIn("fluxo", answer.lower())
+        self.assertNotIn("ferramenta", answer.lower())
 
     def test_customer_defers_decision_without_scheduling_another_follow_up(self):
         self.assertTrue(
