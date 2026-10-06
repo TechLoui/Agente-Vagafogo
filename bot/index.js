@@ -62,7 +62,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-06.1-serverless-ai-wakeup";
+const BUILD = "2026-10-06.2-configurable-behavior";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -876,6 +876,16 @@ const CONFIG_DEFAULTS = {
   followupStartTime: "07:45",
   followupEndTime: "18:00",
   followupTimezone: "America/Sao_Paulo",
+  inactivityEnabled: INACTIVITY_ENABLED,
+  inactivityFirstMinutes: Math.round(INACTIVITY_FIRST_MS / 60000),
+  inactivitySecondMinutes: Math.round(INACTIVITY_SECOND_MS / 60000),
+  inactivitySuspendMinutes: Math.round(INACTIVITY_SUSPEND_MS / 60000),
+  inactivityFirstMessage: INACTIVITY_MESSAGES[1],
+  inactivitySecondMessage: INACTIVITY_MESSAGES[2],
+  inactivitySuspendMessage: INACTIVITY_MESSAGES[3],
+  audioNoticeEnabled: true,
+  audioNoticeCooldownMinutes: Math.max(1, Math.round(AUDIO_NOTICE_COOLDOWN_MS / 60000)),
+  audioNoticeText: AUDIO_NOTICE_TEXT,
 };
 let _cfg = null;
 let _cfgAt = 0;
@@ -888,6 +898,15 @@ async function getBotConfig() {
     if (db) {
       const snap = await db.collection(CONFIG_COLLECTION).doc(CONFIG_DOC).get();
       const d = (snap.exists && snap.data()) || {};
+      const inactivityFirstMinutes = Math.max(5, Number.isFinite(d.inactivityFirstMinutes)
+        ? d.inactivityFirstMinutes
+        : CONFIG_DEFAULTS.inactivityFirstMinutes);
+      const inactivitySecondMinutes = Math.max(inactivityFirstMinutes + 5, Number.isFinite(d.inactivitySecondMinutes)
+        ? d.inactivitySecondMinutes
+        : CONFIG_DEFAULTS.inactivitySecondMinutes);
+      const inactivitySuspendMinutes = Math.max(inactivitySecondMinutes + 5, Number.isFinite(d.inactivitySuspendMinutes)
+        ? d.inactivitySuspendMinutes
+        : CONFIG_DEFAULTS.inactivitySuspendMinutes);
       _cfg = {
         typingEnabled: d.typingEnabled !== undefined ? !!d.typingEnabled : CONFIG_DEFAULTS.typingEnabled,
         replyDelayMs: Number.isFinite(d.replyDelayMs) && d.replyDelayMs > 0 ? d.replyDelayMs : CONFIG_DEFAULTS.replyDelayMs,
@@ -897,6 +916,18 @@ async function getBotConfig() {
         followupStartTime: /^\d{2}:\d{2}$/.test(String(d.followupStartTime || "")) ? String(d.followupStartTime) : CONFIG_DEFAULTS.followupStartTime,
         followupEndTime: /^\d{2}:\d{2}$/.test(String(d.followupEndTime || "")) ? String(d.followupEndTime) : CONFIG_DEFAULTS.followupEndTime,
         followupTimezone: String(d.followupTimezone || CONFIG_DEFAULTS.followupTimezone).slice(0, 80),
+        inactivityEnabled: d.inactivityEnabled !== undefined ? !!d.inactivityEnabled : CONFIG_DEFAULTS.inactivityEnabled,
+        inactivityFirstMinutes,
+        inactivitySecondMinutes,
+        inactivitySuspendMinutes,
+        inactivityFirstMessage: String(d.inactivityFirstMessage || CONFIG_DEFAULTS.inactivityFirstMessage).slice(0, 1000),
+        inactivitySecondMessage: String(d.inactivitySecondMessage || CONFIG_DEFAULTS.inactivitySecondMessage).slice(0, 1000),
+        inactivitySuspendMessage: String(d.inactivitySuspendMessage || CONFIG_DEFAULTS.inactivitySuspendMessage).slice(0, 1200),
+        audioNoticeEnabled: d.audioNoticeEnabled !== undefined ? !!d.audioNoticeEnabled : CONFIG_DEFAULTS.audioNoticeEnabled,
+        audioNoticeCooldownMinutes: Math.max(1, Math.min(1440, Number.isFinite(d.audioNoticeCooldownMinutes)
+          ? d.audioNoticeCooldownMinutes
+          : CONFIG_DEFAULTS.audioNoticeCooldownMinutes)),
+        audioNoticeText: String(d.audioNoticeText || CONFIG_DEFAULTS.audioNoticeText).slice(0, 2000),
       };
     }
   } catch {
@@ -1643,7 +1674,22 @@ async function processInactiveConversations() {
     const conversations = await conv.listConversations();
     const now = Date.now();
     const config = await getBotConfig();
+    if (config.inactivityEnabled === false) return;
     if (!withinFollowupWindow(config, now)) return;
+    const firstWaitMs = Math.max(5, Number(config.inactivityFirstMinutes || 30)) * 60 * 1000;
+    const secondAtMs = Math.max(
+      Number(config.inactivityFirstMinutes || 30) + 5,
+      Number(config.inactivitySecondMinutes || 75)
+    ) * 60 * 1000;
+    const suspendAtMs = Math.max(
+      Number(config.inactivitySecondMinutes || 75) + 5,
+      Number(config.inactivitySuspendMinutes || 120)
+    ) * 60 * 1000;
+    const inactivityMessages = {
+      1: String(config.inactivityFirstMessage || INACTIVITY_MESSAGES[1]),
+      2: String(config.inactivitySecondMessage || INACTIVITY_MESSAGES[2]),
+      3: String(config.inactivitySuspendMessage || INACTIVITY_MESSAGES[3]),
+    };
     for (const item of conversations) {
       const jid = item.jid;
       const awaitingSince = Number(item.awaitingClientSince || 0);
@@ -1667,10 +1713,10 @@ async function processInactiveConversations() {
       const lastFollowupAt = Number(item.inactivityLastSentAt || 0);
       const stageStartedAt = currentStage === 0 ? awaitingSince : lastFollowupAt || awaitingSince;
       const stageWait = currentStage === 0
-        ? INACTIVITY_FIRST_MS
+        ? firstWaitMs
         : currentStage === 1
-          ? INACTIVITY_SECOND_MS - INACTIVITY_FIRST_MS
-          : INACTIVITY_SUSPEND_MS - INACTIVITY_SECOND_MS;
+          ? secondAtMs - firstWaitMs
+          : suspendAtMs - secondAtMs;
       const elapsed = now - stageStartedAt;
       const nextStage = currentStage === 0 && elapsed >= stageWait
         ? 1
@@ -1704,7 +1750,7 @@ async function processInactiveConversations() {
         continue;
       }
 
-      const text = INACTIVITY_MESSAGES[nextStage];
+      const text = inactivityMessages[nextStage];
       const sent = await safeSendText(jid, text);
       if (!sent.ok) {
         if (LOG_LIFECYCLE) console.warn("[INACTIVITY] Lembrete nao enviado:", { jid, stage: nextStage, error: sent.error });
@@ -1943,12 +1989,16 @@ async function handleIncomingMessage(msg) {
       if (m && m.audioMessage && podeResponder) {
         // Orienta para texto ou para o fluxo oficial do site. Cooldown evita
         // repetir a mesma resposta quando varios audios chegam em sequencia.
+        const audioConfig = await getBotConfig();
+        if (audioConfig.audioNoticeEnabled === false) return;
+        const audioNoticeCooldownMs = Math.max(1, Number(audioConfig.audioNoticeCooldownMinutes || 10)) * 60 * 1000;
+        const audioNoticeText = String(audioConfig.audioNoticeText || AUDIO_NOTICE_TEXT);
         const c = getContact(remoteJid);
-        if (Date.now() - (c.lastAudioNoticeAt || 0) >= AUDIO_NOTICE_COOLDOWN_MS) {
+        if (Date.now() - (c.lastAudioNoticeAt || 0) >= audioNoticeCooldownMs) {
           c.lastAudioNoticeAt = Date.now();
-          const noticeSent = await humanizedSend(remoteJid, AUDIO_NOTICE_TEXT, { botOnly: true, cancelIfPending: true });
+          const noticeSent = await humanizedSend(remoteJid, audioNoticeText, { botOnly: true, cancelIfPending: true });
           if (noticeSent.ok) {
-            await conv.addMessage(remoteJid, { from: "bot", text: AUDIO_NOTICE_TEXT });
+            await conv.addMessage(remoteJid, { from: "bot", text: audioNoticeText });
             await conv.setStatus(remoteJid, "bot", {
               inactivityStage: 0,
               awaitingClientSince: Date.now(),

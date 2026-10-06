@@ -20,6 +20,16 @@ DEFAULTS: Dict[str, Any] = {
     "followupStartTime": "07:45",
     "followupEndTime": "18:00",
     "followupTimezone": "America/Sao_Paulo",
+    "inactivityEnabled": True,
+    "inactivityFirstMinutes": 30,
+    "inactivitySecondMinutes": 75,
+    "inactivitySuspendMinutes": 120,
+    "inactivityFirstMessage": "Oi! So passando para saber se voce gostaria de continuar. Posso seguir de onde paramos e ajudar com sua duvida ou reserva. 🌿",
+    "inactivitySecondMessage": "Ainda estou por aqui. Se quiser prosseguir, e so me responder; as informacoes que voce ja enviou continuam neste atendimento.",
+    "inactivitySuspendMessage": "Como nao tive retorno, vou pausar este atendimento por agora. Se voce voltar dentro dos proximos dias, e so mandar uma mensagem e retomamos de onde paramos, sem precisar repetir o que ja informou.",
+    "audioNoticeEnabled": True,
+    "audioNoticeCooldownMinutes": 10,
+    "audioNoticeText": "Para manter seus dados de reserva corretos, este atendimento automatico recebe as informacoes por texto. Por favor, escreva sua duvida ou continue pela pagina oficial:\n\nhttps://vagafogo.com.br/reservar",
 }
 
 
@@ -60,14 +70,29 @@ def set_config(data: Dict[str, Any]) -> bool:
     if ref is None:
         return False
     payload: Dict[str, Any] = {}
-    if "typingEnabled" in data:
-        payload["typingEnabled"] = bool(data["typingEnabled"])
-    for k in ("replyDelayMs", "typingMsPerChar", "typingMinMs", "typingMaxMs"):
+    for k in ("typingEnabled", "inactivityEnabled", "audioNoticeEnabled"):
+        if k in data:
+            payload[k] = bool(data[k])
+    for k in (
+        "replyDelayMs",
+        "typingMsPerChar",
+        "typingMinMs",
+        "typingMaxMs",
+        "inactivityFirstMinutes",
+        "inactivitySecondMinutes",
+        "inactivitySuspendMinutes",
+        "audioNoticeCooldownMinutes",
+    ):
         if k in data and data[k] is not None:
             try:
                 payload[k] = max(0, int(data[k]))
             except Exception:
                 pass
+    for k in ("inactivityFirstMessage", "inactivitySecondMessage", "inactivitySuspendMessage", "audioNoticeText"):
+        if k in data:
+            value = str(data[k] or "").strip()
+            if value:
+                payload[k] = value
     for k in ("followupStartTime", "followupEndTime"):
         if k in data and re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", str(data[k] or "")):
             payload[k] = str(data[k])

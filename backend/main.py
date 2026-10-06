@@ -33,7 +33,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-10-06.5-safe-conversation-flow"
+PROMPT_SCHEMA_VERSION = "2026-10-06.6-behavior-controls"
 TEST_LEAD_PHONE = "5500000000000"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
@@ -2042,7 +2042,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-06.5-safe-conversation-flow",
+        "build": "2026-10-06.6-behavior-controls",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -2144,6 +2144,16 @@ class ConfigRequest(BaseModel):
     followupStartTime: Optional[str] = Field(None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     followupEndTime: Optional[str] = Field(None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     followupTimezone: Optional[str] = Field(None, min_length=1, max_length=80)
+    inactivityEnabled: Optional[bool] = None
+    inactivityFirstMinutes: Optional[int] = Field(None, ge=5, le=1440)
+    inactivitySecondMinutes: Optional[int] = Field(None, ge=10, le=2880)
+    inactivitySuspendMinutes: Optional[int] = Field(None, ge=15, le=10080)
+    inactivityFirstMessage: Optional[str] = Field(None, min_length=1, max_length=1000)
+    inactivitySecondMessage: Optional[str] = Field(None, min_length=1, max_length=1000)
+    inactivitySuspendMessage: Optional[str] = Field(None, min_length=1, max_length=1200)
+    audioNoticeEnabled: Optional[bool] = None
+    audioNoticeCooldownMinutes: Optional[int] = Field(None, ge=1, le=1440)
+    audioNoticeText: Optional[str] = Field(None, min_length=1, max_length=2000)
 
 
 @app.get("/api/config", dependencies=[Depends(require_user_or_service)])
