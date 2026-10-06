@@ -33,7 +33,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-10-04.4-client-deferment"
+PROMPT_SCHEMA_VERSION = "2026-10-06.2-experience-photo-intro"
 TEST_LEAD_PHONE = "5500000000000"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
@@ -173,6 +173,10 @@ class SessionState:
     pending_internal_action_turn: int = 0
     availability_fingerprint: str = ""
     availability_result: Dict[str, Any] = field(default_factory=dict)
+    # Evita repetir automaticamente a mesma foto toda vez que a experiencia
+    # voltar a ser citada durante o atendimento. Pedidos explicitos de fotos
+    # continuam livres para usar a galeria normalmente.
+    introduced_experience_photos: List[str] = field(default_factory=list)
 
 
 sessions: Dict[str, SessionState] = {}
@@ -651,6 +655,53 @@ def _normalized_customer_message(message: str) -> str:
     normalized = unicodedata.normalize("NFD", str(message or "").lower())
     normalized = "".join(char for char in normalized if unicodedata.category(char) != "Mn")
     return re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+
+
+def _experience_intro_category(message: str) -> str:
+    """Escolhe a galeria para a primeira apresentacao de brunch/trilha."""
+    normalized = _normalized_customer_message(message)
+    mentions_brunch = bool(re.search(r"\b(brunch|cafe da manha|experiencia gastronomica)\b", normalized))
+    mentions_trail = bool(re.search(r"\b(trilha|cachoeira|piscina natural)\b", normalized))
+    mentions_combo = bool(re.search(r"\b(combo|pacote brunch e trilha|brunch e trilha|trilha e brunch)\b", normalized))
+    if mentions_combo or (mentions_brunch and mentions_trail):
+        return "combo"
+    if mentions_brunch:
+        return "brunch"
+    if mentions_trail:
+        return "trilha"
+    return ""
+
+
+def _message_explicitly_requests_prices(message: str) -> bool:
+    normalized = _normalized_customer_message(message)
+    return bool(re.search(
+        r"\b(preco|precos|valor|valores|quanto custa|quanto fica|tabela|tarifa)\b",
+        normalized,
+    ))
+
+
+def _message_explicitly_requests_photos(message: str) -> bool:
+    normalized = _normalized_customer_message(message)
+    return bool(re.search(r"\b(foto|fotos|imagem|imagens|galeria)\b", normalized))
+
+
+def _experience_intro_text(category: str) -> str:
+    if category == "brunch":
+        return (
+            "O *Brunch Gastronômico* é uma experiência à mesa com preparações "
+            "artesanais e sabores do Cerrado, em um ambiente integrado à natureza."
+        )
+    if category == "trilha":
+        return (
+            "A *Trilha Vagafogo* é um percurso autoguiado de cerca de 1,5 km em "
+            "mata preservada, com piscina natural, pequena cachoeira e espaços de contemplação."
+        )
+    if category == "combo":
+        return (
+            "O *Pacote Brunch + Trilha* reúne a experiência gastronômica e o percurso "
+            "na mata no mesmo dia, para aproveitar os sabores e a natureza da Fazenda Vagafogo."
+        )
+    return ""
 
 
 def _is_pure_greeting(message: str) -> bool:
@@ -1881,7 +1932,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-05.3-human-handoff-alerts",
+        "build": "2026-10-06.2-experience-photo-intro",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -2153,14 +2204,35 @@ def ask(req: AskRequest) -> AskResponse:
         state.messages.append({"role": "assistant", "content": answer})
         return AskResponse(resposta=answer, session_id=session_id, media=None)
 
+    experience_intro_category = "" if is_internal_operator else _experience_intro_category(req.pergunta)
+    explicit_photo_request = _message_explicitly_requests_photos(req.pergunta)
+    experience_photo_attached = False
+    experience_was_introduced = experience_intro_category in state.introduced_experience_photos
+    if experience_intro_category and not experience_was_introduced and not explicit_photo_request:
+        try:
+            photo_result = _execute_agent_tool(
+                "enviar_fotos_galeria",
+                {"categoria": experience_intro_category, "quantidade": 1},
+                state,
+                session_id,
+                req.mode,
+            )
+            experience_photo_attached = int(photo_result.get("enviadas") or 0) > 0
+            if experience_photo_attached:
+                state.introduced_experience_photos.append(experience_intro_category)
+        except Exception as exc:
+            # A explicacao continua normalmente caso a galeria esteja indisponivel.
+            print(f"[gallery] Falha ao anexar foto introdutoria: {str(exc)[:300]}")
+
     if not is_internal_operator and _message_requires_completion_choice(req.pergunta, state.reservation_draft):
         opening = "Olá! Eu sou a Jatobá, atendente da Fazenda Vagafogo. 🌿\n\n" if is_opening_turn else ""
-        answer = opening + (
+        introduction = _experience_intro_text(experience_intro_category)
+        answer = opening + ((introduction + "\n\n") if introduction else "") + (
             "Claro! Você prefere concluir a reserva comigo pelo WhatsApp "
             "ou pelo site oficial da Fazenda Vagafogo?"
         )
         state.messages.append({"role": "assistant", "content": answer})
-        return AskResponse(resposta=answer, session_id=session_id, media=None)
+        return AskResponse(resposta=answer, session_id=session_id, media=state.outbound_media)
 
     system_prompt = build_system_prompt(
         prompt_in_memory,
@@ -2172,6 +2244,31 @@ def ask(req: AskRequest) -> AskResponse:
         _reservation_flow_snapshot(state.reservation_draft, state) if not is_internal_operator else {},
         is_opening_turn and not is_internal_operator,
     )
+    if experience_intro_category:
+        category_label = {
+            "brunch": "Brunch Gastronômico",
+            "trilha": "Trilha Vagafogo",
+            "combo": "Pacote Brunch + Trilha",
+        }[experience_intro_category]
+        explicit_price_request = _message_explicitly_requests_prices(req.pergunta)
+        media_instruction = (
+            "Uma foto real da galeria ja esta anexada a esta resposta; nao chame enviar_fotos_galeria novamente neste turno."
+            if experience_photo_attached
+            else "A foto desta experiencia ja foi apresentada nesta conversa; nao a reenvie automaticamente."
+            if experience_was_introduced
+            else "Se o cliente pediu fotos explicitamente, use enviar_fotos_galeria normalmente."
+        )
+        price_instruction = (
+            "O cliente pediu preco/valor explicitamente: responda exatamente ao pedido usando o catalogo real."
+            if explicit_price_request
+            else "Esta e uma apresentacao da experiencia: explique como ela funciona sem listar ou antecipar valores. Ofereca os valores apenas como proximo assunto."
+        )
+        system_prompt += (
+            f"\n\nINSTRUCAO DA EXPERIENCIA ATUAL ({category_label}):\n"
+            f"- {media_instruction}\n"
+            f"- {price_instruction}\n"
+            "- A explicacao deve ser acolhedora, objetiva e ter no maximo dois paragrafos curtos; termine com uma unica pergunta natural.\n"
+        )
     answer = deepseek_chat(
         system_prompt=system_prompt,
         history_messages=state.messages,

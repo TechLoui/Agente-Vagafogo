@@ -27,6 +27,25 @@ class ReservationFlowTests(unittest.TestCase):
         self.assertTrue(main._is_pure_greeting("Bom dia"))
         self.assertFalse(main._is_pure_greeting("Bom dia\nVocês estão abertos hoje?"))
 
+    def test_experience_intro_selects_the_right_gallery(self):
+        self.assertEqual(main._experience_intro_category("Queria conhecer o brunch"), "brunch")
+        self.assertEqual(main._experience_intro_category("Como funciona a trilha?"), "trilha")
+        self.assertEqual(main._experience_intro_category("Quero brunch e trilha"), "combo")
+        self.assertEqual(main._experience_intro_category("Qual o endereço?"), "")
+
+    def test_experience_intro_distinguishes_price_and_photo_requests(self):
+        self.assertTrue(main._message_explicitly_requests_prices("Quanto custa a trilha?"))
+        self.assertFalse(main._message_explicitly_requests_prices("Como funciona a trilha?"))
+        self.assertTrue(main._message_explicitly_requests_photos("Quero fotos do brunch"))
+        self.assertFalse(main._message_explicitly_requests_photos("Quero conhecer o brunch"))
+
+    def test_experience_intro_copy_does_not_anticipate_prices(self):
+        brunch = main._experience_intro_text("brunch")
+        trail = main._experience_intro_text("trilha")
+        self.assertIn("Brunch Gastronômico", brunch)
+        self.assertIn("Trilha Vagafogo", trail)
+        self.assertNotIn("R$", brunch + trail)
+
     def test_customer_defers_decision_without_scheduling_another_follow_up(self):
         self.assertTrue(
             main._is_customer_deferring_decision(
