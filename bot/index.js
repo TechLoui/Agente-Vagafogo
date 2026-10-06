@@ -62,7 +62,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-05.3-human-handoff-alerts";
+const BUILD = "2026-10-06.1-serverless-ai-wakeup";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -73,6 +73,12 @@ const MAIN_BACKEND_URL = stripQuotes(process.env.MAIN_BACKEND_URL || "").replace
 // tokens) = ate ~90s. Sem essa folga o bot desiste e manda "erro" antes do
 // backend sequer terminar de tentar.
 const BACKEND_TIMEOUT_MS = envNumber("BACKEND_TIMEOUT_MS", 100000);
+// O gateway do WhatsApp permanece sempre ativo, mas o backend da IA pode
+// dormir no Railway. Um health-check barato o acorda antes do /ask e evita que
+// o primeiro cliente receba o 502 transitório do cold start.
+const BACKEND_WAKE_AFTER_MS = envNumber("BACKEND_WAKE_AFTER_MS", 8 * 60 * 1000);
+const BACKEND_WAKE_TIMEOUT_MS = envNumber("BACKEND_WAKE_TIMEOUT_MS", 15_000);
+const BACKEND_WAKE_ATTEMPTS = Math.max(1, Math.min(5, envNumber("BACKEND_WAKE_ATTEMPTS", 3)));
 const LOG_INCOMING = envFlag("LOG_INCOMING", true);
 const LOG_LIFECYCLE = envFlag("LOG_LIFECYCLE", true);
 const LOG_IGNORED = envFlag("LOG_IGNORED", false);
@@ -824,6 +830,40 @@ function isRealUserMessage(message) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+let lastBackendSuccessAt = 0;
+let backendWakePromise = null;
+
+async function ensureBackendAwake() {
+  if (!BACKEND_URL) throw new Error("BACKEND_URL nao configurado");
+  if (Date.now() - lastBackendSuccessAt < BACKEND_WAKE_AFTER_MS) return;
+  if (backendWakePromise) return backendWakePromise;
+
+  backendWakePromise = (async () => {
+    let lastWakeError = null;
+    for (let attempt = 1; attempt <= BACKEND_WAKE_ATTEMPTS; attempt += 1) {
+      try {
+        await axios.get(`${BACKEND_URL}/`, {
+          timeout: BACKEND_WAKE_TIMEOUT_MS,
+          headers: { Accept: "application/json" },
+        });
+        lastBackendSuccessAt = Date.now();
+        if (attempt > 1) console.log(`[AI] Backend acordou na tentativa ${attempt}.`);
+        return;
+      } catch (error) {
+        lastWakeError = error;
+        if (attempt < BACKEND_WAKE_ATTEMPTS) await sleep(attempt * 1_500);
+      }
+    }
+    throw lastWakeError || new Error("Falha ao acordar backend da IA");
+  })();
+
+  try {
+    await backendWakePromise;
+  } finally {
+    backendWakePromise = null;
+  }
+}
+
 // Config do bot (tempo de resposta / digitacao), lida do Firestore com cache de 60s.
 const CONFIG_DEFAULTS = {
   typingEnabled: true,
@@ -1387,6 +1427,7 @@ async function answerWithBackend(remoteJid, currentMessages) {
     const sessionIdentity = phone
       ? `whatsapp_${phone}`
       : `whatsapp_unresolved_${String(remoteJid).replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 80)}`;
+    await ensureBackendAwake();
     const response = await axiosClient.post(
       `${BACKEND_URL}/ask`,
       {
@@ -1399,6 +1440,7 @@ async function answerWithBackend(remoteJid, currentMessages) {
       },
       INTERNAL_API_TOKEN ? { headers: { "X-Internal-Token": INTERNAL_API_TOKEN } } : undefined
     );
+    lastBackendSuccessAt = Date.now();
 
     let reply = String(response?.data?.resposta || "").trim();
     if (!reply) {
