@@ -33,7 +33,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-10-06.2-experience-photo-intro"
+PROMPT_SCHEMA_VERSION = "2026-10-06.3-experience-photo-followup"
 TEST_LEAD_PHONE = "5500000000000"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
@@ -1932,7 +1932,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-06.2-experience-photo-intro",
+        "build": "2026-10-06.3-experience-photo-followup",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -2261,7 +2261,7 @@ def ask(req: AskRequest) -> AskResponse:
         price_instruction = (
             "O cliente pediu preco/valor explicitamente: responda exatamente ao pedido usando o catalogo real."
             if explicit_price_request
-            else "Esta e uma apresentacao da experiencia: explique como ela funciona sem listar ou antecipar valores. Ofereca os valores apenas como proximo assunto."
+            else "Esta e uma apresentacao da experiencia: explique como ela funciona sem listar ou antecipar valores. Ao final, pergunte naturalmente se o cliente quer ver mais fotos ou conhecer valores e horarios."
         )
         system_prompt += (
             f"\n\nINSTRUCAO DA EXPERIENCIA ATUAL ({category_label}):\n"
