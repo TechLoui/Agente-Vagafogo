@@ -121,6 +121,7 @@ class ReservationFlowTests(unittest.TestCase):
             "Consultar disponibilidade e cotacao no sistema antes de informar vaga ou total."
         ))
         self.assertTrue(main._reply_exposes_internal_workflow("Limite de chamadas de ferramentas excedido"))
+        self.assertTrue(main._reply_exposes_internal_workflow("Total retornado pelo sistema: R$ 320"))
         self.assertFalse(main._reply_exposes_internal_workflow("Vou consultar a disponibilidade para você."))
 
     def test_tool_loop_fallback_answers_credit_card_without_internal_terms(self):
@@ -227,7 +228,6 @@ class ReservationFlowTests(unittest.TestCase):
             "email": "cliente@example.com",
             "cpf": "52998224725",
             "temPet": False,
-            "whatsappMarketingOptIn": False,
         })
         state.availability_fingerprint = main._availability_fingerprint(draft)
         self.assertEqual(main._reservation_flow_snapshot(draft, state)["etapa"], "confirmar_resumo")
@@ -244,6 +244,21 @@ class ReservationFlowTests(unittest.TestCase):
         self.assertEqual(pending_flow["etapa"], "pagamento_pix_pendente")
         self.assertIn("obter_link_pix", pending_flow["ferramentasPermitidas"])
         self.assertNotIn("criar_pix", pending_flow["ferramentasPermitidas"])
+
+    def test_post_booking_preferences_never_reopen_payment(self):
+        state = main.SessionState(current_user_message="Não, somos só nós dois")
+        draft = {"reservaConfirmada": True, "reservaId": "reserva-1"}
+        table_flow = main._reservation_flow_snapshot(draft, state)
+        self.assertEqual(table_flow["etapa"], "preferencia_mesa_pos_reserva")
+        self.assertEqual(table_flow["ferramentasPermitidas"], ["atualizar_preferencias_pos_reserva"])
+
+        draft["juntarMesa"] = False
+        marketing_flow = main._reservation_flow_snapshot(draft, state)
+        self.assertEqual(marketing_flow["etapa"], "marketing_pos_reserva")
+
+        draft["whatsappMarketingOptIn"] = False
+        completed_flow = main._reservation_flow_snapshot(draft, state)
+        self.assertEqual(completed_flow["etapa"], "pos_reserva_concluido")
 
     def test_invalid_cpf_blocks_summary_and_payment(self):
         state = main.SessionState()

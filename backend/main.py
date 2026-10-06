@@ -33,7 +33,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-10-06.6-behavior-controls"
+PROMPT_SCHEMA_VERSION = "2026-10-06.7-post-booking-preferences"
 TEST_LEAD_PHONE = "5500000000000"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
@@ -314,7 +314,7 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
                     "whatsappMarketingOptIn": {"type": "boolean"},
                     "perguntasPersonalizadas": {"type": "array", "items": {"type": "object"}},
                 },
-                "required": ["tipoOferta", "ofertaId", "data", "horariosPorPacote", "participantesPorTipo", "idadesPorTipo", "confirmouCarteirinhaBariatrica", "nome", "email", "cpf", "temPet", "whatsappMarketingOptIn", "perguntasPersonalizadas"],
+                "required": ["tipoOferta", "ofertaId", "data", "horariosPorPacote", "participantesPorTipo", "idadesPorTipo", "confirmouCarteirinhaBariatrica", "nome", "email", "cpf", "temPet"],
                 "additionalProperties": False,
             },
         },
@@ -403,7 +403,25 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
                     "proximaAcao": {"type": "string"},
                     "resumo": {"type": "string"},
                 },
-                "required": ["etapa", "resultado", "marketingOptIn", "resumo"],
+                "required": ["etapa", "resultado", "resumo"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "atualizar_preferencias_pos_reserva",
+            "description": "Registra, somente em uma reserva ja paga e confirmada, a preferencia de juntar com outra reserva e/ou o consentimento opcional de marketing.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reservaId": {"type": "string"},
+                    "juntarMesa": {"type": "boolean"},
+                    "titularOutraReserva": {"type": "string"},
+                    "whatsappMarketingOptIn": {"type": "boolean"},
+                },
+                "required": ["reservaId"],
                 "additionalProperties": False,
             },
         },
@@ -765,6 +783,8 @@ def _reply_exposes_internal_workflow(message: str) -> bool:
         "consultar disponibilidade e cotacao no sistema",
         "evitei repetir a mesma etapa",
         "limite de chamadas de ferramentas",
+        "total retornado pelo sistema",
+        "retornado pelo sistema",
     )
     return any(term in normalized for term in forbidden)
 
@@ -799,6 +819,11 @@ def _is_pure_greeting(message: str) -> bool:
 def _normalize_customer_reply_format(message: str) -> str:
     """Normalize common Markdown artifacts for a cleaner WhatsApp message."""
     text = str(message or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    text = re.sub(
+        r"(?i)total\s+(?:retornado|calculado)\s+(?:pelo|no)\s+sistema\s*:",
+        "Total:",
+        text,
+    )
     text = re.sub(r"(?m)^\s*\\\s*$", "", text)
     text = re.sub(r"(?m)^[ \t]*\\?-\s+", "• ", text)
     text = re.sub(r"\\\*", "*", text)
@@ -1135,7 +1160,6 @@ def _draft_checklist(draft: Dict[str, Any]) -> Dict[str, Any]:
         ("CPF valido", _is_valid_cpf(draft.get("cpf"))),
         ("presenca de pet", isinstance(draft.get("temPet"), bool)),
         ("forma de pagamento", bool(draft.get("formaPagamento"))),
-        ("consentimento de marketing", isinstance(draft.get("whatsappMarketingOptIn"), bool)),
     ]
     missing = [label for label, present in required if not present]
     return {
@@ -1155,14 +1179,12 @@ _AVAILABILITY_IDENTITY_FIELDS = (
     "idadesPorTipo",
     "confirmouCarteirinhaBariatrica",
     "temPet",
-    "perguntasPersonalizadas",
 )
 _SUMMARY_IDENTITY_FIELDS = (
     *_AVAILABILITY_IDENTITY_FIELDS,
     "nome",
     "email",
     "cpf",
-    "whatsappMarketingOptIn",
 )
 
 
@@ -1178,8 +1200,40 @@ def _summary_fingerprint(draft: Dict[str, Any]) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
+def _confirmed_reservation_from_history(messages: List[Dict[str, Any]]) -> str:
+    for item in reversed(messages[-12:]):
+        if item.get("role") != "assistant":
+            continue
+        content = str(item.get("content") or "")
+        normalized = _normalized_customer_message(content)
+        if "pagamento confirmado" not in normalized and "reserva foi concluida com sucesso" not in normalized:
+            continue
+        match = re.search(r"(?im)^c[oó]digo\s*:\s*([A-Za-z0-9-]{8,100})\s*$", content)
+        if match:
+            return match.group(1)
+    return ""
+
+
 def _reservation_flow_snapshot(draft: Dict[str, Any], state: Optional[SessionState] = None) -> Dict[str, Any]:
     """Server-owned booking stage; the model may interpret language, not reorder the flow."""
+    if draft.get("reservaConfirmada") is True and draft.get("reservaId"):
+        if not isinstance(draft.get("juntarMesa"), bool):
+            return {
+                "etapa": "preferencia_mesa_pos_reserva",
+                "proximaAcao": "Interpretar a resposta sobre mesa. Juntar mesa significa somente unir com outra reserva especifica; aceitar mesa compartilhada significa nao. Registrar pela ferramenta sem reabrir o pagamento.",
+                "ferramentasPermitidas": ["atualizar_preferencias_pos_reserva"],
+            }
+        if not isinstance(draft.get("whatsappMarketingOptIn"), bool):
+            return {
+                "etapa": "marketing_pos_reserva",
+                "proximaAcao": "Perguntar uma unica vez se aceita campanhas e novidades pelo WhatsApp, deixando claro que e opcional e que a reserva ja esta confirmada.",
+                "ferramentasPermitidas": ["atualizar_preferencias_pos_reserva"],
+            }
+        return {
+            "etapa": "pos_reserva_concluido",
+            "proximaAcao": "Responder somente ao assunto atual. Nao repetir perguntas de mesa ou marketing.",
+            "ferramentasPermitidas": [],
+        }
     booking_keys = ("canalConclusao", "tipoOferta", "ofertaId", "data", "participantesPorTipo")
     booking_started = any(draft.get(key) not in (None, "", [], {}) for key in booking_keys)
     if not booking_started and not _message_requires_completion_choice(state.current_user_message if state else "", draft):
@@ -1259,7 +1313,6 @@ def _reservation_flow_snapshot(draft: Dict[str, Any], state: Optional[SessionSta
         ("e-mail", bool(draft.get("email"))),
         ("CPF valido", _is_valid_cpf(draft.get("cpf"))),
         ("presenca de pet", isinstance(draft.get("temPet"), bool)),
-        ("consentimento de marketing", isinstance(draft.get("whatsappMarketingOptIn"), bool)),
     )
     missing_personal = [label for label, present in personal_fields if not present]
     if missing_personal:
@@ -1351,8 +1404,9 @@ def _reservation_lead_fields(
         "valorEstimado": availability.get("valor"),
         "pacoteIds": package_ids,
         "atividades": [offer_name] if offer_name else [],
-        "marketingOptIn": draft.get("whatsappMarketingOptIn") is True,
     }
+    if isinstance(draft.get("whatsappMarketingOptIn"), bool):
+        data["marketingOptIn"] = draft.get("whatsappMarketingOptIn") is True
     return {key: value for key, value in data.items() if value not in (None, "", [], {})}
 
 
@@ -1629,6 +1683,41 @@ def _execute_agent_tool(
         })
         _save_payment_lead(state, session_id, mode, merged_arguments, None, "CREDIT_CARD", result)
         return result
+    if name == "atualizar_preferencias_pos_reserva":
+        reservation_id = str(arguments.get("reservaId") or state.reservation_draft.get("reservaId") or "").strip()
+        session_phone = _session_phone(state, session_id)
+        if not reservation_id or not session_phone or state.reservation_draft.get("reservaConfirmada") is not True:
+            return {
+                "atualizado": False,
+                "motivo": "reserva_confirmada_nao_identificada",
+                "orientacao": "Nao registre preferencias antes de o historico conter a confirmacao automatica da reserva.",
+            }
+        payload: Dict[str, Any] = {"reservaId": reservation_id, "telefone": session_phone}
+        for key in ("juntarMesa", "whatsappMarketingOptIn"):
+            if isinstance(arguments.get(key), bool):
+                payload[key] = arguments[key]
+        if str(arguments.get("titularOutraReserva") or "").strip():
+            payload["titularOutraReserva"] = str(arguments.get("titularOutraReserva") or "").strip()[:120]
+        if len(payload) == 2:
+            return {
+                "atualizado": False,
+                "motivo": "preferencia_ausente",
+                "orientacao": "Registre somente a preferencia que o cliente acabou de responder.",
+            }
+        if mode == "test":
+            result = {"atualizado": True, "simulado": True, **payload}
+        else:
+            result = _vagafogo_request(
+                "POST",
+                "/internal/agente/ferramentas/preferencias-pos-reserva",
+                payload,
+            )
+        state.reservation_draft = _merge_draft(
+            state.reservation_draft,
+            {key: value for key, value in payload.items() if key in {"juntarMesa", "titularOutraReserva", "whatsappMarketingOptIn"}},
+        )
+        _persist_reservation_draft(state, session_id, mode)
+        return {**result, "fluxo": _reservation_flow_snapshot(state.reservation_draft, state)}
     if name == "registrar_lead":
         if not _has_commercial_lead_signal(arguments):
             return {
@@ -1973,11 +2062,11 @@ def build_system_prompt(
         f"- Cotacao, disponibilidade confirmada ou dados em coleta ainda fazem parte da nova reserva atual; so trate como reserva existente depois que o sistema confirmar o pagamento e fornecer a reserva. Expressoes como 'essa de agora' retomam o fluxo atual.\n"
         f"- Quando o cliente demonstrar que quer reservar, pergunte uma unica vez se prefere concluir com voce pelo WhatsApp ou pelo site oficial. Registre canalConclusao. 'Contigo', 'com voce', 'com a Jatoba', 'por aqui' e 'aqui' significam WhatsApp. Se escolher site, envie https://vagafogo.com.br/reservar e nao continue pedindo dados; se escolher WhatsApp, prossiga com o checklist. Nao repita a pergunta depois que a escolha estiver clara no checklist ou no historico.\n"
         f"- Atendimento ou compra no balcao nunca garante vaga, horario, mesa ou experiencia. Para ter reserva antecipada garantida, o cliente precisa concluir o pagamento pelo fluxo com voce ou pelo site oficial e aguardar a confirmacao automatica.\n"
-        f"- Em 'juntar mesa', explique que a opcao serve somente para sentar com pessoas de outra compra e pagamento. Acompanhantes desta reserva entram na quantidade. Se for outra reserva, colete o nome do titular e nao garanta a acomodacao conjunta.\n"
-        f"- Se o cliente disser 'so uma mesa', 'uma mesa para nos' ou equivalente, entenda que todos pertencem a esta mesma reserva: juntar mesa e nao. Nao repita essa pergunta.\n"
+        f"- A preferencia 'juntar mesa' e coletada somente depois que o pagamento estiver confirmado. Ela nunca e requisito para consultar vaga, montar resumo, criar PIX ou gerar checkout de cartao. Antes da confirmacao, nao pergunte, nao explique e nao espere essa resposta.\n"
+        f"- Depois da confirmacao, explique que 'juntar mesa' significa sentar com uma outra reserva especifica, feita e paga separadamente, e nesse caso deve ser informado o nome do titular. Isso nao significa aceitar dividir uma mesa grande ou redonda com outros visitantes. Se o cliente disser que nao se importa com outras pessoas na mesa, registre que nao deseja juntar com outra reserva e nao insista.\n"
         f"- Para categorias com perguntarIdade=true, colete uma idade por participante. Para bariatrica, explique que a carteirinha sera apresentada somente na recepcao; nunca peca foto ou envio antecipado.\n"
         f"- Atualmente nao existe categoria, isencao ou desconto especifico para PCD no sistema. Classifique cada participante pelas categorias normais do catalogo, sobretudo pela idade informada: por exemplo, PCD de 14 anos entra na categoria adulto se o catalogo limitar crianca a 12. Pergunte a idade quando faltar e nunca invente uma politica especial.\n"
-        f"- Em qualquer cotacao, copie exatamente as linhas de cotacao e o valor retornados por consultar_disponibilidade. Apresente cada linha como quantidade x preco unitario = subtotal e depois o total retornado. Nunca faca contas mentalmente, nunca some categorias por conta propria e nunca altere a classificacao retornada.\n"
+        f"- Em qualquer cotacao, use as linhas e o valor calculados por consultar_disponibilidade. Apresente cada linha como quantidade x preco unitario = subtotal e finalize apenas com 'Total: R$ ...'. Nunca diga 'total retornado pelo sistema', 'valor calculado pelo sistema' nem exponha termos tecnicos ou internos. Nunca faca contas mentalmente, nunca some categorias por conta propria e nunca altere a classificacao retornada.\n"
         f"- Antes do pagamento, repita experiencia, data, horario, participantes, valor e dados do cliente e obtenha confirmacao explicita. Registre confirmouResumo=true somente quando o cliente confirmar claramente esse resumo; se qualquer dado mudar depois, apresente e confirme um novo resumo.\n"
         f"- Nunca solicite numero, validade ou CVV do cartao; para cartao, envie somente o link seguro do site.\n"
         f"- Nunca envie URL do Asaas ou de outro provedor. PIX e somente QR Code e copia e cola; cartao usa somente vagafogo.com.br.\n"
@@ -1985,7 +2074,9 @@ def build_system_prompt(
         f"- Se o cliente pedir um link, pagina separada, site ou forma de abrir o PIX no navegador depois que ele ja foi criado, use obter_link_pix. Apresente o link com acolhimento, diga apenas que e o mesmo PIX enviado por aqui e que a confirmacao sera automatica; nunca use linguagem tecnica como 'nao cria nova cobranca'.\n"
         f"- Depois de criar um PIX, nunca chame a ferramenta novamente para a mesma reserva e nunca reenvie a cobranca. Aguarde o webhook.\n"
         f"- O pagamento e confirmado automaticamente. Nunca peca comprovante; apos o webhook, o sistema envia o resumo e a confirmacao da reserva. Antes disso, nao diga que a reserva esta garantida.\n"
-        f"- Separe consentimento operacional de marketing. Marketing so e true com aceite explicito.\n"
+        f"- Separe consentimento operacional de marketing. Nunca pergunte sobre campanhas antes do pagamento: essa preferencia e opcional e so pode ser solicitada depois que a reserva estiver confirmada. Marketing so e true com aceite explicito e a falta dessa resposta jamais bloqueia a reserva.\n"
+        f"- Quando o historico trouxer 'Pagamento confirmado' e o codigo da reserva, use atualizar_preferencias_pos_reserva para gravar as respostas posteriores. Primeiro conclua a preferencia de mesa; depois pergunte marketing uma unica vez. Nunca volte a cotacao, resumo ou pagamento.\n"
+        f"- Se o cliente disser que aceita uma mesa grande, redonda ou compartilhada com outros visitantes, isso NAO e juntar mesa com outra reserva: registre juntarMesa=false. JuntarMesa=true exige uma outra reserva especifica e o nome do titular; se nao houver esse nome, explique a diferenca em uma frase curta.\n"
         f"- O telefone do WhatsApp ja esta disponivel pela sessao; nao obrigue o cliente a repeti-lo.\n"
         f"- Assim que houver o primeiro sinal comercial, chame registrar_lead. O mesmo lead fica visivel no CRM e deve ser atualizado com os novos dados ao longo de todo o atendimento.\n"
         f"- Antes de cada resposta final em que houver novos dados comerciais, atualize esse mesmo lead considerando todo o atendimento. Ele e unico por telefone; nunca tente criar varios leads durante a conversa.\n"
@@ -2042,7 +2133,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-06.6-behavior-controls",
+        "build": "2026-10-06.7-post-booking-preferences",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -2273,6 +2364,17 @@ def ask(req: AskRequest) -> AskResponse:
         # que o agente solicite novamente dados ja coletados.
         _hydrate_reservation_draft(state, session_id, req.mode)
 
+        # A confirmacao transacional e enviada pelo gateway e permanece no
+        # historico temporario. Ela abre exclusivamente a coleta opcional
+        # pos-reserva, sem ressuscitar nem bloquear o fluxo de pagamento.
+        confirmed_reservation_id = _confirmed_reservation_from_history(state.messages)
+        if confirmed_reservation_id:
+            state.reservation_draft = _merge_draft(
+                state.reservation_draft,
+                {"reservaConfirmada": True, "reservaId": confirmed_reservation_id},
+            )
+            _persist_reservation_draft(state, session_id, req.mode)
+
         # A escolha do canal e uma etapa funcional, nao apenas uma sugestao ao
         # modelo. Uma resposta explicita e persistida antes da proxima inferencia.
         completion_channel = _completion_channel_from_message(req.pergunta)
@@ -2282,17 +2384,6 @@ def ask(req: AskRequest) -> AskResponse:
                 {"canalConclusao": completion_channel},
             )
             _persist_reservation_draft(state, session_id, req.mode)
-
-        # Respostas como "seremos só nós três" encerram a pergunta sobre
-        # juntar mesa. O servidor grava a resposta obrigatória antes da IA para
-        # que ela nunca volte a fazer a mesma pergunta.
-        declined_table_merge = _message_declines_table_merge(req.pergunta) or any(
-            item.get("role") == "user"
-            and _message_declines_table_merge(str(item.get("content") or ""))
-            for item in state.messages[-12:]
-        )
-        if declined_table_merge:
-            _apply_table_merge_decline(state, session_id, req.mode)
 
         # Garante que o acompanhamento apareca no CRM ja no primeiro sinal
         # comercial, mesmo antes de a IA terminar as demais consultas do turno.

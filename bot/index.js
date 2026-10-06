@@ -62,7 +62,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-06.2-configurable-behavior";
+const BUILD = "2026-10-06.3-reprocess-unanswered";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -2503,6 +2503,35 @@ app.get("/api/contacts/:jid/messages", requireUserOrService, async (req, res) =>
 
 app.post("/api/contacts/:jid/read", requireUserOrService, async (req, res) => {
   res.json({ ok: await conv.markRead(req.params.jid) });
+});
+
+app.post("/api/contacts/:jid/reprocess", requireUserOrService, async (req, res) => {
+  const jid = String(req.params.jid || "").trim();
+  if (!jid || !ready) {
+    return res.status(503).json({ ok: false, error: ready ? "INVALID_CONTACT" : "WHATSAPP_NOT_READY" });
+  }
+  const mode = await getContactMode(jid);
+  if (mode !== "bot") {
+    return res.status(409).json({ ok: false, error: "CONTACT_NOT_IN_BOT_MODE" });
+  }
+  if (pendingReplies.has(jid)) {
+    return res.status(202).json({ ok: true, queued: true, alreadyPending: true });
+  }
+  const messages = await conv.getMessages(jid);
+  const trailing = [];
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message?.from !== "client") break;
+    const text = String(message.text || "").trim();
+    if (text) trailing.unshift({ id: message.id, ts: message.ts, text });
+  }
+  const requestedLimit = Math.max(1, Math.min(10, Number(req.body?.limit || 2)));
+  const selected = trailing.slice(-requestedLimit);
+  if (!selected.length) {
+    return res.status(409).json({ ok: false, error: "NO_UNANSWERED_CLIENT_MESSAGES" });
+  }
+  selected.forEach((message) => queueForReply(jid, message));
+  res.status(202).json({ ok: true, queued: true, messages: selected.length });
 });
 
 app.post("/api/contacts/:jid/mode", requireUserOrService, async (req, res) => {
