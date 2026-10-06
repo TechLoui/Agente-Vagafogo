@@ -62,7 +62,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-05.2-past-reservation-guard";
+const BUILD = "2026-10-05.3-human-handoff-alerts";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -949,23 +949,41 @@ function isExplicitHumanHandoffRequest(value) {
     || /^(atendente|atendimento humano|falar com atendente)$/i.test(normalized);
 }
 
-async function handoffRequestedByCustomer(remoteJid, phone, contactName) {
-  const confirmation = "Claro! Encaminhei seu atendimento para nossa equipe. Assim que alguém estiver disponível, continuará por aqui com as informações que você já enviou.";
+function normalizeHumanHandoff(value = {}) {
+  const allowedReasons = new Set([
+    "alteracao_reserva",
+    "cancelamento_reserva",
+    "problema_pagamento",
+    "solicitacao_cliente",
+    "excecao_operacional",
+  ]);
+  const reason = String(value?.motivo || "excecao_operacional").trim().toLowerCase();
+  return {
+    motivo: allowedReasons.has(reason) ? reason : "excecao_operacional",
+    resumo: String(value?.resumo || "Atendimento depende da equipe.").trim().slice(0, 600),
+  };
+}
+
+async function notifyHumanHandoffWithRetry(payload, attempt = 0) {
+  const delivered = await notifyMainBackend("/internal/agente/eventos/atendimento-humano", payload);
+  if (delivered || attempt >= 2) return delivered;
+  const timer = setTimeout(
+    () => void notifyHumanHandoffWithRetry(payload, attempt + 1),
+    attempt === 0 ? 15_000 : 60_000,
+  );
+  timer.unref?.();
+  return false;
+}
+
+async function activateHumanHandoff(remoteJid, phone, contactName, handoffValue, sourceMessageId, lastMessage) {
+  const handoff = normalizeHumanHandoff(handoffValue);
+  const sourceId = String(sourceMessageId || `handoff-${phone || remoteJid}-${Date.now()}`).slice(0, 180);
   await setContactMode(remoteJid, "human", {
     phone,
     name: contactName,
-    reason: "cliente_solicitou_atendente",
-    updatedBy: "customer",
+    reason: handoff.motivo,
+    updatedBy: "bot_handoff",
   });
-  const sent = await humanizedSend(remoteJid, confirmation);
-  if (sent.ok) {
-    await conv.addMessage(remoteJid, { from: "bot", text: confirmation });
-  } else {
-    await conv.addMessage(remoteJid, {
-      from: "bot",
-      text: `⚠️ Atendimento humano solicitado, mas a confirmação não foi entregue (${sent.error}).`,
-    });
-  }
   await conv.setStatus(remoteJid, "human", {
     lastActivityAt: Date.now(),
     unread: 1,
@@ -974,15 +992,44 @@ async function handoffRequestedByCustomer(remoteJid, phone, contactName) {
     inactivityLastSentAt: null,
     suspendedAt: null,
   });
-  if (phone) {
-    await notifyMainBackend("/internal/agente/ferramentas/lead", {
-      sessionId: `whatsapp_${phone}`,
-      telefone: phone,
-      nome: contactName || undefined,
-      etapa: "atendimento_humano",
-      resultado: "atendimento_humano",
-      motivo: "cliente_solicitou_atendente",
-      proximaAcao: "Equipe deve assumir e continuar o atendimento pelo WhatsApp",
+  if (!phone) return;
+  await notifyMainBackend("/internal/agente/ferramentas/lead", {
+    sessionId: `whatsapp_${phone}`,
+    telefone: phone,
+    nome: contactName || undefined,
+    etapa: "atendimento_humano",
+    resultado: "atendimento_humano",
+    motivo: handoff.motivo,
+    proximaAcao: "Equipe deve assumir e continuar o atendimento pelo WhatsApp",
+    resumo: handoff.resumo,
+  });
+  await notifyHumanHandoffWithRetry({
+    telefone: phone,
+    nome: contactName || undefined,
+    motivo: handoff.motivo,
+    resumo: handoff.resumo,
+    ultimaMensagem: String(lastMessage || "").trim().slice(0, 500),
+    sourceMessageId: sourceId,
+  });
+}
+
+async function handoffRequestedByCustomer(remoteJid, phone, contactName, sourceMessageId, lastMessage) {
+  const confirmation = "Claro! Encaminhei seu atendimento para nossa equipe. Assim que alguém estiver disponível, continuará por aqui com as informações que você já enviou.";
+  await activateHumanHandoff(
+    remoteJid,
+    phone,
+    contactName,
+    { motivo: "solicitacao_cliente", resumo: "Cliente solicitou atendimento de uma pessoa da equipe." },
+    sourceMessageId,
+    lastMessage,
+  );
+  const sent = await humanizedSend(remoteJid, confirmation);
+  if (sent.ok) {
+    await conv.addMessage(remoteJid, { from: "bot", text: confirmation });
+  } else {
+    await conv.addMessage(remoteJid, {
+      from: "bot",
+      text: `⚠️ Atendimento humano solicitado, mas a confirmação não foi entregue (${sent.error}).`,
     });
   }
 }
@@ -1373,6 +1420,9 @@ async function answerWithBackend(remoteJid, currentMessages) {
     }
 
     const media = response?.data?.media;
+    const handoff = response?.data?.handoff && typeof response.data.handoff === "object"
+      ? response.data.handoff
+      : null;
     if (!media) {
       const compactedReply = compactReplyAgainstRecentBot(reply, storedHistory);
       if (!compactedReply) {
@@ -1422,6 +1472,18 @@ async function answerWithBackend(remoteJid, currentMessages) {
     }
     if (sent.ok) {
       await conv.addMessage(remoteJid, { from: "bot", text: reply });
+      if (handoff) {
+        const sourceMessageId = [...entries].reverse().find((item) => item?.id)?.id;
+        await activateHumanHandoff(
+          remoteJid,
+          phone,
+          contactName,
+          handoff,
+          sourceMessageId,
+          pergunta,
+        );
+        return;
+      }
       const customerDeferred = isCustomerDeferringDecision(pergunta);
       const customerCompletedVisit = isCustomerReferringToCompletedVisit(pergunta);
       // Bot respondeu -> sem bolinha de notificacao nesta conversa.
@@ -1889,7 +1951,7 @@ async function handleIncomingMessage(msg) {
   });
 
   if (podeResponder && isExplicitHumanHandoffRequest(text)) {
-    await handoffRequestedByCustomer(remoteJid, phone, contactName);
+    await handoffRequestedByCustomer(remoteJid, phone, contactName, msgId || storedMessage.id, text);
     return;
   }
 

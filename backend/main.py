@@ -154,6 +154,7 @@ class SessionState:
     payment_fingerprint: str = ""
     payment_created: bool = False
     outbound_media: Optional[Dict[str, Any]] = None
+    handoff_request: Optional[Dict[str, Any]] = None
     forced_reply: Optional[str] = None
     contact_name_hint: str = ""
     verified_phone: str = ""
@@ -399,6 +400,25 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
                     "resumo": {"type": "string"},
                 },
                 "required": ["etapa", "resultado", "marketingOptIn", "resumo"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "encaminhar_atendimento_humano",
+            "description": "Pausa o bot e solicita atendimento da equipe. Use quando a demanda exigir acao humana, como alterar ou cancelar reserva existente, tratar excecao operacional, problema de pagamento nao resolvido pelas ferramentas ou quando o cliente pedir um atendente.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "motivo": {
+                        "type": "string",
+                        "enum": ["alteracao_reserva", "cancelamento_reserva", "problema_pagamento", "solicitacao_cliente", "excecao_operacional"],
+                    },
+                    "resumo": {"type": "string", "description": "Resumo curto e objetivo do que a equipe precisa fazer."},
+                },
+                "required": ["motivo", "resumo"],
                 "additionalProperties": False,
             },
         },
@@ -729,6 +749,35 @@ def _is_customer_referring_to_completed_visit(message: str) -> bool:
         r"\b(visita|reserva) ja (aconteceu|foi realizada|foi utilizada)\b",
     )
     return any(re.search(pattern, normalized) for pattern in patterns)
+
+
+def _detect_human_support_reason(message: str) -> Optional[str]:
+    """Detect clear operational requests that the bot cannot execute itself."""
+    normalized = _normalized_customer_message(message)
+    if not normalized:
+        return None
+    reservation_context = bool(re.search(r"\b(reserva|reservei|agendamento|ingresso)\b", normalized))
+    if reservation_context and re.search(r"\b(cancelar|cancelamento|estornar|estorno|reembolso)\b", normalized):
+        return "cancelamento_reserva"
+    if reservation_context and re.search(
+        r"\b(mudar|trocar|alterar|remarcar|reagendar|corrigir)\b.{0,60}\b(data|dia|horario|hora|nome|titular|pessoa|participante)\b",
+        normalized,
+    ):
+        return "alteracao_reserva"
+    if reservation_context and re.search(
+        r"\b(data|dia|horario|hora|nome|titular|pessoa|participante)\b.{0,60}\b(mudar|trocar|alterar|remarcar|reagendar|corrigir)\b",
+        normalized,
+    ):
+        return "alteracao_reserva"
+    return None
+
+
+def _reply_claims_human_handoff(message: str) -> bool:
+    normalized = _normalized_customer_message(message)
+    return bool(
+        re.search(r"\b(encaminhei|encaminhar|transferi|transferir)\b", normalized)
+        and re.search(r"\b(equipe|atendente|atendimento humano)\b", normalized)
+    )
 
 
 def _lead_can_close_after_acknowledgement(state: SessionState) -> bool:
@@ -1238,6 +1287,18 @@ def _execute_agent_tool(
     if not is_operator and name in internal_tools:
         return {"error": "acesso_interno_negado"}
     operator_phone = _session_phone(state, session_id)
+    if name == "encaminhar_atendimento_humano":
+        reason = str(arguments.get("motivo") or "excecao_operacional").strip()[:80]
+        summary = str(arguments.get("resumo") or state.current_user_message or "Atendimento depende da equipe.").strip()[:600]
+        state.handoff_request = {
+            "motivo": reason,
+            "resumo": summary,
+        }
+        return {
+            "encaminhado": True,
+            "motivo": reason,
+            "orientacao": "Informe brevemente que a equipe continuara pelo mesmo WhatsApp. Nao prometa prazo, nao diga que a alteracao ja foi feita e nao faca outra pergunta.",
+        }
     if name == "consultar_reservas_internas":
         return _vagafogo_request(
             "POST",
@@ -1770,6 +1831,7 @@ def build_system_prompt(
         f"- Quando uma duvida estiver resolvida e o cliente responder apenas com agradecimento, confirmacao curta ou despedida, encerre imediatamente como atendimento_concluido/duvida_resolvida. Nao aguarde duas horas nesse caso.\n"
         f"- Se o cliente disser que vai decidir, pensar, alinhar com outras pessoas, retornar depois ou chamar se resolver ir, responda brevemente e sem nova pergunta. Encerre o ciclo atual sem reserva e nao solicite retomada automatica; preserve o contexto para quando ele voltar por iniciativa propria.\n"
         f"- Se o cliente informar que aquela reserva e antiga ou que a visita ja aconteceu, reconheca o engano de forma breve, nao ofereca outro assunto e nao faca nenhuma pergunta. Encerre o atendimento como visita_ja_realizada, sem retomadas automaticas.\n"
+        f"- Alteracao ou cancelamento de reserva existente, excecao operacional e solicitacao de atendente exigem encaminhar_atendimento_humano. A ferramenta pausa o bot e avisa a equipe; nunca diga que encaminhou sem chama-la. Depois, diga apenas que a equipe continuara pelo mesmo WhatsApp, sem prometer prazo nem afirmar que a mudanca ja foi concluida.\n"
         f"- Nao encerre por agradecimento se houver dados obrigatorios, confirmacao ou pagamento pendente. Esses casos continuam em acompanhamento. Sem resposta, o gateway faz duas retomadas educadas dentro da janela permitida e so depois suspende; pagamento confirmado fecha automaticamente pelo webhook.\n"
         f"- Saudacoes, recados, fornecedores, curriculos, avisos e assuntos sem relacao com reserva ou duvidas das experiencias nao sao leads; nao chame registrar_lead nesses casos.\n"
         f"- Para etapa e resultado do lead, use apenas os valores enumerados pela ferramenta; nunca invente tags ou sinonimos.\n"
@@ -1796,6 +1858,7 @@ class AskResponse(BaseModel):
     resposta: str
     session_id: str
     media: Optional[Dict[str, Any]] = None
+    handoff: Optional[Dict[str, Any]] = None
 
 
 class PromptRequest(BaseModel):
@@ -1818,7 +1881,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-05.2-past-reservation-guard",
+        "build": "2026-10-05.3-human-handoff-alerts",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -2019,6 +2082,7 @@ def ask(req: AskRequest) -> AskResponse:
     if contact_name:
         state.contact_name_hint = contact_name
     state.outbound_media = None
+    state.handoff_request = None
     state.forced_reply = None
     state.internal_turn += 1
     state.current_user_message = req.pergunta.strip()
@@ -2117,6 +2181,14 @@ def ask(req: AskRequest) -> AskResponse:
     )
     answer = _normalize_customer_reply_format(answer)
 
+    if not is_internal_operator and state.handoff_request is None:
+        detected_handoff_reason = _detect_human_support_reason(req.pergunta)
+        if detected_handoff_reason or _reply_claims_human_handoff(answer):
+            state.handoff_request = {
+                "motivo": detected_handoff_reason or "excecao_operacional",
+                "resumo": req.pergunta.strip()[:600],
+            }
+
     # Uma despedida inequivoca apos uma duvida resolvida fecha o acompanhamento
     # sem apagar o historico temporario. Fluxos de reserva ou pagamento ainda
     # pendentes permanecem abertos e continuam sujeitos a retomada/inatividade.
@@ -2153,7 +2225,12 @@ def ask(req: AskRequest) -> AskResponse:
     if len(state.messages) > MAX_HISTORY_MESSAGES:
         state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
 
-    return AskResponse(resposta=answer, session_id=session_id, media=state.outbound_media)
+    return AskResponse(
+        resposta=answer,
+        session_id=session_id,
+        media=state.outbound_media,
+        handoff=state.handoff_request,
+    )
 
 
 if __name__ == "__main__":

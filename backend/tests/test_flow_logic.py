@@ -42,6 +42,21 @@ class ReservationFlowTests(unittest.TestCase):
         self.assertTrue(main._is_customer_referring_to_completed_visit("Essa reserva ja passou"))
         self.assertFalse(main._is_customer_referring_to_completed_visit("Ja fui ao site e quero reservar para amanha"))
 
+    def test_existing_reservation_change_requires_human_support(self):
+        self.assertEqual(
+            main._detect_human_support_reason("Fiz uma reserva para 10/10, mas preciso mudar para o dia 11/10"),
+            "alteracao_reserva",
+        )
+        self.assertEqual(
+            main._detect_human_support_reason("Quero cancelar minha reserva e pedir reembolso"),
+            "cancelamento_reserva",
+        )
+        self.assertIsNone(main._detect_human_support_reason("Qual o horario do brunch?"))
+
+    def test_handoff_claim_in_reply_is_detected_as_safety_net(self):
+        self.assertTrue(main._reply_claims_human_handoff("Encaminhei seu atendimento para nossa equipe."))
+        self.assertFalse(main._reply_claims_human_handoff("Nossa equipe funciona todos os dias."))
+
     def test_opening_prompt_introduces_jatoba_and_consolidates_the_batch(self):
         prompt = main.build_system_prompt("Prompt base", is_opening_turn=True)
         self.assertIn("primeira resposta visivel desta conversa: sim", prompt)
