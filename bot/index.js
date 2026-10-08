@@ -21,9 +21,11 @@ const conv = require("./conversationsStore");
 const outboundIdempotency = require("./outboundIdempotencyStore");
 const contactControlStore = require("./contactControlStore");
 const {
+  humanAutoReturnDeadline,
   isCustomerDeferringDecision,
   isCustomerReferringToCompletedVisit,
   nextInactivityStage,
+  shouldAutoReturnHuman,
   shouldAwaitClient,
 } = require("./conversationLifecycle");
 
@@ -63,7 +65,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-06.3-reprocess-unanswered";
+const BUILD = "2026-10-08.1-human-auto-return";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -97,9 +99,9 @@ const AUTH_ON_DISK = envFlag("AUTH_ON_DISK", false);
 const CONFIG_COLLECTION = stripQuotes(process.env.CONFIG_COLLECTION || "atom_chatbot") || "atom_chatbot";
 const CONFIG_DOC = stripQuotes(process.env.CONFIG_DOC || "config") || "config";
 
-// Atendimento humano: controle 100% EXPLICITO pelo painel (botoes Assumir/Devolver),
-// com apenas o modo persistido no Firestore. O conteudo fica na memoria. Sem pausa automatica por fromMe nem
-// retomada por inatividade (essa logica automatica era a fonte dos travamentos).
+// Atendimento humano: o modo e persistido no Firestore e pode ser assumido ou
+// devolvido pelo painel. Handoffs sem atividade retornam ao bot no prazo
+// configurado; qualquer mensagem do cliente ou do atendente reinicia o prazo.
 // Janela de seguranca: um fromMe que chega logo apos o bot enviar para o MESMO
 // contato e o eco da propria mensagem do bot (corrida de evento do Baileys),
 // nao um atendente humano. Evita o bot "assumir" as proprias respostas.
@@ -294,7 +296,18 @@ async function setContactMode(jid, mode, extra = {}) {
     contactModes.delete(jid);
     saved = { jid, mode, updatedAt: Date.now() };
   } else {
-    saved = await contactControlStore.save(jid, mode, extra);
+    const current = contactModes.get(jid) || {};
+    const mergedExtra = { ...current, ...extra };
+    if (mode === "human") {
+      const config = await getBotConfig();
+      const timeoutMinutes = Math.max(1, Math.min(1440, Number(config.humanHandoffAutoReturnMinutes || 20)));
+      mergedExtra.autoReturnAt = Number.isFinite(Number(extra.autoReturnAt)) && Number(extra.autoReturnAt) > 0
+        ? Number(extra.autoReturnAt)
+        : Date.now() + timeoutMinutes * 60 * 1000;
+    } else {
+      mergedExtra.autoReturnAt = null;
+    }
+    saved = await contactControlStore.save(jid, mode, mergedExtra);
     contactModes.set(jid, saved);
   }
   const phone = normalizeRealPhone(extra.phone);
@@ -310,6 +323,62 @@ async function setContactMode(jid, mode, extra = {}) {
     pendingReplies.delete(jid);
   }
   return saved;
+}
+
+async function refreshHumanAutoReturn(jid, extra = {}) {
+  await ensureContactModesLoaded();
+  const current = contactModes.get(jid);
+  if (current?.mode !== "human") return false;
+  await setContactMode(jid, "human", {
+    ...current,
+    ...extra,
+    autoReturnAt: null,
+  });
+  return true;
+}
+
+let humanAutoReturnSweepRunning = false;
+async function notifyAutomaticBotReturnWithRetry(payload, attempt = 0) {
+  const delivered = await notifyMainBackend("/internal/agente/eventos/retorno-bot", payload);
+  if (delivered || attempt >= 2) return delivered;
+  const timer = setTimeout(
+    () => void notifyAutomaticBotReturnWithRetry(payload, attempt + 1),
+    attempt === 0 ? 15_000 : 60_000,
+  );
+  timer.unref?.();
+  return false;
+}
+
+async function processHumanAutoReturns() {
+  if (humanAutoReturnSweepRunning) return;
+  humanAutoReturnSweepRunning = true;
+  try {
+    await ensureContactModesLoaded();
+    const config = await getBotConfig();
+    const timeoutMinutes = Math.max(1, Math.min(1440, Number(config.humanHandoffAutoReturnMinutes || 20)));
+    const now = Date.now();
+    for (const [jid, snapshot] of [...contactModes.entries()]) {
+      if (!shouldAutoReturnHuman(snapshot, now, timeoutMinutes)) continue;
+      const current = contactModes.get(jid);
+      if (!current || current.mode !== "human") continue;
+      if (humanAutoReturnDeadline(current, timeoutMinutes) !== humanAutoReturnDeadline(snapshot, timeoutMinutes)) continue;
+      const phone = normalizeRealPhone(current.phone) || knownPhones.get(jid) || phoneFromJid(jid) || "";
+      const name = normalizeContactName(current.name) || knownNames.get(jid) || null;
+      await setContactMode(jid, "bot", { phone, name, updatedBy: "auto_return" });
+      if (phone) {
+        void notifyAutomaticBotReturnWithRetry({
+          telefone: phone,
+          nome: name || undefined,
+          motivo: current.reason || "atendimento_humano",
+        });
+      }
+      if (LOG_LIFECYCLE) console.log("[HANDOFF] Contato devolvido automaticamente ao bot:", jid);
+    }
+  } catch (error) {
+    console.error("[HANDOFF] Falha ao processar retornos automaticos:", error?.message || error);
+  } finally {
+    humanAutoReturnSweepRunning = false;
+  }
 }
 
 function getContact(jid) {
@@ -877,6 +946,7 @@ const CONFIG_DEFAULTS = {
   followupStartTime: "07:45",
   followupEndTime: "18:00",
   followupTimezone: "America/Sao_Paulo",
+  humanHandoffAutoReturnMinutes: 20,
   inactivityEnabled: INACTIVITY_ENABLED,
   inactivityFirstMinutes: Math.round(INACTIVITY_FIRST_MS / 60000),
   inactivitySecondMinutes: Math.round(INACTIVITY_SECOND_MS / 60000),
@@ -917,6 +987,9 @@ async function getBotConfig() {
         followupStartTime: /^\d{2}:\d{2}$/.test(String(d.followupStartTime || "")) ? String(d.followupStartTime) : CONFIG_DEFAULTS.followupStartTime,
         followupEndTime: /^\d{2}:\d{2}$/.test(String(d.followupEndTime || "")) ? String(d.followupEndTime) : CONFIG_DEFAULTS.followupEndTime,
         followupTimezone: String(d.followupTimezone || CONFIG_DEFAULTS.followupTimezone).slice(0, 80),
+        humanHandoffAutoReturnMinutes: Math.max(1, Math.min(1440, Number.isFinite(d.humanHandoffAutoReturnMinutes)
+          ? d.humanHandoffAutoReturnMinutes
+          : CONFIG_DEFAULTS.humanHandoffAutoReturnMinutes)),
         inactivityEnabled: d.inactivityEnabled !== undefined ? !!d.inactivityEnabled : CONFIG_DEFAULTS.inactivityEnabled,
         inactivityFirstMinutes,
         inactivitySecondMinutes,
@@ -1914,6 +1987,7 @@ async function handleIncomingMessage(msg) {
         from: "agent",
         text: aText,
       });
+      await refreshHumanAutoReturn(remoteJid, { updatedBy: "human_reply" });
     }
     return;
   }
@@ -1976,6 +2050,7 @@ async function handleIncomingMessage(msg) {
         sourceId: msgId,
         sourceTimestamp: messageTimestampMs(msg),
       });
+      if (humano) await refreshHumanAutoReturn(remoteJid, { phone, name: contactName, updatedBy: "client_activity" });
 
       if (m && m.audioMessage && podeResponder) {
         // Orienta para texto ou para o fluxo oficial do site. Cooldown evita
@@ -2032,6 +2107,7 @@ async function handleIncomingMessage(msg) {
     sourceId: msgId,
     sourceTimestamp: messageTimestampMs(msg),
   });
+  if (humano) await refreshHumanAutoReturn(remoteJid, { phone, name: contactName, updatedBy: "client_activity" });
 
   if (podeResponder && isExplicitHumanHandoffRequest(text)) {
     await handoffRequestedByCustomer(remoteJid, phone, contactName, msgId || storedMessage.id, text);
@@ -2400,7 +2476,12 @@ app.post("/api/whatsapp/send", requireService, async (req, res) => {
     if (!sent.ok) {
       return res.status(502).json({ ok: false, error: sent.error });
     }
-    await conv.setStatus(jid, "human", { lastActivityAt: Date.now() });
+    await setContactMode(jid, "human", {
+      phone: req.body?.phone || knownPhones.get(jid) || phoneFromJid(jid),
+      name: req.body?.name || knownNames.get(jid),
+      reason: "manual_reply",
+      updatedBy: "panel_reply",
+    });
     res.json({ ok: true, messageId: sent.messageId || null, duplicate: sent.duplicate === true });
   } catch (e) {
     res.status(500).json({ ok: false, error: e?.message || String(e) });
@@ -2669,8 +2750,11 @@ app.listen(PORT, () => {
   conversationPurgeTimer.unref?.();
   const inactivityTimer = setInterval(() => void processInactiveConversations(), INACTIVITY_SWEEP_MS);
   inactivityTimer.unref?.();
+  const humanAutoReturnTimer = setInterval(() => void processHumanAutoReturns(), 30_000);
+  humanAutoReturnTimer.unref?.();
   void ensureContactModesLoaded().catch((error) => {
     console.error("[contact-controls] Indisponivel; envios permanecerao bloqueados ate recuperar:", error?.message || error);
   });
+  void processHumanAutoReturns();
   void startWhatsApp();
 });

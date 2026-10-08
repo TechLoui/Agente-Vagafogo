@@ -1,9 +1,11 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
+  humanAutoReturnDeadline,
   isCustomerDeferringDecision,
   isCustomerReferringToCompletedVisit,
   nextInactivityStage,
+  shouldAutoReturnHuman,
   shouldAwaitClient,
 } = require("../conversationLifecycle");
 
@@ -68,4 +70,19 @@ test("inatividade atrasada vai direto para suspensao sem mandar dois textos junt
     reminderAtMs: 75 * 60 * 1000,
     suspendAtMs: 120 * 60 * 1000,
   }), 3);
+});
+
+test("atendimento humano retorna ao bot no prazo persistido", () => {
+  const control = { mode: "human", updatedAt: 1_000, autoReturnAt: 21_000 };
+  assert.equal(humanAutoReturnDeadline(control, 20), 21_000);
+  assert.equal(shouldAutoReturnHuman(control, 20_999, 20), false);
+  assert.equal(shouldAutoReturnHuman(control, 21_000, 20), true);
+});
+
+test("controles antigos sem prazo usam a ultima atividade e o tempo configurado", () => {
+  const control = { mode: "human", updatedAt: 10_000 };
+  assert.equal(humanAutoReturnDeadline(control, 20), 1_210_000);
+  assert.equal(shouldAutoReturnHuman(control, 1_209_999, 20), false);
+  assert.equal(shouldAutoReturnHuman(control, 1_210_000, 20), true);
+  assert.equal(shouldAutoReturnHuman({ mode: "blocked", updatedAt: 10_000 }, 9_999_999, 20), false);
 });

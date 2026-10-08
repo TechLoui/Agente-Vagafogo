@@ -61,10 +61,26 @@ function nextInactivityStage({
   return 0;
 }
 
+function humanAutoReturnDeadline(control, timeoutMinutes) {
+  if (!control || control.mode !== "human") return 0;
+  const explicitDeadline = Number(control.autoReturnAt || 0);
+  if (Number.isFinite(explicitDeadline) && explicitDeadline > 0) return explicitDeadline;
+  const updatedAt = Number(control.updatedAt || 0);
+  const minutes = Math.max(1, Number(timeoutMinutes || 20));
+  return updatedAt > 0 ? updatedAt + minutes * 60 * 1000 : 0;
+}
+
+function shouldAutoReturnHuman(control, now = Date.now(), timeoutMinutes = 20) {
+  const deadline = humanAutoReturnDeadline(control, timeoutMinutes);
+  return deadline > 0 && Number(now) >= deadline;
+}
+
 module.exports = {
+  humanAutoReturnDeadline,
   isCustomerDeferringDecision,
   isCustomerReferringToCompletedVisit,
   nextInactivityStage,
   normalizeLifecycleText,
+  shouldAutoReturnHuman,
   shouldAwaitClient,
 };

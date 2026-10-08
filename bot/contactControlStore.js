@@ -35,6 +35,9 @@ async function save(jid, mode, extra = {}) {
     reason: extra.reason || null,
     updatedAt: Date.now(),
     updatedBy: extra.updatedBy || null,
+    autoReturnAt: Number.isFinite(Number(extra.autoReturnAt)) && Number(extra.autoReturnAt) > 0
+      ? Number(extra.autoReturnAt)
+      : null,
   };
   const collection = col();
   if (!collection) throw new Error("CONTACT_CONTROLS_STORAGE_UNAVAILABLE");

@@ -2235,6 +2235,7 @@ class ConfigRequest(BaseModel):
     followupStartTime: Optional[str] = Field(None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     followupEndTime: Optional[str] = Field(None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     followupTimezone: Optional[str] = Field(None, min_length=1, max_length=80)
+    humanHandoffAutoReturnMinutes: Optional[int] = Field(None, ge=1, le=1440)
     inactivityEnabled: Optional[bool] = None
     inactivityFirstMinutes: Optional[int] = Field(None, ge=5, le=1440)
     inactivitySecondMinutes: Optional[int] = Field(None, ge=10, le=2880)
