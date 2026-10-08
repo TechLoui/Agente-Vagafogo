@@ -33,7 +33,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-10-06.8-contextual-emojis"
+PROMPT_SCHEMA_VERSION = "2026-10-08.1-brunch-advance-only"
 TEST_LEAD_PHONE = "5500000000000"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
@@ -2061,7 +2061,8 @@ def build_system_prompt(
         f"- O historico temporario pode ser restaurado depois de um reinicio e complementa o checklist estruturado. Antes de perguntar algo, considere ambos e nunca peca novamente experiencia, data, horario, participantes, nome, e-mail, CPF, pet ou consentimento que ja estejam claros.\n"
         f"- Cotacao, disponibilidade confirmada ou dados em coleta ainda fazem parte da nova reserva atual; so trate como reserva existente depois que o sistema confirmar o pagamento e fornecer a reserva. Expressoes como 'essa de agora' retomam o fluxo atual.\n"
         f"- Quando o cliente demonstrar que quer reservar, pergunte uma unica vez se prefere concluir com voce pelo WhatsApp ou pelo site oficial. Registre canalConclusao. 'Contigo', 'com voce', 'com a Jatoba', 'por aqui' e 'aqui' significam WhatsApp. Se escolher site, envie https://vagafogo.com.br/reservar e nao continue pedindo dados; se escolher WhatsApp, prossiga com o checklist. Nao repita a pergunta depois que a escolha estiver clara no checklist ou no historico.\n"
-        f"- Atendimento ou compra no balcao nunca garante vaga, horario, mesa ou experiencia. Para ter reserva antecipada garantida, o cliente precisa concluir o pagamento pelo fluxo com voce ou pelo site oficial e aguardar a confirmacao automatica.\n"
+        f"- Brunch Gastronômico e qualquer combo ou pacote que inclua brunch exigem obrigatoriamente reserva e pagamento antecipados pelo fluxo com voce ou pelo site oficial. Nunca diga que podem ser comprados, marcados ou pagos no balcao e nunca oriente o cliente a chegar para verificar vaga na hora.\n"
+        f"- Somente a Trilha individual pode ser adquirida e paga diretamente no balcao, dentro do horario de funcionamento. Se o interesse estiver ambiguo, identifique primeiro se e apenas Trilha ou se inclui brunch antes de orientar sobre pagamento no local.\n"
         f"- A preferencia 'juntar mesa' e coletada somente depois que o pagamento estiver confirmado. Ela nunca e requisito para consultar vaga, montar resumo, criar PIX ou gerar checkout de cartao. Antes da confirmacao, nao pergunte, nao explique e nao espere essa resposta.\n"
         f"- Depois da confirmacao, explique que 'juntar mesa' significa sentar com uma outra reserva especifica, feita e paga separadamente, e nesse caso deve ser informado o nome do titular. Isso nao significa aceitar dividir uma mesa grande ou redonda com outros visitantes. Se o cliente disser que nao se importa com outras pessoas na mesa, registre que nao deseja juntar com outra reserva e nao insista.\n"
         f"- Para categorias com perguntarIdade=true, colete uma idade por participante. Para bariatrica, explique que a carteirinha sera apresentada somente na recepcao; nunca peca foto ou envio antecipado.\n"
