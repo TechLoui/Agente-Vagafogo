@@ -23,6 +23,7 @@ const contactControlStore = require("./contactControlStore");
 const {
   isCustomerDeferringDecision,
   isCustomerReferringToCompletedVisit,
+  nextInactivityStage,
   shouldAwaitClient,
 } = require("./conversationLifecycle");
 
@@ -1676,17 +1677,14 @@ async function processInactiveConversations() {
     const config = await getBotConfig();
     if (config.inactivityEnabled === false) return;
     if (!withinFollowupWindow(config, now)) return;
-    const firstWaitMs = Math.max(5, Number(config.inactivityFirstMinutes || 30)) * 60 * 1000;
-    const secondAtMs = Math.max(
-      Number(config.inactivityFirstMinutes || 30) + 5,
-      Number(config.inactivitySecondMinutes || 75)
-    ) * 60 * 1000;
+    // Uma unica retomada antes da suspensao. Usamos a antiga configuracao da
+    // segunda retomada para preservar o texto e o horario ja salvos no painel.
+    const reminderAtMs = Math.max(5, Number(config.inactivitySecondMinutes || 75)) * 60 * 1000;
     const suspendAtMs = Math.max(
       Number(config.inactivitySecondMinutes || 75) + 5,
       Number(config.inactivitySuspendMinutes || 120)
     ) * 60 * 1000;
     const inactivityMessages = {
-      1: String(config.inactivityFirstMessage || INACTIVITY_MESSAGES[1]),
       2: String(config.inactivitySecondMessage || INACTIVITY_MESSAGES[2]),
       3: String(config.inactivitySuspendMessage || INACTIVITY_MESSAGES[3]),
     };
@@ -1711,20 +1709,13 @@ async function processInactiveConversations() {
       }
 
       const lastFollowupAt = Number(item.inactivityLastSentAt || 0);
-      const stageStartedAt = currentStage === 0 ? awaitingSince : lastFollowupAt || awaitingSince;
-      const stageWait = currentStage === 0
-        ? firstWaitMs
-        : currentStage === 1
-          ? secondAtMs - firstWaitMs
-          : suspendAtMs - secondAtMs;
-      const elapsed = now - stageStartedAt;
-      const nextStage = currentStage === 0 && elapsed >= stageWait
-        ? 1
-        : currentStage === 1 && elapsed >= stageWait
-          ? 2
-          : currentStage === 2 && elapsed >= stageWait
-            ? 3
-            : 0;
+      const nextStage = nextInactivityStage({
+        currentStage,
+        awaitingSince,
+        now,
+        reminderAtMs,
+        suspendAtMs,
+      });
       if (!nextStage) continue;
 
       // Rele o estado antes de enviar para nao lembrar um contato que acabou
@@ -1751,12 +1742,12 @@ async function processInactiveConversations() {
       }
 
       const text = inactivityMessages[nextStage];
-      const sent = await safeSendText(jid, text);
+      const requestId = `inactivity:${awaitingSince}:${nextStage}`;
+      const sent = await sendRecordedText(jid, text, "bot", requestId, [], fresh.phone || item.phone);
       if (!sent.ok) {
         if (LOG_LIFECYCLE) console.warn("[INACTIVITY] Lembrete nao enviado:", { jid, stage: nextStage, error: sent.error });
         continue;
       }
-      await conv.addMessage(jid, { from: "bot", text });
       await conv.setStatus(jid, "bot", {
         inactivityStage: nextStage,
         awaitingClientSince: awaitingSince,

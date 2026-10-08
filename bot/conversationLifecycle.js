@@ -43,9 +43,28 @@ function isCustomerReferringToCompletedVisit(value) {
     || /\b(visita|reserva) ja (aconteceu|foi realizada|foi utilizada)\b/.test(normalized);
 }
 
+function nextInactivityStage({
+  currentStage,
+  awaitingSince,
+  now = Date.now(),
+  reminderAtMs,
+  suspendAtMs,
+}) {
+  const stage = Number(currentStage || 0);
+  const startedAt = Number(awaitingSince || 0);
+  if (!startedAt || stage >= 3) return 0;
+  const elapsed = Math.max(0, Number(now) - startedAt);
+  if (elapsed >= Math.max(0, Number(suspendAtMs || 0))) return 3;
+  // Ha apenas uma retomada. O valor 2 preserva compatibilidade com sessoes
+  // antigas, nas quais 1 e 2 representavam a primeira e a segunda tentativa.
+  if (stage === 0 && elapsed >= Math.max(0, Number(reminderAtMs || 0))) return 2;
+  return 0;
+}
+
 module.exports = {
   isCustomerDeferringDecision,
   isCustomerReferringToCompletedVisit,
+  nextInactivityStage,
   normalizeLifecycleText,
   shouldAwaitClient,
 };

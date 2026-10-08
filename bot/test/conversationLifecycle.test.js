@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const {
   isCustomerDeferringDecision,
   isCustomerReferringToCompletedVisit,
+  nextInactivityStage,
   shouldAwaitClient,
 } = require("../conversationLifecycle");
 
@@ -46,4 +47,25 @@ test("reconhece que a reserva mencionada pertence a uma visita ja realizada", ()
 
 test("nao confunde visita encerrada com acesso ao site", () => {
   assert.equal(isCustomerReferringToCompletedVisit("Ja fui ao site e quero reservar para amanha"), false);
+});
+
+test("inatividade envia uma unica retomada antes da suspensao", () => {
+  const startedAt = 1_000;
+  const reminderAtMs = 75 * 60 * 1000;
+  const suspendAtMs = 120 * 60 * 1000;
+  assert.equal(nextInactivityStage({ currentStage: 0, awaitingSince: startedAt, now: startedAt + reminderAtMs - 1, reminderAtMs, suspendAtMs }), 0);
+  assert.equal(nextInactivityStage({ currentStage: 0, awaitingSince: startedAt, now: startedAt + reminderAtMs, reminderAtMs, suspendAtMs }), 2);
+  assert.equal(nextInactivityStage({ currentStage: 2, awaitingSince: startedAt, now: startedAt + suspendAtMs - 1, reminderAtMs, suspendAtMs }), 0);
+  assert.equal(nextInactivityStage({ currentStage: 2, awaitingSince: startedAt, now: startedAt + suspendAtMs, reminderAtMs, suspendAtMs }), 3);
+});
+
+test("inatividade atrasada vai direto para suspensao sem mandar dois textos juntos", () => {
+  const startedAt = 1_000;
+  assert.equal(nextInactivityStage({
+    currentStage: 0,
+    awaitingSince: startedAt,
+    now: startedAt + 121 * 60 * 1000,
+    reminderAtMs: 75 * 60 * 1000,
+    suspendAtMs: 120 * 60 * 1000,
+  }), 3);
 });
