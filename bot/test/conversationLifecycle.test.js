@@ -5,6 +5,7 @@ const {
   isCustomerDeferringDecision,
   isCustomerReferringToCompletedVisit,
   nextInactivityStage,
+  shouldSendInactivityMessage,
   shouldAutoReturnHuman,
   shouldAwaitClient,
 } = require("../conversationLifecycle");
@@ -59,6 +60,8 @@ test("inatividade envia uma unica retomada antes da suspensao", () => {
   assert.equal(nextInactivityStage({ currentStage: 0, awaitingSince: startedAt, now: startedAt + reminderAtMs, reminderAtMs, suspendAtMs }), 2);
   assert.equal(nextInactivityStage({ currentStage: 2, awaitingSince: startedAt, now: startedAt + suspendAtMs - 1, reminderAtMs, suspendAtMs }), 0);
   assert.equal(nextInactivityStage({ currentStage: 2, awaitingSince: startedAt, now: startedAt + suspendAtMs, reminderAtMs, suspendAtMs }), 3);
+  assert.equal(shouldSendInactivityMessage(2), true);
+  assert.equal(shouldSendInactivityMessage(3), false);
 });
 
 test("inatividade atrasada vai direto para suspensao sem mandar dois textos juntos", () => {

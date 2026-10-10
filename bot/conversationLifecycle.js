@@ -61,6 +61,12 @@ function nextInactivityStage({
   return 0;
 }
 
+function shouldSendInactivityMessage(stage) {
+  // A etapa 2 e a unica retomada visivel. A etapa 3 existe apenas para
+  // suspender o acompanhamento e fechar o lead internamente.
+  return Number(stage) === 2;
+}
+
 function humanAutoReturnDeadline(control, timeoutMinutes) {
   if (!control || control.mode !== "human") return 0;
   const explicitDeadline = Number(control.autoReturnAt || 0);
@@ -81,6 +87,7 @@ module.exports = {
   isCustomerReferringToCompletedVisit,
   nextInactivityStage,
   normalizeLifecycleText,
+  shouldSendInactivityMessage,
   shouldAutoReturnHuman,
   shouldAwaitClient,
 };

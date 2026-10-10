@@ -25,6 +25,8 @@ const {
   isCustomerDeferringDecision,
   isCustomerReferringToCompletedVisit,
   nextInactivityStage,
+  normalizeLifecycleText,
+  shouldSendInactivityMessage,
   shouldAutoReturnHuman,
   shouldAwaitClient,
 } = require("./conversationLifecycle");
@@ -65,7 +67,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-10.1-transactional-pix";
+const BUILD = "2026-10-10.2-gentle-single-followup";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -137,10 +139,36 @@ const INACTIVITY_SECOND_MS = Math.max(INACTIVITY_FIRST_MS + 5 * 60 * 1000, envNu
 const INACTIVITY_SUSPEND_MS = Math.max(INACTIVITY_SECOND_MS + 5 * 60 * 1000, envNumber("INACTIVITY_SUSPEND_MINUTES", 120) * 60 * 1000);
 const INACTIVITY_SWEEP_MS = Math.max(30_000, envNumber("INACTIVITY_SWEEP_SECONDS", 60) * 1000);
 const INACTIVITY_MESSAGES = {
-  1: "Oi! So passando para saber se voce gostaria de continuar. Posso seguir de onde paramos e ajudar com sua duvida ou reserva. 🌿",
-  2: "Ainda estou por aqui. Se quiser prosseguir, e so me responder; as informacoes que voce ja enviou continuam neste atendimento.",
-  3: "Como nao tive retorno, vou pausar este atendimento por agora. Se voce voltar dentro dos proximos dias, e so mandar uma mensagem e retomamos de onde paramos, sem precisar repetir o que ja informou.",
+  1: "Oi! 🌿 Passando só para saber se você ainda gostaria de continuar. Quando puder, é só me responder — as informações que você já enviou continuam salvas, e retomamos de onde paramos.",
+  2: "Oi! 🌿 Passando só para saber se você ainda gostaria de continuar. Quando puder, é só me responder — as informações que você já enviou continuam salvas, e retomamos de onde paramos.",
+  3: "O atendimento foi suspenso internamente por inatividade.",
 };
+
+const LEGACY_INACTIVITY_REMINDERS = new Set([
+  "Oi! So passando para saber se voce gostaria de continuar. Posso seguir de onde paramos e ajudar com sua duvida ou reserva. 🌿",
+  "Oi! Só passando para saber se você gostaria de continuar. Posso seguir de onde paramos e ajudar com sua dúvida ou reserva. 🌿",
+  "Ainda estou por aqui. Se quiser prosseguir, e so me responder; as informacoes que voce ja enviou continuam neste atendimento.",
+  "Ainda estou por aqui. Se quiser prosseguir, é só me responder; as informações que você já enviou continuam neste atendimento.",
+].map((text) => normalizeLifecycleText(text)));
+const LEGACY_AUDIO_NOTICES = new Set([
+  "Para manter seus dados de reserva corretos, este atendimento automatico recebe as informacoes por texto. Por favor, escreva sua duvida ou continue pela pagina oficial: https://vagafogo.com.br/reservar",
+].map((text) => normalizeLifecycleText(text)));
+
+function inactivityReminderText(configuredText) {
+  const text = String(configuredText || "").trim();
+  if (!text || LEGACY_INACTIVITY_REMINDERS.has(normalizeLifecycleText(text))) {
+    return INACTIVITY_MESSAGES[2];
+  }
+  return text;
+}
+
+function resolvedAudioNoticeText(configuredText) {
+  const text = String(configuredText || "").trim();
+  if (!text || LEGACY_AUDIO_NOTICES.has(normalizeLifecycleText(text))) {
+    return AUDIO_NOTICE_TEXT;
+  }
+  return text;
+}
 
 // ----- Autenticacao das rotas do painel -----
 const REQUIRE_AUTH = envFlag("REQUIRE_AUTH", false);
@@ -1042,7 +1070,7 @@ async function getBotConfig() {
         audioNoticeCooldownMinutes: Math.max(1, Math.min(1440, Number.isFinite(d.audioNoticeCooldownMinutes)
           ? d.audioNoticeCooldownMinutes
           : CONFIG_DEFAULTS.audioNoticeCooldownMinutes)),
-        audioNoticeText: String(d.audioNoticeText || CONFIG_DEFAULTS.audioNoticeText).slice(0, 2000),
+        audioNoticeText: resolvedAudioNoticeText(d.audioNoticeText).slice(0, 2000),
       };
     }
   } catch {
@@ -1549,7 +1577,7 @@ async function answerWithBackend(remoteJid, currentMessages) {
   if (await getContactMode(remoteJid) !== "bot") return;
   if (!BACKEND_URL) {
     lastError = "BACKEND_URL is not configured";
-    await notifyReplyFailure(remoteJid, "BACKEND_URL nao configurado", "Desculpe, o servidor esta sem configuracao (BACKEND_URL).");
+    await notifyReplyFailure(remoteJid, "BACKEND_URL nao configurado", "Desculpe, o servidor está sem configuração no momento.");
     return;
   }
 
@@ -1590,7 +1618,7 @@ async function answerWithBackend(remoteJid, currentMessages) {
 
     let reply = String(response?.data?.resposta || "").trim();
     if (!reply) {
-      await notifyReplyFailure(remoteJid, "resposta vazia do backend", "Desculpe, nao consegui gerar uma resposta agora.");
+      await notifyReplyFailure(remoteJid, "resposta vazia do backend", "Desculpe, não consegui gerar uma resposta agora.");
       return;
     }
 
@@ -1835,10 +1863,7 @@ async function processInactiveConversations() {
       Number(config.inactivitySecondMinutes || 75) + 5,
       Number(config.inactivitySuspendMinutes || 120)
     ) * 60 * 1000;
-    const inactivityMessages = {
-      2: String(config.inactivitySecondMessage || INACTIVITY_MESSAGES[2]),
-      3: String(config.inactivitySuspendMessage || INACTIVITY_MESSAGES[3]),
-    };
+    const reminderText = inactivityReminderText(config.inactivitySecondMessage);
     for (const item of conversations) {
       const jid = item.jid;
       const awaitingSince = Number(item.awaitingClientSince || 0);
@@ -1847,8 +1872,8 @@ async function processInactiveConversations() {
       if (pendingReplies.has(jid)) continue;
       if (await getContactMode(jid) !== "bot") continue;
 
-      // Se a mensagem de suspensao ja saiu, repete somente o evento interno
-      // ate o CRM confirmar o fechamento; nunca reenvia texto ao cliente.
+      // Depois da unica retomada, a suspensao e exclusivamente interna. Se o
+      // CRM ainda nao confirmou o fechamento, repetimos apenas o evento.
       if (currentStage >= 3) {
         if (!item.leadClosureReportedAt) {
           const reported = await reportInactivityStage(jid, item.phone, 3);
@@ -1892,9 +1917,24 @@ async function processInactiveConversations() {
         continue;
       }
 
-      const text = inactivityMessages[nextStage];
+      if (!shouldSendInactivityMessage(nextStage)) {
+        await conv.setStatus(jid, "bot", {
+          inactivityStage: 3,
+          awaitingClientSince: awaitingSince,
+          suspendedAt: Date.now(),
+          leadClosureReportedAt: null,
+          unread: 0,
+        });
+        const reported = await reportInactivityStage(jid, fresh.phone || item.phone, 3);
+        if (reported) {
+          await conv.setStatus(jid, "bot", { leadClosureReportedAt: Date.now() });
+        }
+        if (LOG_LIFECYCLE) console.log("[INACTIVITY] Atendimento suspenso internamente:", { jid });
+        continue;
+      }
+
       const requestId = `inactivity:${awaitingSince}:${nextStage}`;
-      const sent = await sendRecordedText(jid, text, "bot", requestId, [], fresh.phone || item.phone);
+      const sent = await sendRecordedText(jid, reminderText, "bot", requestId, [], fresh.phone || item.phone);
       if (!sent.ok) {
         if (LOG_LIFECYCLE) console.warn("[INACTIVITY] Lembrete nao enviado:", { jid, stage: nextStage, error: sent.error });
         continue;
@@ -1903,14 +1943,11 @@ async function processInactiveConversations() {
         inactivityStage: nextStage,
         awaitingClientSince: awaitingSince,
         inactivityLastSentAt: Date.now(),
-        suspendedAt: nextStage === 3 ? Date.now() : null,
+        suspendedAt: null,
         leadClosureReportedAt: null,
         unread: 0,
       });
-      const reported = await reportInactivityStage(jid, fresh.phone || item.phone, nextStage);
-      if (reported && nextStage === 3) {
-        await conv.setStatus(jid, "bot", { leadClosureReportedAt: Date.now() });
-      }
+      await reportInactivityStage(jid, fresh.phone || item.phone, nextStage);
       if (LOG_LIFECYCLE) console.log("[INACTIVITY] Etapa enviada:", { jid, stage: nextStage });
     }
   } catch (error) {

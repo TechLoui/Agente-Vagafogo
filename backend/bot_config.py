@@ -25,13 +25,29 @@ DEFAULTS: Dict[str, Any] = {
     "inactivityFirstMinutes": 30,
     "inactivitySecondMinutes": 75,
     "inactivitySuspendMinutes": 120,
-    "inactivityFirstMessage": "Oi! So passando para saber se voce gostaria de continuar. Posso seguir de onde paramos e ajudar com sua duvida ou reserva. 🌿",
-    "inactivitySecondMessage": "Ainda estou por aqui. Se quiser prosseguir, e so me responder; as informacoes que voce ja enviou continuam neste atendimento.",
-    "inactivitySuspendMessage": "Como nao tive retorno, vou pausar este atendimento por agora. Se voce voltar dentro dos proximos dias, e so mandar uma mensagem e retomamos de onde paramos, sem precisar repetir o que ja informou.",
+    "inactivityFirstMessage": "Oi! 🌿 Passando só para saber se você ainda gostaria de continuar. Quando puder, é só me responder — as informações que você já enviou continuam salvas, e retomamos de onde paramos.",
+    "inactivitySecondMessage": "Oi! 🌿 Passando só para saber se você ainda gostaria de continuar. Quando puder, é só me responder — as informações que você já enviou continuam salvas, e retomamos de onde paramos.",
+    "inactivitySuspendMessage": "O atendimento será suspenso internamente, sem enviar outra mensagem ao cliente.",
     "audioNoticeEnabled": True,
     "audioNoticeCooldownMinutes": 10,
-    "audioNoticeText": "Para manter seus dados de reserva corretos, este atendimento automatico recebe as informacoes por texto. Por favor, escreva sua duvida ou continue pela pagina oficial:\n\nhttps://vagafogo.com.br/reservar",
+    "audioNoticeText": "Para manter seus dados de reserva corretos, este atendimento automático recebe as informações por texto. Por favor, escreva sua dúvida ou continue pela página oficial:\n\nhttps://vagafogo.com.br/reservar",
 }
+
+_LEGACY_INACTIVITY_REMINDERS = {
+    "oi so passando para saber se voce gostaria de continuar posso seguir de onde paramos e ajudar com sua duvida ou reserva",
+    "ainda estou por aqui se quiser prosseguir e so me responder as informacoes que voce ja enviou continuam neste atendimento",
+}
+_LEGACY_AUDIO_NOTICES = {
+    "para manter seus dados de reserva corretos este atendimento automatico recebe as informacoes por texto por favor escreva sua duvida ou continue pela pagina oficial https vagafogo com br reservar",
+}
+
+
+def _normalized_copy(value: Any) -> str:
+    import unicodedata
+
+    text = unicodedata.normalize("NFD", str(value or "").lower())
+    text = "".join(char for char in text if unicodedata.category(char) != "Mn")
+    return re.sub(r"[^a-z0-9]+", " ", text).strip()
 
 
 def _doc():
@@ -60,7 +76,12 @@ def get_config() -> Dict[str, Any]:
                                 continue
                         except (TypeError, ValueError):
                             continue
-                    cfg[k] = d[k]
+                    if k == "inactivitySecondMessage" and _normalized_copy(d[k]) in _LEGACY_INACTIVITY_REMINDERS:
+                        cfg[k] = DEFAULTS[k]
+                    elif k == "audioNoticeText" and _normalized_copy(d[k]) in _LEGACY_AUDIO_NOTICES:
+                        cfg[k] = DEFAULTS[k]
+                    else:
+                        cfg[k] = d[k]
     except Exception as e:
         print(f"[config] get failed: {e}")
     return cfg
