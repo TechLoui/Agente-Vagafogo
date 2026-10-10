@@ -118,6 +118,15 @@ class ReservationFlowTests(unittest.TestCase):
         self.assertTrue(main._message_explicitly_requests_photos("Quero fotos do brunch"))
         self.assertFalse(main._message_explicitly_requests_photos("Quero conhecer o brunch"))
 
+    def test_booking_intent_skips_generic_experience_presentation(self):
+        self.assertTrue(main._message_has_booking_intent(
+            "Quero reservar um brunch para amanhã às 09h, para 2 adultos."
+        ))
+        self.assertTrue(main._message_has_booking_intent(
+            "Tem vaga na trilha amanhã para 3 pessoas?"
+        ))
+        self.assertFalse(main._message_has_booking_intent("Quero conhecer o brunch"))
+
     def test_experience_intro_copy_does_not_anticipate_prices(self):
         brunch = main._experience_intro_text("brunch")
         trail = main._experience_intro_text("trilha")

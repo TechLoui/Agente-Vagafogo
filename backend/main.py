@@ -33,7 +33,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-10-08.2-counter-no-guarantee"
+PROMPT_SCHEMA_VERSION = "2026-10-10.3-booking-intent-single-followup"
 TEST_LEAD_PHONE = "5500000000000"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
@@ -1127,6 +1127,11 @@ def _message_requires_completion_choice(message: str, draft: Dict[str, Any]) -> 
     )
     if any(re.search(pattern, normalized) for pattern in existing_reservation_patterns):
         return False
+    return _message_has_booking_intent(message)
+
+
+def _message_has_booking_intent(message: str) -> bool:
+    normalized = _normalized_customer_message(message)
     booking_terms = (
         "quero reservar",
         "gostaria de reservar",
@@ -1157,7 +1162,7 @@ def _message_requires_completion_choice(message: str, draft: Dict[str, Any]) -> 
         re.search(r"\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b", normalized)
         or re.search(r"\b\d+\s+(pessoa|pessoas|adulto|adultos|crianca|criancas)\b", normalized)
     )
-    return (
+    return bool(
         any(term in normalized for term in booking_terms)
         or (has_experience and has_booking_detail)
     )
@@ -2266,7 +2271,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-10.2-gentle-single-followup",
+        "build": "2026-10-10.3-booking-intent-single-followup",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -2616,7 +2621,11 @@ def ask(req: AskRequest) -> AskResponse:
         state.messages.append({"role": "assistant", "content": answer})
         return AskResponse(resposta=answer, session_id=session_id, media=None)
 
-    experience_intro_category = "" if is_internal_operator else _experience_intro_category(req.pergunta)
+    # A foto introdutoria serve para quem ainda esta conhecendo a experiencia.
+    # Se data, participantes ou o pedido de reserva ja vieram na mensagem, use
+    # esses dados imediatamente e avance sem reiniciar uma apresentacao geral.
+    booking_intent = False if is_internal_operator else _message_has_booking_intent(req.pergunta)
+    experience_intro_category = "" if is_internal_operator or booking_intent else _experience_intro_category(req.pergunta)
     explicit_photo_request = _message_explicitly_requests_photos(req.pergunta)
     experience_photo_attached = False
     experience_was_introduced = experience_intro_category in state.introduced_experience_photos
