@@ -2129,6 +2129,10 @@ def build_system_prompt(
     now_sp = datetime.now(ZoneInfo("America/Sao_Paulo"))
     operator_context = operator_context or {}
     flow_snapshot = flow_snapshot or {}
+    safe_reservation_draft = {
+        key: value for key, value in (reservation_draft or {}).items()
+        if key not in {"pixCopiaCola"}
+    }
     if operator_context.get("autorizado") is True:
         operator_value = operator_context.get("operador")
         operator: Dict[str, Any] = operator_value if isinstance(operator_value, dict) else {}
@@ -2162,7 +2166,7 @@ def build_system_prompt(
         f"- Canal: WhatsApp\n"
         f"- Telefone verificado da sessao: {phone or 'indisponivel'}\n"
         f"- Nome exibido pelo contato: {json.dumps(contact_name, ensure_ascii=False) if contact_name else 'indisponivel'}\n"
-        f"- Checklist estruturado restaurado: {json.dumps(reservation_draft or {}, ensure_ascii=False, sort_keys=True)}\n"
+        f"- Checklist estruturado restaurado: {json.dumps(safe_reservation_draft, ensure_ascii=False, sort_keys=True)}\n"
         f"- Estado deterministico do fluxo: {json.dumps(flow_snapshot, ensure_ascii=False, sort_keys=True)}\n"
         f"- Esta e a primeira resposta visivel desta conversa: {'sim' if is_opening_turn else 'nao'}.\n"
         f"- O estado deterministico define a etapa e as ferramentas permitidas. Responda primeiro qualquer duvida atual e depois execute somente a proximaAcao indicada; nunca pule, retroceda ou repita uma etapa ja concluida.\n"
@@ -2199,7 +2203,7 @@ def build_system_prompt(
         f"- Nunca envie URL do Asaas ou de outro provedor. PIX e somente QR Code e copia e cola; cartao usa somente vagafogo.com.br.\n"
         f"- Quando criar PIX, a resposta daquele turno deve conter somente o codigo copia e cola; o gateway envia a imagem do QR separadamente antes do texto.\n"
         f"- Se o cliente pedir um link, pagina separada, site ou forma de abrir o PIX no navegador depois que ele ja foi criado, use obter_link_pix. Apresente o link com acolhimento, diga apenas que e o mesmo PIX enviado por aqui e que a confirmacao sera automatica; nunca use linguagem tecnica como 'nao cria nova cobranca'.\n"
-        f"- Depois de criar um PIX, nunca chame a ferramenta novamente para a mesma reserva e nunca reenvie a cobranca. Aguarde o webhook.\n"
+        f"- Depois de criar um PIX, nunca crie outra cobranca para a mesma reserva. Reenvie o mesmo QR e copia e cola somente se o cliente pedir nova tentativa; essa recuperacao e controlada de forma idempotente pelo servidor. Aguarde o webhook.\n"
         f"- O pagamento e confirmado automaticamente. Nunca peca comprovante; apos o webhook, o sistema envia o resumo e a confirmacao da reserva. Antes disso, nao diga que a reserva esta garantida.\n"
         f"- Separe consentimento operacional de marketing. Nunca pergunte sobre campanhas antes do pagamento: essa preferencia e opcional e so pode ser solicitada depois que a reserva estiver confirmada. Marketing so e true com aceite explicito e a falta dessa resposta jamais bloqueia a reserva.\n"
         f"- Quando o historico trouxer 'Pagamento confirmado' e o codigo da reserva, use atualizar_preferencias_pos_reserva para gravar as respostas posteriores. Primeiro conclua a preferencia de mesa; depois pergunte marketing uma unica vez. Nunca volte a cotacao, resumo ou pagamento.\n"
