@@ -134,6 +134,18 @@ class ReservationFlowTests(unittest.TestCase):
         self.assertIn("Trilha Vagafogo", trail)
         self.assertNotIn("R$", brunch + trail)
 
+    def test_card_checkout_reply_preserves_the_official_prefilled_link(self):
+        url = "https://vagafogo.com.br/reservar?agent_checkout=abc123&data=2026-10-11"
+        answer = main._card_checkout_reply(url)
+        self.assertIn(url, answer)
+        self.assertNotIn("asaas", answer.lower())
+        self.assertEqual(main._card_checkout_reply("https://example.com/pay"), "")
+
+    def test_private_card_checkout_is_explicitly_simulated(self):
+        answer = main._card_checkout_reply("https://vagafogo.com.br/reservar", simulated=True)
+        self.assertIn("SIMULAÇÃO PRIVADA", answer)
+        self.assertIn("Nenhuma reserva", answer)
+
     def test_combo_gallery_uses_one_brunch_and_one_trail_photo(self):
         calls = []
 

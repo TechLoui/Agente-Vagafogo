@@ -851,6 +851,22 @@ def _normalize_customer_reply_format(message: str) -> str:
     return "\n".join(formatted).strip()
 
 
+def _card_checkout_reply(url: str, simulated: bool = False) -> str:
+    if simulated:
+        return (
+            "[SIMULAÇÃO PRIVADA] O fluxo chegou corretamente até a geração do checkout de cartão. "
+            "Nenhuma reserva, checkout ou cobrança real foi criada."
+        )
+    checkout_url = str(url or "").strip()
+    if not checkout_url.startswith("https://vagafogo.com.br/reservar?"):
+        return ""
+    return (
+        "🌼 Perfeito! Para concluir o pagamento com cartão, acesse a página oficial da Fazenda Vagafogo:\n\n"
+        f"{checkout_url}\n\n"
+        "Assim que o pagamento for identificado, sua reserva será confirmada automaticamente. 🌿"
+    )
+
+
 def _is_terminal_customer_acknowledgement(message: str) -> bool:
     """Recognize a short, unambiguous thank-you/farewell that ends the topic."""
     normalized = _normalized_customer_message(message)
@@ -2271,7 +2287,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-10.3-booking-intent-single-followup",
+        "build": "2026-10-10.4-deterministic-card-checkout",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -2599,6 +2615,32 @@ def ask(req: AskRequest) -> AskResponse:
                 answer = (
                     "🌼 Ainda não consegui concluir o envio do PIX. Seus dados continuam salvos e a próxima tentativa "
                     "reaproveitará a mesma cobrança, sem duplicar a reserva e sem você precisar repetir as informações."
+                )
+                state.messages.append({"role": "assistant", "content": answer})
+                return AskResponse(resposta=answer, session_id=session_id)
+
+        should_generate_card = (
+            selected_payment_method == "CREDIT_CARD"
+            and state.reservation_draft.get("confirmouResumo") is True
+            and state.reservation_draft.get("canalConclusao") == "whatsapp"
+            and flow_after_payment.get("etapa") == "gerar_pagamento"
+        )
+        if should_generate_card:
+            try:
+                result = _execute_agent_tool("gerar_link_cartao", {}, state, session_id, req.mode)
+                answer = _card_checkout_reply(
+                    str(result.get("url") or ""),
+                    simulated=req.mode == "test" and result.get("simulado") is True,
+                )
+                if not answer:
+                    raise RuntimeError(str(result.get("motivo") or "link_oficial_indisponivel"))
+                state.messages.append({"role": "assistant", "content": answer})
+                return AskResponse(resposta=answer, session_id=session_id)
+            except Exception as exc:
+                print(f"[payment] Falha ao gerar checkout de cartao: {str(exc)[:500]}")
+                answer = (
+                    "🌼 Ainda não consegui abrir o checkout de cartão. Seus dados continuam salvos; "
+                    "posso tentar novamente sem você precisar repetir as informações."
                 )
                 state.messages.append({"role": "assistant", "content": answer})
                 return AskResponse(resposta=answer, session_id=session_id)
