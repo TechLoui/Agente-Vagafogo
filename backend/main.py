@@ -33,7 +33,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-10-10.5-natural-channel-no-regression"
+PROMPT_SCHEMA_VERSION = "2026-10-10.6-noncommercial-guard"
 TEST_LEAD_PHONE = "5500000000000"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
@@ -649,6 +649,8 @@ def _has_commercial_lead_signal(arguments: Dict[str, Any]) -> bool:
 
 def _message_has_commercial_lead_signal(message: str) -> bool:
     """Bootstrap only clear reservation/experience interests, without storing text."""
+    if _message_is_noncommercial_operational_contact(message):
+        return False
     normalized = unicodedata.normalize("NFD", str(message or "").lower())
     normalized = "".join(char for char in normalized if unicodedata.category(char) != "Mn")
     normalized = re.sub(r"[^a-z0-9]+", " ", normalized)
@@ -674,6 +676,43 @@ def _normalized_customer_message(message: str) -> str:
     normalized = unicodedata.normalize("NFD", str(message or "").lower())
     normalized = "".join(char for char in normalized if unicodedata.category(char) != "Mn")
     return re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+
+
+def _message_explicitly_rejects_booking(message: str) -> bool:
+    normalized = _normalized_customer_message(message)
+    patterns = (
+        r"\bnao (quero|preciso|pretendo|vou) (fazer |realizar |fechar )?(uma )?(reserva|reservar|agendar)\b",
+        r"\bnao (se trata|e) de (uma )?(reserva|visita)\b",
+        r"\bsem interesse em (fazer )?(uma )?(reserva|visita)\b",
+    )
+    return any(re.search(pattern, normalized) for pattern in patterns)
+
+
+def _message_is_noncommercial_operational_contact(message: str) -> bool:
+    """Identify suppliers and operational notices that must never enter the sales funnel."""
+    normalized = _normalized_customer_message(message)
+    operational_terms = (
+        "fornecedor",
+        "prestador",
+        "entrega",
+        "mercadoria",
+        "nota fiscal",
+        "manutencao",
+        "curriculo",
+        "vaga de emprego",
+        "trabalhar na fazenda",
+    )
+    experience_terms = (
+        "brunch",
+        "trilha",
+        "combo",
+        "educacao ambiental",
+        "passeio",
+    )
+    return (
+        any(term in normalized for term in operational_terms)
+        and not any(term in normalized for term in experience_terms)
+    )
 
 
 def _experience_intro_category(message: str) -> str:
@@ -1150,6 +1189,8 @@ def _message_requires_completion_choice(message: str, draft: Dict[str, Any]) -> 
 
 def _message_has_booking_intent(message: str) -> bool:
     normalized = _normalized_customer_message(message)
+    if _message_explicitly_rejects_booking(message):
+        return False
     booking_terms = (
         "quero reservar",
         "gostaria de reservar",
@@ -2289,7 +2330,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-10.5-natural-channel-no-regression",
+        "build": "2026-10-10.6-noncommercial-guard",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -2565,6 +2606,14 @@ def ask(req: AskRequest) -> AskResponse:
     # Keep only the last N messages.
     if len(state.messages) > MAX_HISTORY_MESSAGES:
         state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
+
+    if not is_internal_operator and _message_is_noncommercial_operational_contact(req.pergunta):
+        answer = (
+            "Obrigada pelo aviso! Como esta mensagem não é sobre uma visita ou reserva, "
+            "não vou iniciar um atendimento comercial. A equipe poderá acompanhar a informação por aqui. 🌿"
+        )
+        state.messages.append({"role": "assistant", "content": answer})
+        return AskResponse(resposta=answer, session_id=session_id, media=None)
 
     # Pagamento e uma operacao critica: a escolha explicita de PIX e tentativas
     # de reenvio nao ficam sujeitas a um ciclo de ferramentas da IA. O servidor

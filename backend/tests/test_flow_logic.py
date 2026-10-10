@@ -140,6 +140,21 @@ class ReservationFlowTests(unittest.TestCase):
             "Tem vaga na trilha amanhã para 3 pessoas?"
         ))
         self.assertFalse(main._message_has_booking_intent("Quero conhecer o brunch"))
+        self.assertFalse(main._message_has_booking_intent(
+            "Sou fornecedor e não quero fazer reserva; só preciso avisar sobre uma entrega."
+        ))
+
+    def test_operational_notice_does_not_open_a_commercial_lead(self):
+        message = (
+            "Sou fornecedor e só preciso avisar que a entrega chegará amanhã. "
+            "Não quero fazer reserva nem tirar dúvidas sobre a visita."
+        )
+        self.assertTrue(main._message_is_noncommercial_operational_contact(message))
+        self.assertFalse(main._message_has_commercial_lead_signal(message))
+        self.assertFalse(main._message_requires_completion_choice(message, {}))
+        self.assertFalse(main._message_is_noncommercial_operational_contact(
+            "Quero informações sobre um passeio escolar e Educação Ambiental."
+        ))
 
     def test_experience_intro_copy_does_not_anticipate_prices(self):
         brunch = main._experience_intro_text("brunch")
