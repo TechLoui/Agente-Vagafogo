@@ -102,6 +102,20 @@ class ReservationFlowTests(unittest.TestCase):
             "whatsapp",
         )
 
+    def test_natural_channel_choice_at_end_of_full_booking_message(self):
+        self.assertEqual(
+            main._completion_channel_from_message(
+                "Quero reservar o brunch amanhã para 2 adultos, pelo WhatsApp."
+            ),
+            "whatsapp",
+        )
+        self.assertEqual(
+            main._completion_channel_from_message(
+                "Quero concluir esta reserva pelo site oficial."
+            ),
+            "site",
+        )
+
     def test_batched_greeting_with_question_is_not_reduced_to_greeting_only(self):
         self.assertTrue(main._is_pure_greeting("Bom dia"))
         self.assertFalse(main._is_pure_greeting("Bom dia\nVocês estão abertos hoje?"))

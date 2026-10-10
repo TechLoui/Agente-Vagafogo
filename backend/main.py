@@ -33,7 +33,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-10-10.3-booking-intent-single-followup"
+PROMPT_SCHEMA_VERSION = "2026-10-10.5-natural-channel-no-regression"
 TEST_LEAD_PHONE = "5500000000000"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
@@ -986,11 +986,13 @@ def _completion_channel_from_message(message: str) -> str:
     site_patterns = (
         r"^(site|pelo site|no site|site oficial)( por favor)?$",
         r"\b(prefiro|quero|vou|pode ser|melhor) (fazer |concluir )?(pelo|no) site\b",
+        r"\b(reserva|reservar|concluir|finalizar|seguir).{0,240}\b(pelo|no) site\b",
     )
     whatsapp_patterns = (
         r"^(whatsapp|pelo whatsapp|no whatsapp|por aqui|aqui|contigo|com voce|com a jatoba)( por favor)?$",
         r"\b(prefiro|quero|pode|vou|pode ser|melhor) (fazer |concluir )?(por aqui|aqui|contigo|pelo whatsapp|no whatsapp|com voce|com a jatoba)\b",
         r"\b(pode ser|fechamos|fazemos) (por aqui|aqui|contigo|pelo whatsapp|no whatsapp|com voce|com a jatoba)\b",
+        r"\b(reserva|reservar|concluir|finalizar|seguir).{0,240}\b(por aqui|contigo|pelo whatsapp|no whatsapp|com voce|com a jatoba)\b",
     )
     site_match = any(re.search(pattern, line) for line in normalized_lines for pattern in site_patterns)
     whatsapp_match = any(re.search(pattern, line) for line in normalized_lines for pattern in whatsapp_patterns)
@@ -2287,7 +2289,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-10.4-deterministic-card-checkout",
+        "build": "2026-10-10.5-natural-channel-no-regression",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -2667,7 +2669,16 @@ def ask(req: AskRequest) -> AskResponse:
     # Se data, participantes ou o pedido de reserva ja vieram na mensagem, use
     # esses dados imediatamente e avance sem reiniciar uma apresentacao geral.
     booking_intent = False if is_internal_operator else _message_has_booking_intent(req.pergunta)
-    experience_intro_category = "" if is_internal_operator or booking_intent else _experience_intro_category(req.pergunta)
+    active_booking_flow = bool(
+        state.reservation_draft.get("canalConclusao") == "whatsapp"
+        or state.reservation_draft.get("tipoOferta")
+        or state.reservation_draft.get("ofertaId")
+    )
+    experience_intro_category = (
+        ""
+        if is_internal_operator or booking_intent or active_booking_flow
+        else _experience_intro_category(req.pergunta)
+    )
     explicit_photo_request = _message_explicitly_requests_photos(req.pergunta)
     experience_photo_attached = False
     experience_was_introduced = experience_intro_category in state.introduced_experience_photos
