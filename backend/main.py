@@ -156,6 +156,7 @@ class SessionState:
     outbound_media: Optional[Dict[str, Any]] = None
     handoff_request: Optional[Dict[str, Any]] = None
     forced_reply: Optional[str] = None
+    followup_messages: List[str] = field(default_factory=list)
     contact_name_hint: str = ""
     verified_phone: str = ""
     # Rascunho estruturado e temporario. Permite receber os dados em qualquer
@@ -1024,6 +1025,94 @@ def _message_requests_separate_pix_page(message: str) -> bool:
     return asks_for_link and (mentions_pix or asks_separately)
 
 
+def _payment_method_from_message(message: str) -> str:
+    """Interpret an explicit payment choice without delegating the critical step to the LLM."""
+    normalized = _normalized_customer_message(message)
+    if not normalized or "?" in str(message or ""):
+        return ""
+    mentions_pix = bool(re.search(r"\b(pix|qr(?: code)?|copia e cola)\b", normalized))
+    mentions_card = bool(re.search(r"\b(cartao|credito|cartao de credito)\b", normalized))
+    if mentions_pix == mentions_card:
+        return ""
+    if re.search(r"\b(nao|nao quero|nao pode|sem)\b.{0,20}\b(pix|cartao|credito)\b", normalized):
+        return ""
+    return "PIX" if mentions_pix else "CREDIT_CARD"
+
+
+def _message_requests_payment_retry(message: str) -> bool:
+    normalized = _normalized_customer_message(message)
+    return bool(re.search(
+        r"\b(tenta|tente|tentar|pode tentar|tenta de novo|tente novamente|novamente|de novo|gerar de novo|reenviar|manda de novo)\b",
+        normalized,
+    ))
+
+
+def _pix_delivery_followup() -> str:
+    return (
+        "🌼 Prontinho! O QR Code e o PIX copia e cola acima correspondem à sua reserva.\n\n"
+        "Assim que o pagamento for identificado, a confirmação será enviada automaticamente por aqui. "
+        "Se precisar de ajuda, estou à disposição. 🌿"
+    )
+
+
+def _prepare_pix_delivery(state: SessionState, pix_copy_paste: str, qr_image: str = "") -> bool:
+    pix_payload = str(pix_copy_paste or "").strip()
+    qr_data_url = str(qr_image or "").strip()
+    if not pix_payload:
+        return False
+    media: Dict[str, Any] = {
+        "type": "pix",
+        "pixPayload": pix_payload,
+        "filename": "pix-vagafogo.png",
+    }
+    if qr_data_url.startswith("data:image/"):
+        media["dataUrl"] = qr_data_url
+    state.outbound_media = media
+    # O gateway envia este texto sem legenda, em uma mensagem propria.
+    state.forced_reply = pix_payload
+    state.followup_messages = [_pix_delivery_followup()]
+    return True
+
+
+def _restore_existing_pix_delivery(
+    state: SessionState,
+    session_id: str,
+    mode: str,
+) -> bool:
+    pix_copy_paste = str(state.reservation_draft.get("pixCopiaCola") or "").strip()
+    if pix_copy_paste:
+        # O gateway reconstrui o QR localmente a partir do payload. Evita
+        # persistir uma imagem base64 grande e inclui-la no contexto da IA.
+        return _prepare_pix_delivery(state, pix_copy_paste)
+
+    reservation_id = str(state.reservation_draft.get("reservaId") or "").strip()
+    payment_id = str(state.reservation_draft.get("pagamentoId") or "").strip()
+    session_phone = _session_phone(state, session_id)
+    if mode != "whatsapp" or not reservation_id or not payment_id or not session_phone:
+        return False
+    recovered = _vagafogo_request(
+        "POST",
+        "/internal/agente/ferramentas/link-pix-existente",
+        {
+            "reservaId": reservation_id,
+            "paymentId": payment_id,
+            "telefone": session_phone,
+        },
+    )
+    pix_copy_paste = str(recovered.get("pixKey") or "").strip()
+    qr_image = str(recovered.get("qrCodeImage") or "").strip()
+    if not _prepare_pix_delivery(state, pix_copy_paste, qr_image):
+        return False
+    state.reservation_draft["pixCopiaCola"] = pix_copy_paste
+    try:
+        _persist_reservation_draft(state, session_id, mode)
+    except Exception as exc:
+        # A cobranca existente continua valida e deve ser entregue mesmo se o
+        # rascunho temporario estiver momentaneamente indisponivel.
+        print(f"[reservation-draft] Falha ao salvar PIX recuperado: {str(exc)[:300]}")
+    return True
+
+
 def _message_requires_completion_choice(message: str, draft: Dict[str, Any]) -> bool:
     if draft.get("canalConclusao") in {"whatsapp", "site"}:
         return False
@@ -1776,20 +1865,26 @@ def _execute_agent_tool(
             "sua reserva será confirmada automaticamente.\n\n"
             "Se precisar de ajuda, estou por aqui."
         )
-        return {**result, "gerado": True}
+        safe_result = {
+            key: value for key, value in result.items()
+            if key not in {"pixKey", "qrCodeImage"}
+        }
+        return {**safe_result, "gerado": True}
     if name == "criar_pix":
         previous_summary_fingerprint = _summary_fingerprint(state.reservation_draft)
         merged_arguments = _merge_draft(state.reservation_draft, arguments)
         if _summary_fingerprint(merged_arguments) != previous_summary_fingerprint:
             merged_arguments["confirmouResumo"] = False
         state.reservation_draft = merged_arguments
-        _persist_reservation_draft(state, session_id, mode)
-        payment_flow = _reservation_flow_snapshot(merged_arguments, state)
-        if payment_flow.get("etapa") != "gerar_pagamento" or merged_arguments.get("formaPagamento") != "PIX":
+        try:
+            _persist_reservation_draft(state, session_id, mode)
+        except Exception as exc:
+            print(f"[reservation-draft] Falha antes da criacao do PIX: {str(exc)[:300]}")
+        if merged_arguments.get("formaPagamento") != "PIX":
             return {
                 "criado": False,
                 "motivo": "etapa_de_pagamento_incompleta",
-                "fluxo": payment_flow,
+                "fluxo": _reservation_flow_snapshot(merged_arguments, state),
                 "orientacao": "Nao crie PIX ate a confirmacao explicita do resumo e a escolha de PIX.",
             }
         if merged_arguments.get("canalConclusao") != "whatsapp":
@@ -1798,7 +1893,19 @@ def _execute_agent_tool(
                 "motivo": "canal_de_conclusao_nao_confirmado",
                 "orientacao": "Pergunte se o cliente prefere concluir pelo WhatsApp ou pelo site. Crie PIX somente se ele escolher WhatsApp.",
             }
+        if merged_arguments.get("confirmouResumo") is not True:
+            return {
+                "criado": False,
+                "motivo": "resumo_ainda_nao_confirmado",
+                "fluxo": _reservation_flow_snapshot(merged_arguments, state),
+                "orientacao": "Apresente o resumo e aguarde a confirmacao explicita antes de criar o PIX.",
+            }
+
+        # A disponibilidade e revalidada aqui mesmo. Assim o pagamento nao
+        # depende de um cache em memoria que se perde em deploys/reinicios.
         availability = _vagafogo_request("POST", "/internal/agente/ferramentas/disponibilidade", merged_arguments)
+        state.availability_fingerprint = _availability_fingerprint(merged_arguments)
+        state.availability_result = availability
         if not availability.get("disponivel"):
             return {"criado": False, "disponibilidade": availability}
         if not availability.get("prontoParaPagamento"):
@@ -1807,6 +1914,14 @@ def _execute_agent_tool(
                 "motivo": "dados_obrigatorios_pendentes",
                 "requisitosPendentes": availability.get("requisitosPendentes") or [],
                 "disponibilidade": availability,
+            }
+        payment_flow = _reservation_flow_snapshot(merged_arguments, state)
+        if payment_flow.get("etapa") != "gerar_pagamento":
+            return {
+                "criado": False,
+                "motivo": "etapa_de_pagamento_incompleta",
+                "fluxo": payment_flow,
+                "orientacao": "Conclua somente os dados ainda pendentes antes de criar o PIX.",
             }
         if mode == "test":
             state.payment_created = True
@@ -1831,6 +1946,13 @@ def _execute_agent_tool(
             }
         payment_fingerprint, idempotency_key = _payment_identity(merged_arguments, session_id)
         if state.payment_created and state.payment_fingerprint == payment_fingerprint:
+            if _restore_existing_pix_delivery(state, session_id, mode):
+                return {
+                    "criado": False,
+                    "reutilizado": True,
+                    "motivo": "pix_ja_criado_reenviado",
+                    "orientacao": "O mesmo PIX foi reenviado sem criar outra cobranca.",
+                }
             return {
                 "criado": False,
                 "reutilizado": True,
@@ -1852,11 +1974,9 @@ def _execute_agent_tool(
         charge.pop("invoiceUrl", None)
         charge.pop("bankSlipUrl", None)
         charge.pop("paymentLink", None)
-        if qr_image:
-            state.outbound_media = {"type": "image", "dataUrl": qr_image, "filename": "pix-vagafogo.png"}
         pix_copy_paste = str(charge.get("pixKey") or "").strip()
-        if pix_copy_paste:
-            state.forced_reply = pix_copy_paste
+        if not _prepare_pix_delivery(state, pix_copy_paste, qr_image):
+            raise RuntimeError("AGENT_PIX_DELIVERY_DATA_UNAVAILABLE")
         state.payment_fingerprint = payment_fingerprint
         state.payment_created = True
         reservation_id = str(result.get("reservaId") or result.get("reservationId") or "").strip()
@@ -1865,8 +1985,14 @@ def _execute_agent_tool(
             state.reservation_draft["reservaId"] = reservation_id
         if payment_id:
             state.reservation_draft["pagamentoId"] = payment_id
-        if reservation_id or payment_id:
-            _persist_reservation_draft(state, session_id, mode)
+        state.reservation_draft["pixCopiaCola"] = pix_copy_paste
+        if reservation_id or payment_id or pix_copy_paste:
+            try:
+                _persist_reservation_draft(state, session_id, mode)
+            except Exception as exc:
+                # Nunca esconda o PIX ja criado por causa de uma falha no CRM.
+                # A idempotencia do backend principal protege uma nova tentativa.
+                print(f"[reservation-draft] Falha ao salvar PIX criado: {str(exc)[:300]}")
         _save_payment_lead(state, session_id, mode, merged_arguments, availability, "PIX", result)
         return result
     return {"error": "ferramenta_desconhecida"}
@@ -2111,6 +2237,7 @@ class AskResponse(BaseModel):
     resposta: str
     session_id: str
     media: Optional[Dict[str, Any]] = None
+    mensagens_adicionais: List[str] = Field(default_factory=list)
     handoff: Optional[Dict[str, Any]] = None
 
 
@@ -2118,7 +2245,7 @@ class PromptRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=50_000)
 
 
-app = FastAPI(title="Agente Vagafogo Backend", version="2.0.2")
+app = FastAPI(title="Agente Vagafogo Backend", version="2.0.3")
 
 app.add_middleware(
     CORSMiddleware,
@@ -2134,7 +2261,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-06.7-post-booking-preferences",
+        "build": "2026-10-10.1-transactional-pix",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -2348,6 +2475,7 @@ def ask(req: AskRequest) -> AskResponse:
     state.outbound_media = None
     state.handoff_request = None
     state.forced_reply = None
+    state.followup_messages = []
     state.internal_turn += 1
     state.current_user_message = req.pergunta.strip()
 
@@ -2409,6 +2537,61 @@ def ask(req: AskRequest) -> AskResponse:
     # Keep only the last N messages.
     if len(state.messages) > MAX_HISTORY_MESSAGES:
         state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
+
+    # Pagamento e uma operacao critica: a escolha explicita de PIX e tentativas
+    # de reenvio nao ficam sujeitas a um ciclo de ferramentas da IA. O servidor
+    # registra a escolha, revalida a disponibilidade e usa uma chave idempotente.
+    if not is_internal_operator:
+        flow_before_payment = _reservation_flow_snapshot(state.reservation_draft, state)
+        selected_payment_method = _payment_method_from_message(req.pergunta)
+        if (
+            selected_payment_method
+            and state.reservation_draft.get("confirmouResumo") is True
+            and state.reservation_draft.get("canalConclusao") == "whatsapp"
+            and flow_before_payment.get("etapa") in {"escolher_pagamento", "validar_disponibilidade"}
+        ):
+            state.reservation_draft["formaPagamento"] = selected_payment_method
+            try:
+                _persist_reservation_draft(state, session_id, req.mode)
+            except Exception as exc:
+                print(f"[reservation-draft] Falha ao salvar forma de pagamento: {str(exc)[:300]}")
+
+        payment_retry = _message_requests_payment_retry(req.pergunta)
+        flow_after_payment = _reservation_flow_snapshot(state.reservation_draft, state)
+        should_generate_pix = (
+            state.reservation_draft.get("formaPagamento") == "PIX"
+            and state.reservation_draft.get("confirmouResumo") is True
+            and flow_after_payment.get("etapa") in {"gerar_pagamento", "validar_disponibilidade"}
+            and (selected_payment_method == "PIX" or payment_retry)
+        )
+        should_resend_pix = (
+            state.reservation_draft.get("formaPagamento") == "PIX"
+            and flow_after_payment.get("etapa") == "pagamento_pix_pendente"
+            and payment_retry
+        )
+        if should_generate_pix or should_resend_pix:
+            try:
+                delivered = _restore_existing_pix_delivery(state, session_id, req.mode) if should_resend_pix else False
+                if not delivered:
+                    _execute_agent_tool("criar_pix", {}, state, session_id, req.mode)
+                if state.forced_reply and state.outbound_media:
+                    answer = state.forced_reply
+                    state.forced_reply = None
+                    state.messages.append({"role": "assistant", "content": answer})
+                    return AskResponse(
+                        resposta=answer,
+                        session_id=session_id,
+                        media=state.outbound_media,
+                        mensagens_adicionais=state.followup_messages,
+                    )
+            except Exception as exc:
+                print(f"[payment] Falha ao gerar ou recuperar PIX: {str(exc)[:500]}")
+                answer = (
+                    "🌼 Ainda não consegui concluir o envio do PIX. Seus dados continuam salvos e a próxima tentativa "
+                    "reaproveitará a mesma cobrança, sem duplicar a reserva e sem você precisar repetir as informações."
+                )
+                state.messages.append({"role": "assistant", "content": answer})
+                return AskResponse(resposta=answer, session_id=session_id)
 
     if (
         not is_internal_operator
@@ -2552,6 +2735,7 @@ def ask(req: AskRequest) -> AskResponse:
         resposta=answer,
         session_id=session_id,
         media=state.outbound_media,
+        mensagens_adicionais=state.followup_messages,
         handoff=state.handoff_request,
     )
 

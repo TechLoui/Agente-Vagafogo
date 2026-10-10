@@ -65,7 +65,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-08.1-human-auto-return";
+const BUILD = "2026-10-10.1-transactional-pix";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -755,6 +755,47 @@ async function safeSendImage(remoteJid, media, caption) {
     lastMediaDelivery = { messageId: null, at: new Date().toISOString(), status: 0, error: message };
     return { ok: false, error: message };
   }
+}
+
+async function safeSendPixQr(remoteJid, media) {
+  const pixPayload = String(media?.pixPayload || "").trim();
+  let candidate = media;
+  if (!/^data:image\/(?:jpeg|png|webp);base64,/i.test(String(candidate?.dataUrl || ""))) {
+    if (!pixPayload) return { ok: false, error: "PIX_PAYLOAD_UNAVAILABLE" };
+    candidate = {
+      ...media,
+      dataUrl: await qrcode.toDataURL(pixPayload, {
+        errorCorrectionLevel: "M",
+        margin: 2,
+        width: 640,
+        type: "image/png",
+      }),
+      filename: "pix-vagafogo.png",
+    };
+  }
+
+  let sent = await safeSendImage(remoteJid, candidate, "");
+  if (sent.ok || !pixPayload || !candidate?.dataUrl || sent.error === "CONTACT_BLOCKED") return sent;
+
+  // Se a imagem devolvida pelo provedor vier em um formato rejeitado, o QR e
+  // reconstruido localmente a partir do mesmo copia e cola e enviado uma vez.
+  try {
+    const generated = {
+      ...media,
+      dataUrl: await qrcode.toDataURL(pixPayload, {
+        errorCorrectionLevel: "M",
+        margin: 2,
+        width: 640,
+        type: "image/png",
+      }),
+      filename: "pix-vagafogo.png",
+    };
+    if (generated.dataUrl === candidate.dataUrl) return sent;
+    sent = await safeSendImage(remoteJid, generated, "");
+  } catch (error) {
+    return { ok: false, error: error?.message || String(error) };
+  }
+  return sent;
 }
 
 // Status real de entrega (ticks do WhatsApp), so para mensagens QUE NOS enviamos.
@@ -1567,6 +1608,12 @@ async function answerWithBackend(remoteJid, currentMessages) {
     }
 
     const media = response?.data?.media;
+    const additionalMessages = Array.isArray(response?.data?.mensagens_adicionais)
+      ? response.data.mensagens_adicionais
+        .map((item) => String(item || "").trim().slice(0, 4096))
+        .filter(Boolean)
+        .slice(0, 3)
+      : [];
     const handoff = response?.data?.handoff && typeof response.data.handoff === "object"
       ? response.data.handoff
       : null;
@@ -1585,6 +1632,7 @@ async function answerWithBackend(remoteJid, currentMessages) {
 
     lastError = null;
     let sent;
+    const deliveredTexts = [];
     if (media?.type === "gallery" && Array.isArray(media?.items) && media.items.length) {
       sent = { ok: true, error: null };
       for (const item of media.items.slice(0, 3)) {
@@ -1600,9 +1648,29 @@ async function answerWithBackend(remoteJid, currentMessages) {
         }
       }
       if (sent.ok && reply) sent = await humanizedSend(remoteJid, reply, { botOnly: true, cancelIfPending: true });
+    } else if (media?.type === "pix" && media?.pixPayload) {
+      // PIX e uma entrega transacional: depois de iniciar, envia na ordem QR,
+      // copia e cola e orientacao. Mensagens novas do cliente nao podem cortar
+      // o fluxo no meio e deixa-lo apenas com uma das tres partes.
+      const imageSent = queuedClientMessages(remoteJid)
+        ? { ok: false, error: "NEW_CLIENT_MESSAGES_PENDING", cancelled: true, stale: true }
+        : await safeSendPixQr(remoteJid, media);
+      sent = imageSent;
+      if (sent.ok) {
+        for (const [index, text] of [reply, ...additionalMessages].entries()) {
+          if (await getContactMode(remoteJid) !== "bot") {
+            sent = { ok: false, error: "BOT_MODE_CHANGED", cancelled: true };
+            break;
+          }
+          const textSent = index === 0
+            ? await safeSendText(remoteJid, text)
+            : await humanizedSend(remoteJid, text, { botOnly: true, cancelIfPending: false });
+          sent = textSent;
+          if (!textSent.ok) break;
+          deliveredTexts.push(text);
+        }
+      }
     } else if (media?.type === "image" && media?.dataUrl) {
-      // PIX: primeiro a imagem limpa do QR Code; depois, em outra mensagem,
-      // somente o texto/copia e cola. Nao mistura orientacoes na legenda.
       const imageSent = queuedClientMessages(remoteJid)
         ? { ok: false, error: "NEW_CLIENT_MESSAGES_PENDING", cancelled: true, stale: true }
         : await safeSendImage(remoteJid, media, "");
@@ -1613,12 +1681,18 @@ async function answerWithBackend(remoteJid, currentMessages) {
       sent = await humanizedSend(remoteJid, reply, { botOnly: true, cancelIfPending: true });
     }
     if (sent.cancelled === true) {
+      for (const text of deliveredTexts) {
+        await conv.addMessage(remoteJid, { from: "bot", text });
+      }
       const event = sent.stale ? "[STALE] Envio automatico cancelado; cliente complementou a mensagem:" : "[PAUSED] Envio automatico cancelado apos troca de modo:";
       if (LOG_LIFECYCLE) console.log(event, { jid: remoteJid, reason: sent.error });
       return;
     }
     if (sent.ok) {
-      await conv.addMessage(remoteJid, { from: "bot", text: reply });
+      const textsToStore = deliveredTexts.length ? deliveredTexts : [reply];
+      for (const text of textsToStore) {
+        await conv.addMessage(remoteJid, { from: "bot", text });
+      }
       if (handoff) {
         const sourceMessageId = [...entries].reverse().find((item) => item?.id)?.id;
         await activateHumanHandoff(
@@ -1631,6 +1705,7 @@ async function answerWithBackend(remoteJid, currentMessages) {
         );
         return;
       }
+      const finalReply = textsToStore[textsToStore.length - 1] || reply;
       const customerDeferred = isCustomerDeferringDecision(pergunta);
       const customerCompletedVisit = isCustomerReferringToCompletedVisit(pergunta);
       // Bot respondeu -> sem bolinha de notificacao nesta conversa.
@@ -1640,16 +1715,19 @@ async function answerWithBackend(remoteJid, currentMessages) {
         inactivityStage: 0,
         // "Vou decidir/depois volto" encerra este ciclo por escolha do cliente.
         // Mesmo que a IA deixe um convite passivo, nao devemos insistir.
-        awaitingClientSince: !customerDeferred && !customerCompletedVisit && shouldAwaitClient(reply) ? Date.now() : null,
+        awaitingClientSince: !customerDeferred && !customerCompletedVisit && shouldAwaitClient(finalReply) ? Date.now() : null,
         inactivityLastSentAt: null,
         suspendedAt: null,
         leadClosureReportedAt: null,
       });
-      void reportResolvedConversation(remoteJid, pergunta, reply, [...storedHistory, ...entries]);
+      void reportResolvedConversation(remoteJid, pergunta, finalReply, [...storedHistory, ...entries]);
     } else {
       // NAO grava como se tivesse enviado: o cliente nao recebeu nada no WhatsApp.
       // Acende a bolinha para um humano ver e responder manualmente.
       console.error("[BOT] Falha ao entregar resposta no WhatsApp:", sent.error);
+      for (const text of deliveredTexts) {
+        await conv.addMessage(remoteJid, { from: "bot", text });
+      }
       await conv.addMessage(remoteJid, {
         from: "bot",
         text: `⚠️ Falha ao enviar esta resposta pelo WhatsApp (${sent.error}). Resposta pronta: ${reply}`,

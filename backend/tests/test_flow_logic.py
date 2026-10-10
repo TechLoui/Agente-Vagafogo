@@ -18,6 +18,84 @@ class ReservationFlowTests(unittest.TestCase):
         self.assertTrue(main._message_requests_separate_pix_page("Tem como abrir o PIX no site?"))
         self.assertFalse(main._message_requests_separate_pix_page("Pode gerar o PIX?"))
 
+    def test_payment_choice_and_retry_are_detected_deterministically(self):
+        self.assertEqual(main._payment_method_from_message("pode ser PIX"), "PIX")
+        self.assertEqual(main._payment_method_from_message("Cartão de crédito!"), "CREDIT_CARD")
+        self.assertEqual(main._payment_method_from_message("Aceita PIX?"), "")
+        self.assertTrue(main._message_requests_payment_retry("Pode tentar novamente"))
+        self.assertFalse(main._message_requests_payment_retry("Pode ser PIX"))
+
+    def test_pix_delivery_has_three_separate_parts(self):
+        state = main.SessionState()
+        prepared = main._prepare_pix_delivery(
+            state,
+            "00020126330014br.gov.bcb.pix",
+            "data:image/png;base64,AA==",
+        )
+        self.assertTrue(prepared)
+        self.assertEqual(state.outbound_media["type"], "pix")
+        self.assertEqual(state.outbound_media["pixPayload"], "00020126330014br.gov.bcb.pix")
+        self.assertEqual(state.forced_reply, "00020126330014br.gov.bcb.pix")
+        self.assertEqual(len(state.followup_messages), 1)
+        self.assertIn("confirmação será enviada automaticamente", state.followup_messages[0])
+
+    def test_pix_creation_revalidates_after_restart_and_prepares_delivery(self):
+        state = main.SessionState(verified_phone="5562999999999")
+        state.reservation_draft = {
+            "canalConclusao": "whatsapp",
+            "tipoOferta": "pacote",
+            "ofertaId": "brunch-1",
+            "data": "2026-10-11",
+            "horario": "09:00",
+            "participantesPorTipo": {"adulto": 2},
+            "nome": "Jessica Teste",
+            "email": "jessica@example.com",
+            "cpf": "52998224725",
+            "temPet": False,
+            "confirmouResumo": True,
+            "formaPagamento": "PIX",
+        }
+
+        def fake_request(method, path, payload=None):
+            if path.endswith("/rascunho-reserva/salvar"):
+                return {"encontrado": True}
+            if path.endswith("/disponibilidade"):
+                return {
+                    "disponivel": True,
+                    "prontoParaPagamento": True,
+                    "requisitosPendentes": [],
+                    "oferta": {"nome": "Brunch Gastronômico"},
+                    "participantes": 2,
+                    "valorTotal": 260,
+                }
+            if path.endswith("/criar-pix"):
+                return {
+                    "reservaId": "reserva-1",
+                    "pagamentoId": "pay-1",
+                    "cobranca": {
+                        "id": "pay-1",
+                        "pixKey": "00020126330014br.gov.bcb.pix",
+                        "qrCodeImage": "data:image/png;base64,AA==",
+                    },
+                }
+            if path.endswith("/lead"):
+                return {"registrado": True}
+            raise AssertionError(path)
+
+        with patch.object(main, "_vagafogo_request", side_effect=fake_request):
+            result = main._execute_agent_tool(
+                "criar_pix",
+                {},
+                state,
+                "whatsapp_5562999999999",
+                "whatsapp",
+            )
+
+        self.assertEqual(result["reservaId"], "reserva-1")
+        self.assertEqual(state.reservation_draft["pixCopiaCola"], "00020126330014br.gov.bcb.pix")
+        self.assertEqual(state.outbound_media["type"], "pix")
+        self.assertEqual(state.forced_reply, "00020126330014br.gov.bcb.pix")
+
     def test_natural_channel_choice_inside_batched_question(self):
         self.assertEqual(
             main._completion_channel_from_message("Contigo\nAceita cartao?"),
