@@ -120,6 +120,21 @@ class ReservationFlowTests(unittest.TestCase):
         self.assertTrue(main._is_pure_greeting("Bom dia"))
         self.assertFalse(main._is_pure_greeting("Bom dia\nVocês estão abertos hoje?"))
 
+    def test_location_questions_always_receive_the_official_maps_link(self):
+        self.assertTrue(main._message_requests_location("Qual é o endereço da Fazenda?"))
+        self.assertTrue(main._message_requests_location("Como faço para chegar?"))
+        self.assertFalse(main._message_requests_location("Qual o valor da trilha?"))
+        reply = main._ensure_official_location_link(
+            "A Fazenda fica a cerca de 5 km do Centro Histórico.",
+            "Onde fica?",
+        )
+        self.assertIn(main.OFFICIAL_MAPS_URL, reply)
+        self.assertEqual(reply.count(main.OFFICIAL_MAPS_URL), 1)
+        self.assertEqual(
+            main._ensure_official_location_link(reply, "Pode mandar a localização?"),
+            reply,
+        )
+
     def test_experience_intro_selects_the_right_gallery(self):
         self.assertEqual(main._experience_intro_category("Queria conhecer o brunch"), "brunch")
         self.assertEqual(main._experience_intro_category("Como funciona a trilha?"), "trilha")

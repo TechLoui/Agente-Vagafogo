@@ -33,8 +33,9 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-10-10.6-noncommercial-guard"
+PROMPT_SCHEMA_VERSION = "2026-10-10.7-official-location-link"
 TEST_LEAD_PHONE = "5500000000000"
+OFFICIAL_MAPS_URL = "https://maps.app.goo.gl/47wbDVWwAHQuKho86"
 DEFAULT_PROMPT = (
     "Voce e um assistente virtual prestativo. "
     "Responda sempre em PT-BR, com mensagens curtas e objetivas."
@@ -676,6 +677,24 @@ def _normalized_customer_message(message: str) -> str:
     normalized = unicodedata.normalize("NFD", str(message or "").lower())
     normalized = "".join(char for char in normalized if unicodedata.category(char) != "Mn")
     return re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+
+
+def _message_requests_location(message: str) -> bool:
+    normalized = _normalized_customer_message(message)
+    patterns = (
+        r"\b(endereco|localizacao|localizacao no maps|google maps|mapa|rota)\b",
+        r"\b(como (chegar|ir)|onde (fica|e)|qual o caminho)\b",
+    )
+    return any(re.search(pattern, normalized) for pattern in patterns)
+
+
+def _ensure_official_location_link(answer: str, customer_message: str) -> str:
+    text = str(answer or "").strip()
+    if not _message_requests_location(customer_message) or OFFICIAL_MAPS_URL in text:
+        return text
+    return (
+        f"{text}\n\n" if text else ""
+    ) + f"📍 Localização no Google Maps:\n{OFFICIAL_MAPS_URL}"
 
 
 def _message_explicitly_rejects_booking(message: str) -> bool:
@@ -2330,7 +2349,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-10.6-noncommercial-guard",
+        "build": "2026-10-10.7-official-location-link",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -2802,6 +2821,8 @@ def ask(req: AskRequest) -> AskResponse:
     answer = _normalize_customer_reply_format(answer)
     if _reply_exposes_internal_workflow(answer):
         answer = _tool_loop_fallback_reply(state.reservation_draft, state)
+    if not is_internal_operator:
+        answer = _ensure_official_location_link(answer, req.pergunta)
 
     if not is_internal_operator and state.handoff_request is None:
         detected_handoff_reason = _detect_human_support_reason(req.pergunta)
