@@ -33,7 +33,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-10-10.7-official-location-link"
+PROMPT_SCHEMA_VERSION = "2026-10-12.1-meta-cloud-secure-checkout"
 TEST_LEAD_PHONE = "5500000000000"
 OFFICIAL_MAPS_URL = "https://maps.app.goo.gl/47wbDVWwAHQuKho86"
 DEFAULT_PROMPT = (
@@ -50,6 +50,12 @@ DEEPSEEK_TEMPERATURE = float(os.getenv("DEEPSEEK_TEMPERATURE", "0.7"))
 
 SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_SECONDS", "7200"))  # 2h
 MAX_HISTORY_MESSAGES = max(20, min(80, int(os.getenv("MAX_HISTORY_MESSAGES", "50"))))  # user+assistant
+WHATSAPP_PROVIDER = (os.getenv("WHATSAPP_PROVIDER", "baileys") or "baileys").strip().lower()
+OFFICIAL_WHATSAPP_MODE = WHATSAPP_PROVIDER in {"meta", "meta_cloud", "cloud_api"}
+SECURE_CHECKOUT_FOR_PAYMENTS = (os.getenv(
+    "SECURE_CHECKOUT_FOR_PAYMENTS",
+    "true" if OFFICIAL_WHATSAPP_MODE else "false",
+) or "").strip().lower() in {"1", "true", "yes", "on"}
 
 # URL do servico do bot (para enviar mensagens pelo painel).
 BOT_URL = os.getenv("BOT_URL", "").rstrip("/")
@@ -337,7 +343,7 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "gerar_link_cartao",
-            "description": "Gera um link temporario oficial vagafogo.com.br que leva os dados ja coletados e validados diretamente para a etapa final do cartao. Nunca use ou envie link do Asaas.",
+            "description": "Gera o checkout temporario oficial vagafogo.com.br para concluir dados sensiveis e pagar por PIX ou cartao. Nunca use ou envie link do Asaas.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -909,19 +915,24 @@ def _normalize_customer_reply_format(message: str) -> str:
     return "\n".join(formatted).strip()
 
 
-def _card_checkout_reply(url: str, simulated: bool = False) -> str:
+def _card_checkout_reply(url: str, simulated: bool = False, payment_method: str = "CREDIT_CARD") -> str:
     if simulated:
         return (
-            "[SIMULAÇÃO PRIVADA] O fluxo chegou corretamente até a geração do checkout de cartão. "
+            "[SIMULAÇÃO PRIVADA] O fluxo chegou corretamente até a geração do checkout seguro. "
             "Nenhuma reserva, checkout ou cobrança real foi criada."
         )
     checkout_url = str(url or "").strip()
     if not checkout_url.startswith("https://vagafogo.com.br/reservar?"):
         return ""
+    payment_copy = (
+        "preencher os dados protegidos e gerar seu PIX"
+        if payment_method == "PIX"
+        else "preencher os dados protegidos e concluir o pagamento com cartão"
+    )
     return (
-        "🌼 Perfeito! Para concluir o pagamento com cartão, acesse a página oficial da Fazenda Vagafogo:\n\n"
+        f"🌼 Perfeito! Para {payment_copy}, acesse a página oficial da Fazenda Vagafogo:\n\n"
         f"{checkout_url}\n\n"
-        "Assim que o pagamento for identificado, sua reserva será confirmada automaticamente. 🌿"
+        "O pagamento é confirmado automaticamente; não precisa enviar comprovante. 🌿"
     )
 
 
@@ -1327,12 +1338,15 @@ def _draft_checklist(draft: Dict[str, Any]) -> Dict[str, Any]:
         ("oferta", bool(draft.get("tipoOferta") and draft.get("ofertaId"))),
         ("data", bool(draft.get("data"))),
         ("participantes por categoria", bool(draft.get("participantesPorTipo"))),
-        ("nome", bool(draft.get("nome"))),
-        ("e-mail", bool(draft.get("email"))),
-        ("CPF valido", _is_valid_cpf(draft.get("cpf"))),
-        ("presenca de pet", isinstance(draft.get("temPet"), bool)),
         ("forma de pagamento", bool(draft.get("formaPagamento"))),
     ]
+    if not SECURE_CHECKOUT_FOR_PAYMENTS:
+        required.extend([
+            ("nome", bool(draft.get("nome"))),
+            ("e-mail", bool(draft.get("email"))),
+            ("CPF valido", _is_valid_cpf(draft.get("cpf"))),
+            ("presenca de pet", isinstance(draft.get("temPet"), bool)),
+        ])
     missing = [label for label, present in required if not present]
     return {
         "dadosRegistrados": sorted(draft.keys()),
@@ -1481,14 +1495,18 @@ def _reservation_flow_snapshot(draft: Dict[str, Any], state: Optional[SessionSta
         }
 
     personal_fields = (
-        ("nome", bool(draft.get("nome"))),
-        ("e-mail", bool(draft.get("email"))),
-        ("CPF valido", _is_valid_cpf(draft.get("cpf"))),
-        ("presenca de pet", isinstance(draft.get("temPet"), bool)),
+        ()
+        if SECURE_CHECKOUT_FOR_PAYMENTS
+        else (
+            ("nome", bool(draft.get("nome"))),
+            ("e-mail", bool(draft.get("email"))),
+            ("CPF valido", _is_valid_cpf(draft.get("cpf"))),
+            ("presenca de pet", isinstance(draft.get("temPet"), bool)),
+        )
     )
     missing_personal = [label for label, present in personal_fields if not present]
     if missing_personal:
-        invalid_fields = ["CPF"] if bool(draft.get("cpf")) and not _is_valid_cpf(draft.get("cpf")) else []
+        invalid_fields = ["CPF"] if not SECURE_CHECKOUT_FOR_PAYMENTS and bool(draft.get("cpf")) and not _is_valid_cpf(draft.get("cpf")) else []
         return {
             "etapa": "corrigir_dados_cliente" if invalid_fields else "coletar_dados_cliente",
             "proximaAcao": (
@@ -1514,8 +1532,8 @@ def _reservation_flow_snapshot(draft: Dict[str, Any], state: Optional[SessionSta
         }
     return {
         "etapa": "gerar_pagamento",
-        "proximaAcao": "Gerar somente a forma de pagamento escolhida, sem repetir a cotacao.",
-        "ferramentasPermitidas": ["criar_pix" if draft.get("formaPagamento") == "PIX" else "gerar_link_cartao", "registrar_lead"],
+        "proximaAcao": "Gerar o checkout seguro da Fazenda na forma de pagamento escolhida, sem repetir a cotacao." if SECURE_CHECKOUT_FOR_PAYMENTS else "Gerar somente a forma de pagamento escolhida, sem repetir a cotacao.",
+        "ferramentasPermitidas": ["gerar_link_cartao" if SECURE_CHECKOUT_FOR_PAYMENTS else ("criar_pix" if draft.get("formaPagamento") == "PIX" else "gerar_link_cartao"), "registrar_lead"],
     }
 
 
@@ -1765,7 +1783,9 @@ def _execute_agent_tool(
         summary_confirmation_requested = arguments.get("confirmouResumo") is True
         safe_arguments = dict(arguments)
         safe_arguments.pop("confirmouResumo", None)
-        if "cpf" in safe_arguments:
+        if SECURE_CHECKOUT_FOR_PAYMENTS:
+            safe_arguments.pop("cpf", None)
+        elif "cpf" in safe_arguments:
             safe_arguments["cpf"] = _cpf_digits(safe_arguments.get("cpf"))
         state.reservation_draft = _merge_draft(state.reservation_draft, safe_arguments)
         if _availability_fingerprint(state.reservation_draft) != previous_fingerprint:
@@ -1819,12 +1839,13 @@ def _execute_agent_tool(
         state.reservation_draft = merged_arguments
         _persist_reservation_draft(state, session_id, mode)
         payment_flow = _reservation_flow_snapshot(merged_arguments, state)
-        if payment_flow.get("etapa") != "gerar_pagamento" or merged_arguments.get("formaPagamento") != "CREDIT_CARD":
+        accepted_methods = {"PIX", "CREDIT_CARD"} if SECURE_CHECKOUT_FOR_PAYMENTS else {"CREDIT_CARD"}
+        if payment_flow.get("etapa") != "gerar_pagamento" or merged_arguments.get("formaPagamento") not in accepted_methods:
             return {
                 "url": None,
                 "motivo": "etapa_de_pagamento_incompleta",
                 "fluxo": payment_flow,
-                "orientacao": "Nao gere o link ate a confirmacao explicita do resumo e a escolha de cartao.",
+                "orientacao": "Nao gere o link ate a confirmacao explicita do resumo e a escolha da forma de pagamento.",
             }
         if merged_arguments.get("canalConclusao") != "whatsapp":
             return {
@@ -1844,16 +1865,16 @@ def _execute_agent_tool(
                 "url": "https://vagafogo.com.br/reservar",
                 "modo": "simulacao",
                 "simulado": True,
-                "orientacao": "Teste concluido ate a etapa do cartao. Nenhum checkout ou pagamento real foi criado.",
+                "orientacao": "Teste concluido ate a etapa do checkout. Nenhum checkout ou pagamento real foi criado.",
             }
-            _save_payment_lead(state, session_id, mode, merged_arguments, None, "CREDIT_CARD", result)
+            _save_payment_lead(state, session_id, mode, merged_arguments, None, str(merged_arguments.get("formaPagamento") or "CREDIT_CARD"), result)
             return result
         result = _vagafogo_request("POST", "/internal/agente/ferramentas/link-cartao", {
             **merged_arguments,
             "sessionId": session_id,
             "telefone": session_phone,
         })
-        _save_payment_lead(state, session_id, mode, merged_arguments, None, "CREDIT_CARD", result)
+        _save_payment_lead(state, session_id, mode, merged_arguments, None, str(merged_arguments.get("formaPagamento") or "CREDIT_CARD"), result)
         return result
     if name == "atualizar_preferencias_pos_reserva":
         reservation_id = str(arguments.get("reservaId") or state.reservation_draft.get("reservaId") or "").strip()
@@ -1954,6 +1975,12 @@ def _execute_agent_tool(
         }
         return {**safe_result, "gerado": True}
     if name == "criar_pix":
+        if SECURE_CHECKOUT_FOR_PAYMENTS:
+            return {
+                "criado": False,
+                "motivo": "checkout_seguro_obrigatorio",
+                "orientacao": "Use gerar_link_cartao para abrir o checkout oficial na forma de pagamento escolhida. Nunca solicite CPF nem crie PIX diretamente na conversa.",
+            }
         previous_summary_fingerprint = _summary_fingerprint(state.reservation_draft)
         merged_arguments = _merge_draft(state.reservation_draft, arguments)
         if _summary_fingerprint(merged_arguments) != previous_summary_fingerprint:
@@ -2212,9 +2239,10 @@ def build_system_prompt(
     now_sp = datetime.now(ZoneInfo("America/Sao_Paulo"))
     operator_context = operator_context or {}
     flow_snapshot = flow_snapshot or {}
+    sensitive_draft_keys = {"pixCopiaCola", "cpf"} if SECURE_CHECKOUT_FOR_PAYMENTS else {"pixCopiaCola"}
     safe_reservation_draft = {
         key: value for key, value in (reservation_draft or {}).items()
-        if key not in {"pixCopiaCola"}
+        if key not in sensitive_draft_keys
     }
     if operator_context.get("autorizado") is True:
         operator_value = operator_context.get("operador")
@@ -2265,8 +2293,12 @@ def build_system_prompt(
         f"- Responda primeiro ao que foi perguntado e solicite somente o proximo conjunto curto de dados pendentes. Textos mais detalhados ficam reservados para cotacao, recapitulacao antes do pagamento e orientacoes indispensaveis.\n"
         f"- Uma pergunta, duvida, contestacao, sugestao ou correcao do cliente sempre vem antes do checklist. Responda diretamente e so depois, se fizer sentido, retome um unico dado pendente. Nunca substitua a resposta pela pergunta de canal de conclusao.\n"
         f"- Se o telefone verificado estiver indisponivel, responda duvidas normalmente, mas nao registre lead, nao gere link de checkout e nao crie PIX. Nunca use identificador LID como telefone.\n"
-        f"- CPF so conta como coletado quando tiver 11 digitos e passar pelos dois digitos verificadores. Se for invalido, solicite somente a correcao; nao apresente o resumo, nao pergunte a forma de pagamento, nao chame ferramenta de pagamento e nunca diga que ja existe cobranca em andamento por causa desse erro.\n"
-        f"- Voce pode concluir reservas usando as ferramentas conectadas ao sistema oficial.\n"
+        + (
+            "- Por privacidade da API oficial, nunca solicite CPF, RG, numero de cartao, validade, CVV, senha ou codigo bancario pelo WhatsApp. Nome, e-mail, CPF e dados de pagamento sao preenchidos somente no checkout HTTPS da Fazenda; nao os inclua como pendencia da conversa.\n"
+            if SECURE_CHECKOUT_FOR_PAYMENTS
+            else "- CPF so conta como coletado quando tiver 11 digitos e passar pelos dois digitos verificadores. Se for invalido, solicite somente a correcao; nao apresente o resumo, nao pergunte a forma de pagamento, nao chame ferramenta de pagamento e nunca diga que ja existe cobranca em andamento por causa desse erro.\n"
+        )
+        + f"- Voce pode concluir reservas usando as ferramentas conectadas ao sistema oficial.\n"
         f"- O catalogo inclui experiencias individuais e combos. Consulte-o antes de oferecer opcoes e nunca omita um combo ativo aplicavel.\n"
         f"- Nunca invente preco, horario ou vaga: consulte as ferramentas.\n"
         f"- Quando o cliente pedir fotos ou imagens, use enviar_fotos_galeria. Para um pedido generico sobre o local, use espacos. Envie no maximo tres fotos e responda depois com apenas uma frase curta; nunca diga que nao consegue enviar imagens se a ferramenta estiver disponivel.\n"
@@ -2282,13 +2314,13 @@ def build_system_prompt(
         f"- Para categorias com perguntarIdade=true, colete uma idade por participante. Para bariatrica, explique que a carteirinha sera apresentada somente na recepcao; nunca peca foto ou envio antecipado.\n"
         f"- Atualmente nao existe categoria, isencao ou desconto especifico para PCD no sistema. Classifique cada participante pelas categorias normais do catalogo, sobretudo pela idade informada: por exemplo, PCD de 14 anos entra na categoria adulto se o catalogo limitar crianca a 12. Pergunte a idade quando faltar e nunca invente uma politica especial.\n"
         f"- Em qualquer cotacao, use as linhas e o valor calculados por consultar_disponibilidade. Apresente cada linha como quantidade x preco unitario = subtotal e finalize apenas com 'Total: R$ ...'. Nunca diga 'total retornado pelo sistema', 'valor calculado pelo sistema' nem exponha termos tecnicos ou internos. Nunca faca contas mentalmente, nunca some categorias por conta propria e nunca altere a classificacao retornada.\n"
-        f"- Antes do pagamento, repita experiencia, data, horario, participantes, valor e dados do cliente e obtenha confirmacao explicita. Registre confirmouResumo=true somente quando o cliente confirmar claramente esse resumo; se qualquer dado mudar depois, apresente e confirme um novo resumo.\n"
-        f"- Nunca solicite numero, validade ou CVV do cartao; para cartao, envie somente o link seguro do site.\n"
-        f"- Nunca envie URL do Asaas ou de outro provedor. PIX e somente QR Code e copia e cola; cartao usa somente vagafogo.com.br.\n"
-        f"- Quando criar PIX, a resposta daquele turno deve conter somente o codigo copia e cola; o gateway envia a imagem do QR separadamente antes do texto.\n"
-        f"- Se o cliente pedir um link, pagina separada, site ou forma de abrir o PIX no navegador depois que ele ja foi criado, use obter_link_pix. Apresente o link com acolhimento, diga apenas que e o mesmo PIX enviado por aqui e que a confirmacao sera automatica; nunca use linguagem tecnica como 'nao cria nova cobranca'.\n"
-        f"- Depois de criar um PIX, nunca crie outra cobranca para a mesma reserva. Reenvie o mesmo QR e copia e cola somente se o cliente pedir nova tentativa; essa recuperacao e controlada de forma idempotente pelo servidor. Aguarde o webhook.\n"
-        f"- O pagamento e confirmado automaticamente. Nunca peca comprovante; apos o webhook, o sistema envia o resumo e a confirmacao da reserva. Antes disso, nao diga que a reserva esta garantida.\n"
+        f"- Antes do pagamento, repita experiencia, data, horario, participantes e valor; obtenha confirmacao explicita. Registre confirmouResumo=true somente quando o cliente confirmar claramente esse resumo; se qualquer dado mudar depois, apresente e confirme um novo resumo.\n"
+        + (
+            "- Depois da confirmacao do resumo, pergunte PIX ou cartao e gere um unico link temporario de vagafogo.com.br. Explique que os dados protegidos e o pagamento sao concluidos ali. Nunca crie PIX diretamente na conversa e nunca envie URL do Asaas.\n"
+            if SECURE_CHECKOUT_FOR_PAYMENTS
+            else "- Nunca solicite numero, validade ou CVV do cartao; para cartao, envie somente o link seguro do site.\n- Nunca envie URL do Asaas ou de outro provedor. PIX e somente QR Code e copia e cola; cartao usa somente vagafogo.com.br.\n- Quando criar PIX, a resposta daquele turno deve conter somente o codigo copia e cola; o gateway envia a imagem do QR separadamente antes do texto.\n- Se o cliente pedir um link, pagina separada, site ou forma de abrir o PIX no navegador depois que ele ja foi criado, use obter_link_pix. Apresente o link com acolhimento, diga apenas que e o mesmo PIX enviado por aqui e que a confirmacao sera automatica; nunca use linguagem tecnica como 'nao cria nova cobranca'.\n- Depois de criar um PIX, nunca crie outra cobranca para a mesma reserva. Reenvie o mesmo QR e copia e cola somente se o cliente pedir nova tentativa; essa recuperacao e controlada de forma idempotente pelo servidor. Aguarde o webhook.\n"
+        )
+        + f"- O pagamento e confirmado automaticamente. Nunca peca comprovante; apos o webhook, o sistema envia o resumo e a confirmacao da reserva. Antes disso, nao diga que a reserva esta garantida.\n"
         f"- Separe consentimento operacional de marketing. Nunca pergunte sobre campanhas antes do pagamento: essa preferencia e opcional e so pode ser solicitada depois que a reserva estiver confirmada. Marketing so e true com aceite explicito e a falta dessa resposta jamais bloqueia a reserva.\n"
         f"- Quando o historico trouxer 'Pagamento confirmado' e o codigo da reserva, use atualizar_preferencias_pos_reserva para gravar as respostas posteriores. Primeiro conclua a preferencia de mesa; depois pergunte marketing uma unica vez. Nunca volte a cotacao, resumo ou pagamento.\n"
         f"- Se o cliente disser que aceita uma mesa grande, redonda ou compartilhada com outros visitantes, isso NAO e juntar mesa com outra reserva: registre juntarMesa=false. JuntarMesa=true exige uma outra reserva especifica e o nome do titular; se nao houver esse nome, explique a diferenca em uma frase curta.\n"
@@ -2655,12 +2687,16 @@ def ask(req: AskRequest) -> AskResponse:
         payment_retry = _message_requests_payment_retry(req.pergunta)
         flow_after_payment = _reservation_flow_snapshot(state.reservation_draft, state)
         should_generate_pix = (
+            not SECURE_CHECKOUT_FOR_PAYMENTS
+            and
             state.reservation_draft.get("formaPagamento") == "PIX"
             and state.reservation_draft.get("confirmouResumo") is True
             and flow_after_payment.get("etapa") in {"gerar_pagamento", "validar_disponibilidade"}
             and (selected_payment_method == "PIX" or payment_retry)
         )
         should_resend_pix = (
+            not SECURE_CHECKOUT_FOR_PAYMENTS
+            and
             state.reservation_draft.get("formaPagamento") == "PIX"
             and flow_after_payment.get("etapa") == "pagamento_pix_pendente"
             and payment_retry
@@ -2690,7 +2726,7 @@ def ask(req: AskRequest) -> AskResponse:
                 return AskResponse(resposta=answer, session_id=session_id)
 
         should_generate_card = (
-            selected_payment_method == "CREDIT_CARD"
+            selected_payment_method in ({"PIX", "CREDIT_CARD"} if SECURE_CHECKOUT_FOR_PAYMENTS else {"CREDIT_CARD"})
             and state.reservation_draft.get("confirmouResumo") is True
             and state.reservation_draft.get("canalConclusao") == "whatsapp"
             and flow_after_payment.get("etapa") == "gerar_pagamento"
@@ -2701,15 +2737,16 @@ def ask(req: AskRequest) -> AskResponse:
                 answer = _card_checkout_reply(
                     str(result.get("url") or ""),
                     simulated=req.mode == "test" and result.get("simulado") is True,
+                    payment_method=str(state.reservation_draft.get("formaPagamento") or "CREDIT_CARD"),
                 )
                 if not answer:
                     raise RuntimeError(str(result.get("motivo") or "link_oficial_indisponivel"))
                 state.messages.append({"role": "assistant", "content": answer})
                 return AskResponse(resposta=answer, session_id=session_id)
             except Exception as exc:
-                print(f"[payment] Falha ao gerar checkout de cartao: {str(exc)[:500]}")
+                print(f"[payment] Falha ao gerar checkout seguro: {str(exc)[:500]}")
                 answer = (
-                    "🌼 Ainda não consegui abrir o checkout de cartão. Seus dados continuam salvos; "
+                    "🌼 Ainda não consegui abrir o checkout seguro. Os dados da visita continuam salvos; "
                     "posso tentar novamente sem você precisar repetir as informações."
                 )
                 state.messages.append({"role": "assistant", "content": answer})
