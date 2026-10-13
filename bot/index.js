@@ -20,7 +20,6 @@ const { firebaseEnabled, useFirestoreAuthState, initFirebase } = require("./fire
 const conv = require("./conversationsStore");
 const outboundIdempotency = require("./outboundIdempotencyStore");
 const contactControlStore = require("./contactControlStore");
-const { createMetaCloudApi } = require("./metaCloudApi");
 const {
   humanAutoReturnDeadline,
   isCustomerDeferringDecision,
@@ -36,14 +35,7 @@ require("dotenv").config();
 
 const app = express();
 app.use(cors());
-app.use(express.json({
-  limit: "8mb",
-  verify: (req, _res, buffer) => {
-    // A Meta assina os bytes exatos recebidos. Guardar somente o buffer cru
-    // permite validar o webhook sem persistir o conteúdo da conversa.
-    req.rawBody = Buffer.from(buffer);
-  },
-}));
+app.use(express.json({ limit: "8mb" }));
 
 function stripQuotes(value) {
   if (typeof value !== "string") return "";
@@ -75,10 +67,8 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-12.1-meta-cloud-provider";
+const BUILD = "2026-10-10.2-gentle-single-followup";
 const STARTED_AT = new Date().toISOString();
-const metaCloud = createMetaCloudApi();
-const IS_META_CLOUD = metaCloud.enabled;
 
 const PORT = envNumber("PORT", 8080);
 const BACKEND_URL = stripQuotes(process.env.BACKEND_URL || "");
@@ -261,7 +251,6 @@ let reconnectAttempts = 0;
 let reconnectTimer = null;
 
 function scheduleReconnect() {
-  if (IS_META_CLOUD) return;
   if (reconnectTimer) return;
   const delay = Math.min(60000, 2000 * Math.pow(2, Math.min(reconnectAttempts, 5)));
   reconnectAttempts += 1;
@@ -495,10 +484,6 @@ let lastReplyTo = null;
 let lastReplyPreview = null;
 let lastReplyError = null;
 let lastMediaDelivery = null;
-let lastWebhookAt = null;
-let lastWebhookStatus = null;
-let metaProfile = null;
-let lastMetaProbeAt = null;
 
 const recentMessageIds = new Set();
 function seenMessageId(id) {
@@ -579,9 +564,7 @@ function rememberContact(contact) {
 // Puxa a foto de perfil do cliente (throttle) para a sessao efemera.
 const photoFetchAt = new Map();
 async function maybeFetchPhoto(jid) {
-  // A Cloud API não fornece a foto de perfil do cliente. Mantemos esta etapa
-  // somente no fallback Baileys e nunca tentamos contornar essa limitação.
-  if (IS_META_CLOUD || !sock || !jid) return;
+  if (!sock || !jid) return;
   const now = Date.now();
   if (now - (photoFetchAt.get(jid) || 0) < 6 * 3600 * 1000) return;
   photoFetchAt.set(jid, now);
@@ -701,23 +684,6 @@ async function reconcileConversationAliases(items) {
   return changed;
 }
 
-function cloudPhoneForJid(remoteJid) {
-  return normalizeRealPhone(knownPhones.get(remoteJid))
-    || phoneFromJid(remoteJid)
-    || normalizeRealPhone(remoteJid);
-}
-
-function rememberSuccessfulCloudSend(remoteJid, text, sent) {
-  const messageId = sent?.messageId || null;
-  rememberBotSentId(messageId);
-  markActivity(remoteJid);
-  lastReplyAt = new Date().toISOString();
-  lastReplyTo = remoteJid;
-  lastReplyPreview = String(text || "").replace(/\s+/g, " ").slice(0, 160);
-  lastReplyError = null;
-  return { ok: true, error: null, messageId };
-}
-
 async function prepareMobileCompatibleImage(buffer, mimeType, filename) {
   const originalMime = String(mimeType || "").toLowerCase();
   const image = sharp(buffer, { failOn: "error", limitInputPixels: 40_000_000 }).rotate();
@@ -761,32 +727,6 @@ async function safeSendImage(remoteJid, media, caption) {
   const mode = await getContactMode(remoteJid);
   if (mode === "blocked" || mode === "unavailable") {
     return { ok: false, error: mode === "blocked" ? "CONTACT_BLOCKED" : "CONTACT_CONTROLS_UNAVAILABLE" };
-  }
-  if (IS_META_CLOUD) {
-    if (!ready || !metaCloud.configured) return { ok: false, error: "META_CLOUD_NOT_READY" };
-    const phone = cloudPhoneForJid(remoteJid);
-    if (!phone) return { ok: false, error: "META_INVALID_DESTINATION" };
-    try {
-      getContact(remoteJid).lastBotSendAt = Date.now();
-      const sent = await metaCloud.sendImage(phone, media, caption);
-      const result = rememberSuccessfulCloudSend(remoteJid, caption || "[Imagem enviada]", sent);
-      lastMediaDelivery = {
-        messageId: result.messageId,
-        at: new Date().toISOString(),
-        mimeType: String(media?.dataUrl || "").match(/^data:([^;]+)/)?.[1] || "image",
-        status: 2,
-        serverAcknowledged: true,
-        deliveredToDevice: false,
-        provider: "meta_cloud",
-        error: null,
-      };
-      return { ...result, serverAcknowledged: true, deliveredToDevice: false };
-    } catch (error) {
-      const message = error?.message || String(error);
-      lastError = `sendImage failed: ${message}`;
-      lastMediaDelivery = { messageId: null, at: new Date().toISOString(), status: 0, provider: "meta_cloud", error: message };
-      return { ok: false, error: message };
-    }
   }
   if (!sock || !ready) return { ok: false, error: "WhatsApp nao conectado" };
   const dataUrl = String(media?.dataUrl || "");
@@ -841,32 +781,6 @@ async function safeSendImage(remoteJid, media, caption) {
     const message = e?.message || String(e);
     lastError = `sendImage failed: ${message}`;
     lastMediaDelivery = { messageId: null, at: new Date().toISOString(), status: 0, error: message };
-    return { ok: false, error: message };
-  }
-}
-
-async function safeSendTemplate(remoteJid, template, media) {
-  const mode = await getContactMode(remoteJid);
-  if (mode === "blocked" || mode === "unavailable") {
-    return { ok: false, error: mode === "blocked" ? "CONTACT_BLOCKED" : "CONTACT_CONTROLS_UNAVAILABLE" };
-  }
-  if (!IS_META_CLOUD) return { ok: false, error: "META_PROVIDER_NOT_ENABLED" };
-  if (!ready || !metaCloud.configured) return { ok: false, error: "META_CLOUD_NOT_READY" };
-  const phone = cloudPhoneForJid(remoteJid);
-  if (!phone) return { ok: false, error: "META_INVALID_DESTINATION" };
-  try {
-    getContact(remoteJid).lastBotSendAt = Date.now();
-    const sent = await metaCloud.sendTemplate(phone, template, media);
-    return {
-      ...rememberSuccessfulCloudSend(remoteJid, `[Modelo ${sent.templateName || template?.name || "WhatsApp"}]`, sent),
-      templateName: sent.templateName,
-      category: sent.category,
-      mediaSent: Boolean(media),
-    };
-  } catch (error) {
-    const message = error?.message || String(error);
-    lastError = `sendTemplate failed: ${message}`;
-    lastReplyError = message;
     return { ok: false, error: message };
   }
 }
@@ -940,81 +854,6 @@ function handleMessageStatusUpdate(updates) {
     }
     void notifyMainBackend("/internal/agente/eventos/ack", { messageId: id, ack: Number(u.update.status) });
   }
-}
-
-function metaInboundAsGatewayMessage(item) {
-  const remoteJid = `${item.phone}@s.whatsapp.net`;
-  let message;
-  if (item.text) {
-    message = { conversation: item.text };
-  } else if (item.type === "audio" || item.type === "voice") {
-    message = { audioMessage: { ptt: true, mimetype: "audio/ogg" } };
-  } else if (item.type === "image") {
-    message = { imageMessage: { ...(item.marker ? { caption: item.marker } : {}) } };
-  } else if (item.type === "video") {
-    message = { videoMessage: { ...(item.marker ? { caption: item.marker } : {}) } };
-  } else if (item.type === "document") {
-    message = { documentMessage: { ...(item.marker ? { caption: item.marker } : {}) } };
-  } else if (item.type === "sticker") {
-    message = { stickerMessage: {} };
-  } else {
-    message = { conversation: item.marker || `[Mensagem ${item.type || "recebida"}]` };
-  }
-  return {
-    key: { remoteJid, fromMe: false, id: item.id },
-    pushName: item.name || undefined,
-    messageTimestamp: Math.floor(Number(item.timestamp || Date.now()) / 1000),
-    message,
-  };
-}
-
-async function handleMetaWebhookPayload(payload) {
-  const parsed = metaCloud.parseWebhook(payload);
-  lastWebhookAt = new Date().toISOString();
-  lastWebhookStatus = { inbound: parsed.inbound.length, statuses: parsed.statuses.length };
-
-  for (const status of parsed.statuses) {
-    if (!status.id) continue;
-    rememberMessageStatus(status.id, status.ack);
-    if (lastMediaDelivery?.messageId === status.id) {
-      lastMediaDelivery = {
-        ...lastMediaDelivery,
-        status: status.ack,
-        serverAcknowledged: status.ack >= 2,
-        deliveredToDevice: status.ack >= 3,
-        error: status.ack === 0 ? status.errors?.[0]?.message || "META_MESSAGE_FAILED" : null,
-      };
-    }
-    if (LOG_LIFECYCLE) {
-      console.log("[META] Status da mensagem:", {
-        to: status.recipientId,
-        id: status.id,
-        status: status.status,
-        billable: status.billable,
-        category: status.category,
-      });
-    }
-    void notifyMainBackend("/internal/agente/eventos/ack", {
-      messageId: status.id,
-      ack: status.ack,
-      status: status.status,
-      telefone: status.recipientId,
-      timestamp: status.timestamp,
-      billable: status.billable,
-      category: status.category,
-      pricingModel: status.pricingModel,
-      conversationId: status.conversationId,
-      errors: status.errors,
-      provider: "meta_cloud",
-    });
-  }
-
-  for (const item of parsed.inbound) {
-    const gatewayMessage = metaInboundAsGatewayMessage(item);
-    rememberIdentity([gatewayMessage.key.remoteJid], item.phone, item.name);
-    await handleIncomingMessage(gatewayMessage);
-  }
-  return parsed;
 }
 
 // Registra na inbox quando um cliente tenta LIGAR (o bot nao atende chamadas).
@@ -1287,22 +1126,18 @@ async function humanizedSend(remoteJid, text, options = {}) {
   if (options.cancelIfPending === true && queuedClientMessages(remoteJid)) {
     return { ok: false, error: "NEW_CLIENT_MESSAGES_PENDING", cancelled: true, stale: true };
   }
-  if (cfg.typingEnabled) {
-    if (sock) {
-      try {
-        await sock.sendPresenceUpdate("composing", remoteJid);
-      } catch {}
-    }
+  if (cfg.typingEnabled && sock) {
+    try {
+      await sock.sendPresenceUpdate("composing", remoteJid);
+    } catch {}
     const dur = Math.min(
       cfg.typingMaxMs,
       Math.max(cfg.typingMinMs, Math.round(String(text).length * cfg.typingMsPerChar))
     );
     await sleep(dur);
-    if (sock) {
-      try {
-        await sock.sendPresenceUpdate("paused", remoteJid);
-      } catch {}
-    }
+    try {
+      await sock.sendPresenceUpdate("paused", remoteJid);
+    } catch {}
   }
   // O cliente pode ter complementado a pergunta enquanto o bot simulava a
   // digitacao. Nesse caso a resposta pronta ja esta desatualizada e o novo lote
@@ -1415,57 +1250,11 @@ async function handoffRequestedByCustomer(remoteJid, phone, contactName, sourceM
 
 // Retorna { ok, error, messageId }. Erros (timeout, sessao invalida, desconexao) NAO sao
 // lancados: quem chama decide o que fazer (ex.: nao gravar como enviado no painel).
-function metaQuickRepliesFor(text) {
-  if (!IS_META_CLOUD || String(text || "").length > 1024) return [];
-  const normalized = String(text || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
-  if (/prefere pagar por pix ou cartao|pix ou cartao de credito/.test(normalized)) {
-    return [{ id: "payment_pix", title: "PIX" }, { id: "payment_card", title: "Cartão" }];
-  }
-  if (/prefere concluir.+whatsapp.+site|whatsapp ou pelo site oficial/.test(normalized)) {
-    return [{ id: "channel_whatsapp", title: "Pelo WhatsApp" }, { id: "channel_site", title: "Site oficial" }];
-  }
-  if (/aceita receber campanhas|receber campanhas e novidades/.test(normalized)) {
-    return [{ id: "marketing_yes", title: "Sim, aceito" }, { id: "marketing_no", title: "Não, obrigado" }];
-  }
-  if (/esta tudo correto.+pagamento|tudo correto para seguirmos/.test(normalized)) {
-    return [{ id: "summary_confirm", title: "Confirmar" }, { id: "summary_fix", title: "Corrigir" }];
-  }
-  return [];
-}
-
 async function safeSendText(remoteJid, text) {
   if (!text) return { ok: false, error: "texto vazio" };
   const mode = await getContactMode(remoteJid);
   if (mode === "blocked" || mode === "unavailable") {
     return { ok: false, error: mode === "blocked" ? "CONTACT_BLOCKED" : "CONTACT_CONTROLS_UNAVAILABLE" };
-  }
-  if (IS_META_CLOUD) {
-    if (!ready || !metaCloud.configured) {
-      const error = "META_CLOUD_NOT_READY";
-      lastError = `sendMessage failed: ${error}`;
-      lastReplyError = error;
-      return { ok: false, error };
-    }
-    const phone = cloudPhoneForJid(remoteJid);
-    if (!phone) return { ok: false, error: "META_INVALID_DESTINATION" };
-    try {
-      getContact(remoteJid).lastBotSendAt = Date.now();
-      const quickReplies = metaQuickRepliesFor(text);
-      const sent = quickReplies.length
-        ? await metaCloud.sendButtons(phone, text, quickReplies)
-        : await metaCloud.sendText(phone, text);
-      const result = rememberSuccessfulCloudSend(remoteJid, text, sent);
-      if (LOG_LIFECYCLE) {
-        console.log("[META] Mensagem enviada:", { to: phone, id: result.messageId, preview: lastReplyPreview });
-      }
-      return result;
-    } catch (error) {
-      const message = error?.message || String(error);
-      lastError = `sendMessage failed: ${message}`;
-      lastReplyError = message;
-      console.error("[META] sendMessage failed:", message);
-      return { ok: false, error: message };
-    }
   }
   if (!sock) {
     const error = "WhatsApp socket not initialized";
@@ -1515,7 +1304,7 @@ async function hasRecentExactOutbound(jids, text) {
   return false;
 }
 
-async function sendRecordedText(remoteJid, text, from, requestId, aliasJids = [], dedupeIdentity = "", sendOptions = {}) {
+async function sendRecordedText(remoteJid, text, from, requestId, aliasJids = [], dedupeIdentity = "") {
   const normalizedRequestId = String(requestId || "").trim().slice(0, 160);
   const idempotencyJids = [...new Set([remoteJid, ...aliasJids].filter(Boolean))];
   if (normalizedRequestId && (await Promise.all(
@@ -1545,9 +1334,7 @@ async function sendRecordedText(remoteJid, text, from, requestId, aliasJids = []
       if (persistentClaim.duplicate) return { ok: true, error: null, messageId: null, duplicate: true };
       return { ok: false, error: "IDEMPOTENT_SEND_IN_PROGRESS", retryable: true };
     }
-    const sent = IS_META_CLOUD && sendOptions?.template
-      ? await safeSendTemplate(remoteJid, sendOptions.template, sendOptions.media)
-      : await safeSendText(remoteJid, text);
+    const sent = await safeSendText(remoteJid, text);
     await outboundIdempotency.finishOutbound(persistentClaim, sent).catch((error) => {
       console.error("[IDEMPOTENCY] Falha ao concluir envio:", error?.message || error);
     });
@@ -2356,11 +2143,6 @@ async function handleIncomingMessage(msg) {
     });
   }
   const podeResponder = !humano && !bloqueado && !velha;
-  if (IS_META_CLOUD && msgId) {
-    // Na API oficial, a mesma chamada marca a mensagem como lida e, somente
-    // quando o bot realmente respondera, mostra o indicador de digitacao.
-    await metaCloud.markRead(msgId, { typing: podeResponder });
-  }
 
   const text = getTextFromBaileysMessage(msg.message);
   if (!text) {
@@ -2526,55 +2308,7 @@ async function onConnectionUpdate(update) {
   }
 }
 
-async function startMetaCloud() {
-  if (startInFlight) return startInFlight;
-  startInFlight = (async () => {
-    lastStateAt = new Date().toISOString();
-    connectedNumber = metaCloud.configuredPhone || null;
-    connectedWid = metaCloud.phoneNumberId || null;
-    qrCodeBase64 = "";
-    qrRequested = false;
-    sock = null;
-    if (!metaCloud.configured) {
-      connected = false;
-      ready = false;
-      lastState = "meta_configuration_required";
-      lastError = `META_CLOUD_NOT_CONFIGURED:${metaCloud.missing.join(",")}`;
-      return;
-    }
-    lastState = "meta_checking";
-    const profile = await metaCloud.probe();
-    lastMetaProbeAt = new Date().toISOString();
-    if (!profile.ok) {
-      connected = false;
-      ready = false;
-      lastState = "meta_unavailable";
-      lastError = profile.error || "META_CLOUD_UNAVAILABLE";
-      return;
-    }
-    metaProfile = profile;
-    connected = true;
-    ready = true;
-    lastState = "meta_ready";
-    lastError = null;
-    connectedNumber = normalizeRealPhone(profile.displayPhoneNumber) || metaCloud.configuredPhone || connectedNumber;
-    if (LOG_LIFECYCLE) {
-      console.log("[META] Cloud API pronta:", {
-        phone: connectedNumber,
-        verifiedName: profile.verifiedName,
-        quality: profile.qualityRating,
-      });
-    }
-    const reconciliationTimer = setTimeout(() => void reconcileResolvedConversationsFromHistory(), 1500);
-    reconciliationTimer.unref?.();
-  })().finally(() => {
-    startInFlight = null;
-  });
-  return startInFlight;
-}
-
 async function startWhatsApp() {
-  if (IS_META_CLOUD) return startMetaCloud();
   if (startInFlight) return startInFlight;
 
   startInFlight = (async () => {
@@ -2781,41 +2515,10 @@ function resetMemoryState() {
   lastReplyPreview = null;
   lastReplyError = null;
   lastMediaDelivery = null;
-  lastWebhookAt = null;
-  lastWebhookStatus = null;
-  metaProfile = null;
-  lastMetaProbeAt = null;
   recentMessageIds.clear();
   decryptFailures.clear();
   knownPhones.clear();
 }
-
-// Endpoints públicos exigidos pela Meta. O POST só é aceito quando a assinatura
-// HMAC do corpo cru corresponde ao App Secret configurado.
-app.get("/webhooks/whatsapp", (req, res) => {
-  // Permite validar o callback antes do corte. Enquanto o provedor ainda for
-  // Baileys, eventos assinados sao confirmados, mas nao sao processados.
-  if (!metaCloud.verifyWebhookQuery(req.query)) {
-    res.sendStatus(403);
-    return;
-  }
-  res.status(200).send(String(req.query?.["hub.challenge"] || ""));
-});
-
-app.post("/webhooks/whatsapp", async (req, res) => {
-  if (!metaCloud.verifySignature(req.rawBody, req.headers["x-hub-signature-256"])) {
-    res.sendStatus(401);
-    return;
-  }
-  // A Meta precisa receber 200 rapidamente. O processamento continua de forma
-  // assíncrona e a deduplicação por wamid protege contra reentregas do webhook.
-  res.sendStatus(200);
-  if (!IS_META_CLOUD) return;
-  void handleMetaWebhookPayload(req.body).catch((error) => {
-    lastError = error?.message || String(error);
-    console.error("[META] Falha ao processar webhook:", lastError);
-  });
-});
 
 app.get("/", (req, res) => {
   res.json({
@@ -2824,7 +2527,6 @@ app.get("/", (req, res) => {
     build: BUILD,
     startedAt: STARTED_AT,
     uptimeSec: Math.round(process.uptime()),
-    provider: metaCloud.provider,
     connected,
     ready,
     lastState,
@@ -2835,8 +2537,6 @@ app.get("/", (req, res) => {
 app.get("/api/whatsapp/status", requireUserOrService, (req, res) => {
   res.json({
     build: BUILD,
-    provider: metaCloud.provider,
-    providerLabel: IS_META_CLOUD ? "WhatsApp Cloud API oficial" : "WhatsApp Web / Baileys",
     startedAt: STARTED_AT,
     uptimeSec: Math.round(process.uptime()),
     connected,
@@ -2857,20 +2557,6 @@ app.get("/api/whatsapp/status", requireUserOrService, (req, res) => {
     lastReplyPreview,
     lastReplyError,
     lastMediaDelivery,
-    lastWebhookAt,
-    lastWebhookStatus,
-    lastMetaProbeAt,
-    meta: IS_META_CLOUD ? {
-      configured: metaCloud.configured,
-      missing: metaCloud.missing,
-      phoneNumberId: metaCloud.phoneNumberId || null,
-      businessAccountId: metaCloud.businessAccountId || null,
-      webhookPath: "/webhooks/whatsapp",
-      verifiedName: metaProfile?.verifiedName || null,
-      qualityRating: metaProfile?.qualityRating || null,
-      verificationStatus: metaProfile?.verificationStatus || null,
-      throughput: metaProfile?.throughput || null,
-    } : null,
     handover: { modo: "manual", bloqueioPorContato: true },
     contactControls: {
       ready: contactModesLoaded && !contactModesLoadError,
@@ -2889,18 +2575,6 @@ app.get("/api/whatsapp/status", requireUserOrService, (req, res) => {
   });
 });
 
-app.get("/api/whatsapp/templates", requireUserOrService, async (_req, res) => {
-  if (!IS_META_CLOUD) {
-    res.json({ provider: "baileys", templates: [] });
-    return;
-  }
-  try {
-    res.json({ provider: "meta_cloud", templates: await metaCloud.listTemplates() });
-  } catch (error) {
-    res.status(503).json({ ok: false, error: error?.message || String(error) });
-  }
-});
-
 // Enviar mensagem pelo site (atendente). Assume a conversa (status humano).
 app.post("/api/whatsapp/send", requireService, async (req, res) => {
   try {
@@ -2910,7 +2584,7 @@ app.post("/api/whatsapp/send", requireService, async (req, res) => {
     if (!jid || !text) {
       return res.status(400).json({ ok: false, error: "jid e text sao obrigatorios" });
     }
-    if (!ready || (!IS_META_CLOUD && !sock)) {
+    if (!sock || !ready) {
       return res.status(409).json({ ok: false, error: "WhatsApp nao conectado" });
     }
     const sent = await sendRecordedText(jid, text, "agent", requestId);
@@ -2935,29 +2609,15 @@ app.post("/api/whatsapp/campaign-send", requireService, async (req, res) => {
   const rawPhone = stripQuotes((req.body && req.body.phone) || "").replace(/\D/g, "");
   const text = String((req.body && req.body.text) || "").trim();
   const media = req.body?.media;
-  const template = req.body?.template;
   if (!rawPhone || !text) return res.status(400).json({ ok: false, error: "phone e text sao obrigatorios" });
-  if (!ready || (!IS_META_CLOUD && !sock)) return res.status(409).json({ ok: false, error: "WhatsApp nao conectado" });
+  if (!sock || !ready) return res.status(409).json({ ok: false, error: "WhatsApp nao conectado" });
   const target = await resolveOutboundContact(rawPhone);
   if (target.controlsUnavailable) return res.status(503).json({ ok: false, error: "CONTACT_CONTROLS_UNAVAILABLE" });
   if (target.blocked) return res.status(409).json({ ok: false, error: "CONTACT_BLOCKED" });
   const jid = target.jid;
-  if (IS_META_CLOUD && !template) {
-    return res.status(400).json({ ok: false, error: "META_MARKETING_TEMPLATE_REQUIRED" });
-  }
-  const sent = IS_META_CLOUD
-    ? await safeSendTemplate(jid, template, media)
-    : media?.dataUrl ? await safeSendImage(jid, media, text) : await safeSendText(jid, text);
+  const sent = media?.dataUrl ? await safeSendImage(jid, media, text) : await safeSendText(jid, text);
   if (!sent.ok) return res.status(sent.error === "CONTACT_BLOCKED" ? 409 : 502).json(sent);
-  return res.json({
-    ok: true,
-    jid,
-    provider: metaCloud.provider,
-    messageId: sent.messageId || null,
-    templateName: sent.templateName || null,
-    category: sent.category || null,
-    mediaSent: Boolean(media?.dataUrl),
-  });
+  return res.json({ ok: true, jid, messageId: sent.messageId || null, mediaSent: Boolean(media?.dataUrl) });
 });
 
 // Mensagens operacionais do sistema principal (por exemplo, PIX confirmado).
@@ -2967,49 +2627,29 @@ app.post("/api/whatsapp/transactional-send", requireService, async (req, res) =>
   const text = String((req.body && req.body.text) || "").trim();
   const requestId = String((req.body && req.body.requestId) || "").trim().slice(0, 160);
   const contactName = normalizeContactName(req.body?.contactName);
-  const template = req.body?.template;
   if (!rawPhone || !text) return res.status(400).json({ ok: false, error: "phone e text sao obrigatorios" });
-  if (!ready || (!IS_META_CLOUD && !sock)) return res.status(409).json({ ok: false, error: "WhatsApp nao conectado" });
+  if (!sock || !ready) return res.status(409).json({ ok: false, error: "WhatsApp nao conectado" });
   const target = await resolveOutboundContact(rawPhone);
   if (target.controlsUnavailable) return res.status(503).json({ ok: false, error: "CONTACT_CONTROLS_UNAVAILABLE" });
   if (target.blocked) return res.status(409).json({ ok: false, error: "CONTACT_BLOCKED" });
   const jid = target.jid;
   rememberIdentity(target.aliases, rawPhone, contactName);
-  const sent = await sendRecordedText(
-    jid,
-    text,
-    "bot",
-    requestId,
-    target.aliases,
-    rawPhone,
-    template ? { template, media: req.body?.media } : {},
-  );
+  const sent = await sendRecordedText(jid, text, "bot", requestId, target.aliases, rawPhone);
   if (!sent.ok) return res.status(sent.error === "CONTACT_BLOCKED" ? 409 : 502).json(sent);
-  return res.json({
-    ok: true,
-    jid,
-    provider: metaCloud.provider,
-    messageId: sent.messageId || null,
-    templateName: sent.templateName || null,
-    category: sent.category || null,
-    duplicate: sent.duplicate === true,
-  });
+  return res.json({ ok: true, jid, messageId: sent.messageId || null, duplicate: sent.duplicate === true });
 });
 
 // Envio de teste nao altera o modo do contato.
 app.post("/api/whatsapp/test", requireService, async (req, res) => {
   const rawPhone = stripQuotes((req.body && req.body.phone) || "").replace(/\D/g, "");
   const text = String((req.body && req.body.text) || "").trim();
-  const template = req.body?.template;
   if (!rawPhone || !text) return res.status(400).json({ ok: false, error: "phone e text sao obrigatorios" });
-  if (!ready || (!IS_META_CLOUD && !sock)) return res.status(409).json({ ok: false, error: "WhatsApp nao conectado" });
+  if (!sock || !ready) return res.status(409).json({ ok: false, error: "WhatsApp nao conectado" });
   const target = await resolveOutboundContact(rawPhone);
   if (target.controlsUnavailable) return res.status(503).json({ ok: false, error: "CONTACT_CONTROLS_UNAVAILABLE" });
   if (target.blocked) return res.status(409).json({ ok: false, error: "CONTACT_BLOCKED" });
   const jid = target.jid;
-  const sent = IS_META_CLOUD && template
-    ? await safeSendTemplate(jid, template, req.body?.media)
-    : await safeSendText(jid, text);
+  const sent = await safeSendText(jid, text);
   if (!sent.ok) return res.status(sent.error === "CONTACT_BLOCKED" ? 409 : 502).json(sent);
   return res.json({ ok: true, jid });
 });
@@ -3107,15 +2747,6 @@ app.delete("/api/contacts/:jid/session", requireUserOrService, async (req, res) 
 });
 
 app.get("/api/whatsapp/qrcode", requireUserOrService, async (req, res) => {
-  if (IS_META_CLOUD) {
-    res.status(409).json({
-      ok: false,
-      provider: "meta_cloud",
-      error: "OFFICIAL_API_NO_QR_REQUIRED",
-      message: "A API oficial usa token e webhook; nao existe leitura de QR code.",
-    });
-    return;
-  }
   if (ready) {
     res.status(400).json({ message: "Ja conectado." });
     return;
@@ -3136,13 +2767,6 @@ app.get("/api/whatsapp/qrcode", requireUserOrService, async (req, res) => {
 // decrypt message with any known session" e o bot para de receber mensagens.
 // Body opcional: { jid: "5562...@s.whatsapp.net" } para resetar um contato so.
 app.post("/api/whatsapp/reset-sessions", requireUserOrService, async (req, res) => {
-  if (IS_META_CLOUD) {
-    return res.status(409).json({
-      ok: false,
-      provider: "meta_cloud",
-      error: "OFFICIAL_API_HAS_NO_SIGNAL_SESSIONS",
-    });
-  }
   try {
     const jid = stripQuotes((req.body && req.body.jid) || "");
     const user = jid ? signalUser(jid) : undefined;
@@ -3169,13 +2793,6 @@ app.post("/api/whatsapp/reset-sessions", requireUserOrService, async (req, res) 
 });
 
 app.post("/api/whatsapp/logout", requireUserOrService, async (req, res) => {
-  if (IS_META_CLOUD) {
-    return res.status(409).json({
-      ok: false,
-      provider: "meta_cloud",
-      error: "OFFICIAL_API_CREDENTIALS_MANAGED_BY_META",
-    });
-  }
   try {
     if (!sock) return res.status(500).json({ ok: false, error: "Socket not initialized" });
     await sock.logout();
@@ -3189,13 +2806,6 @@ app.post("/api/whatsapp/logout", requireUserOrService, async (req, res) => {
 });
 
 app.post("/api/whatsapp/reset", requireUserOrService, async (req, res) => {
-  if (IS_META_CLOUD) {
-    return res.status(409).json({
-      ok: false,
-      provider: "meta_cloud",
-      error: "OFFICIAL_API_CREDENTIALS_MANAGED_BY_META",
-    });
-  }
   try {
     if (sock) {
       try {
