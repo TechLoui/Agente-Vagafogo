@@ -68,7 +68,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-14.3-site-chat-prefill";
+const BUILD = "2026-10-14.4-conversational-site-chat";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -1789,7 +1789,7 @@ async function answerWithSiteRedirect(remoteJid) {
     "Por lá você pode tirar dúvidas, consultar disponibilidade e concluir sua reserva:",
     siteChatUrl,
     "",
-    "Toque no link para continuar. Seu número já estará identificado; no site, você informa apenas seu nome e a Jatobá assume o atendimento.",
+    "Toque no link para continuar. Seu número já estará preenchido, e a Jatobá pedirá somente os dados necessários ao longo da conversa.",
   ].join("\n");
   const sent = await sendRecordedText(remoteJid, text, "bot", requestId, [], phone);
   if (!sent.ok) {

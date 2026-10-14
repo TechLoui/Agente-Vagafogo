@@ -34,7 +34,7 @@ class ReservationFlowTests(unittest.TestCase):
         self.assertIsNone(main._site_booking_ui(state))
 
     def test_site_booking_fields_follow_server_stage(self):
-        state = main.SessionState()
+        state = main.SessionState(verified_phone="5562999999999")
         state.current_user_message = "Quero fazer uma reserva"
         state.reservation_draft = {"canalConclusao": "site_chat", "siteBookingStarted": True}
         self.assertEqual(main._site_booking_ui(state)["step"], "experiences")
@@ -44,7 +44,7 @@ class ReservationFlowTests(unittest.TestCase):
         self.assertEqual(main._site_booking_ui(state)["step"], "participants")
 
     def test_site_booking_only_requests_missing_contact_fields(self):
-        state = main.SessionState()
+        state = main.SessionState(verified_phone="5562999999999")
         state.current_user_message = "Pode seguir"
         state.reservation_draft = {
             "canalConclusao": "site_chat", "siteBookingStarted": True,
@@ -58,6 +58,28 @@ class ReservationFlowTests(unittest.TestCase):
         self.assertEqual(booking_ui["step"], "contact")
         self.assertEqual(booking_ui["fields"], ["CPF valido"])
         self.assertNotIn("cpf", booking_ui["draft"])
+
+    def test_site_asks_phone_only_after_booking_intent(self):
+        state = main.SessionState()
+        state.current_user_message = "Qual o valor da trilha?"
+        state.reservation_draft = {"canalConclusao": "site_chat"}
+        self.assertIsNone(main._site_booking_ui(state))
+        state.current_user_message = "Quero reservar"
+        state.reservation_draft["siteBookingStarted"] = True
+        self.assertEqual(main._site_booking_ui(state)["step"], "phone")
+
+    def test_site_contact_fields_are_one_at_a_time(self):
+        state = main.SessionState(verified_phone="5562999999999")
+        state.reservation_draft = {
+            "canalConclusao": "site_chat", "siteBookingStarted": True,
+            "tipoOferta": "pacote", "ofertaId": "brunch-1", "data": "2026-10-20",
+            "participantesPorTipo": {"adulto": 2}, "temPet": False,
+        }
+        state.availability_fingerprint = main._availability_fingerprint(state.reservation_draft)
+        state.availability_result = {"disponivel": True}
+        self.assertEqual(main._site_booking_ui(state)["fields"], ["nome"])
+        state.reservation_draft["nome"] = "Pessoa Teste"
+        self.assertEqual(main._site_booking_ui(state)["fields"], ["e-mail"])
 
     def test_cpf_must_pass_both_check_digits(self):
         self.assertTrue(main._is_valid_cpf("529.982.247-25"))

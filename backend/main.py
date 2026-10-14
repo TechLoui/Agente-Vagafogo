@@ -615,7 +615,14 @@ def _hydrate_reservation_draft(state: SessionState, session_id: str, mode: str) 
             identity,
         )
         remote = result.get("dados")
-        state.reservation_draft = dict(remote) if result.get("encontrado") and isinstance(remote, dict) else {}
+        if result.get("encontrado") and isinstance(remote, dict):
+            state.reservation_draft = dict(remote)
+        elif mode == "site" and state.reservation_draft:
+            # O visitante pode informar o telefone no meio da conversa. Nesse
+            # primeiro turno, o rascunho anonimo ainda so existe na memoria.
+            _persist_reservation_draft(state, session_id, mode)
+        else:
+            state.reservation_draft = {}
     except Exception as exc:
         # Uma indisponibilidade temporaria do CRM nao deve apagar o estado local
         # nem impedir que o agente continue respondendo.
@@ -1527,7 +1534,7 @@ def _reservation_flow_snapshot(draft: Dict[str, Any], state: Optional[SessionSta
         return {
             "etapa": "atender_duvida",
             "proximaAcao": "Responder somente a duvida ou interesse atual; nao iniciar checklist nem perguntar canal sem intencao clara de reservar.",
-            "ferramentasPermitidas": ["listar_experiencias", "enviar_fotos_galeria", "registrar_lead"],
+            "ferramentasPermitidas": ["listar_experiencias", "enviar_fotos_galeria"] + (["registrar_lead"] if state and state.verified_phone else []),
         }
     channel = draft.get("canalConclusao")
     if channel == "site":
@@ -1541,6 +1548,12 @@ def _reservation_flow_snapshot(draft: Dict[str, Any], state: Optional[SessionSta
             "etapa": "escolher_canal",
             "proximaAcao": "Perguntar uma unica vez se prefere concluir pelo WhatsApp ou pelo site.",
             "ferramentasPermitidas": ["listar_experiencias", "atualizar_checklist_reserva", "registrar_lead", "enviar_fotos_galeria"],
+        }
+    if channel == "site_chat" and state and not state.verified_phone:
+        return {
+            "etapa": "coletar_telefone",
+            "proximaAcao": "Pedir somente o WhatsApp com DDD para manter esta reserva e o atendimento organizados. Explicar brevemente que isso nao autoriza campanhas.",
+            "ferramentasPermitidas": [],
         }
     if draft.get("formaPagamento") == "PIX" and draft.get("reservaId") and draft.get("pagamentoId"):
         return {
@@ -1604,14 +1617,15 @@ def _reservation_flow_snapshot(draft: Dict[str, Any], state: Optional[SessionSta
     missing_personal = [label for label, present in personal_fields if not present]
     if missing_personal:
         invalid_fields = ["CPF"] if bool(draft.get("cpf")) and not _is_valid_cpf(draft.get("cpf")) else []
+        requested_fields = missing_personal[:1] if channel == "site_chat" else missing_personal
         return {
             "etapa": "corrigir_dados_cliente" if invalid_fields else "coletar_dados_cliente",
             "proximaAcao": (
                 "Informar brevemente que o CPF nao passou na validacao dos digitos verificadores e solicitar somente o CPF correto. Nao apresentar resumo, nao perguntar forma de pagamento e nao sugerir que ja existe uma cobranca."
                 if invalid_fields
-                else f"Coletar somente: {', '.join(missing_personal)}."
+                else f"Coletar somente: {', '.join(requested_fields)}."
             ),
-            "camposPendentes": missing_personal,
+            "camposPendentes": requested_fields,
             "camposInvalidos": invalid_fields,
             "ferramentasPermitidas": ["atualizar_checklist_reserva", "registrar_lead"],
         }
@@ -1641,6 +1655,7 @@ def _site_booking_ui(state: SessionState) -> Optional[Dict[str, Any]]:
         return None
     flow = _reservation_flow_snapshot(draft, state)
     step = {
+        "coletar_telefone": "phone",
         "escolher_experiencia": "experiences",
         "coletar_data": "date",
         "coletar_participantes": "participants",
@@ -1680,6 +1695,8 @@ def _tool_loop_fallback_reply(draft: Dict[str, Any], state: SessionState) -> str
     stage = str(flow.get("etapa") or "")
     if stage == "validar_disponibilidade":
         return "🌼 Não consegui concluir a nova consulta de disponibilidade agora. Posso tentar novamente ou encaminhar para nossa equipe continuar por aqui."
+    if stage == "coletar_telefone":
+        return "🌼 Para seguirmos com a reserva por aqui, qual é o seu WhatsApp com DDD? Usaremos o número para este atendimento; isso não autoriza campanhas."
     if stage in {"coletar_dados_cliente", "corrigir_dados_cliente"}:
         pending = flow.get("camposPendentes") if isinstance(flow.get("camposPendentes"), list) else []
         if pending:
@@ -2419,7 +2436,7 @@ def build_system_prompt(
         else "- Quando o cliente demonstrar que quer reservar, pergunte uma unica vez se prefere concluir com voce pelo WhatsApp ou pelo site oficial. Registre canalConclusao. 'Contigo', 'com voce', 'com a Jatoba', 'por aqui' e 'aqui' significam WhatsApp. Se escolher site, envie https://vagafogo.com.br/reservar e nao continue pedindo dados; se escolher WhatsApp, prossiga com o checklist. Nao repita a pergunta depois que a escolha estiver clara no checklist ou no historico.\n"
     )
     session_phone_rule = (
-        "- O telefone informado na abertura do chat ja esta disponivel; nao obrigue o cliente a repeti-lo.\n"
+        "- Se o WhatsApp ja estiver identificado, nao peca novamente. Caso contrario, atenda duvidas sem cadastro e solicite o numero com DDD somente quando o cliente iniciar uma reserva ou precisar de retorno humano.\n"
         if mode == "site"
         else "- O telefone do WhatsApp ja esta disponivel pela sessao; nao obrigue o cliente a repeti-lo.\n"
     )
@@ -2449,6 +2466,7 @@ def build_system_prompt(
         f"- Use quebras de linha por significado: titulo sozinho; topicos relacionados juntos, sem linha vazia entre eles; uma linha vazia ao mudar de assunto ou experiencia; chamada/pergunta final em paragrafo separado. Nunca crie um bloco visualmente denso nem espalhe cada frase com espacamento excessivo.\n"
         f"- Nao despeje todas as experiencias quando o interesse ja estiver claro. Mostre primeiro somente a opcao pedida e, se for relevante, o combo diretamente relacionado. Termine com uma unica pergunta objetiva.\n"
         f"- Responda primeiro ao que foi perguntado e solicite somente o proximo conjunto curto de dados pendentes. Textos mais detalhados ficam reservados para cotacao, recapitulacao antes do pagamento e orientacoes indispensaveis.\n"
+        f"- No chat do site, cada campo interativo corresponde a uma unica pergunta sua. Peca apenas o campo indicado na proximaAcao (WhatsApp, nome completo, e-mail ou CPF), nunca dois dados pessoais na mesma resposta. Se o cliente ja informou um dado espontaneamente, registre-o e avance sem repetir a pergunta.\n"
         f"- Uma pergunta, duvida, contestacao, sugestao ou correcao do cliente sempre vem antes do checklist. Responda diretamente e so depois, se fizer sentido, retome um unico dado pendente. Nunca substitua a resposta pela pergunta de canal de conclusao.\n"
         f"- Se o telefone verificado estiver indisponivel, responda duvidas normalmente, mas nao registre lead, nao gere link de checkout e nao crie PIX. Nunca use identificador LID como telefone.\n"
         f"- CPF so conta como coletado quando tiver 11 digitos e passar pelos dois digitos verificadores. Se for invalido, solicite somente a correcao; nao apresente o resumo, nao pergunte a forma de pagamento, nao chame ferramenta de pagamento e nunca diga que ja existe cobranca em andamento por causa desse erro.\n"
@@ -2481,7 +2499,7 @@ def build_system_prompt(
         f"- Quando o historico trouxer 'Pagamento confirmado' e o codigo da reserva, use atualizar_preferencias_pos_reserva para gravar as respostas posteriores. Primeiro conclua a preferencia de mesa; depois pergunte marketing uma unica vez. Nunca volte a cotacao, resumo ou pagamento.\n"
         f"- Se o cliente disser que aceita uma mesa grande, redonda ou compartilhada com outros visitantes, isso NAO e juntar mesa com outra reserva: registre juntarMesa=false. JuntarMesa=true exige uma outra reserva especifica e o nome do titular; se nao houver esse nome, explique a diferenca em uma frase curta.\n"
         f"{session_phone_rule}"
-        f"- Assim que houver o primeiro sinal comercial, chame registrar_lead. O mesmo lead fica visivel no CRM e deve ser atualizado com os novos dados ao longo de todo o atendimento.\n"
+        f"- Assim que houver o primeiro sinal comercial e um telefone real disponivel, chame registrar_lead. Sem telefone, atenda a duvida normalmente; no chat do site peca o WhatsApp apenas ao iniciar uma reserva. O mesmo lead fica visivel no CRM e deve ser atualizado com os novos dados ao longo do atendimento.\n"
         f"- Antes de cada resposta final em que houver novos dados comerciais, atualize esse mesmo lead considerando todo o atendimento. Ele e unico por telefone; nunca tente criar varios leads durante a conversa.\n"
         f"- Quando uma duvida estiver resolvida e o cliente responder apenas com agradecimento, confirmacao curta ou despedida, encerre imediatamente como atendimento_concluido/duvida_resolvida. Nao aguarde duas horas nesse caso.\n"
         f"- Se o cliente disser que vai decidir, pensar, alinhar com outras pessoas, retornar depois ou chamar se resolver ir, responda brevemente e sem nova pergunta. Encerre o ciclo atual sem reserva e nao solicite retomada automatica; preserve o contexto para quando ele voltar por iniciativa propria.\n"
@@ -2538,7 +2556,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-14.2-site-chat",
+        "build": "2026-10-14.4-conversational-site-chat",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
