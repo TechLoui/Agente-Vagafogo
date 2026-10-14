@@ -5,6 +5,27 @@ import main
 
 
 class ReservationFlowTests(unittest.TestCase):
+    def test_customer_reservation_lookup_does_not_claim_pending_is_confirmed(self):
+        reply = main._customer_reservation_lookup_reply({
+            "encontrada": True, "situacao": "aguardando_pagamento",
+            "atividade": "Brunch Gastronômico", "data": "2026-10-20",
+            "horario": "11:00", "participantes": 2, "codigo": "reserva-123",
+        }, "site")
+        self.assertIn("ainda não está confirmada", reply)
+        self.assertIn("20/10/2026", reply)
+        self.assertNotIn("CPF", reply)
+
+    def test_customer_reservation_lookup_hides_unmatched_data(self):
+        reply = main._customer_reservation_lookup_reply({"encontrada": False, "motivo": "nao_localizada"}, "site")
+        self.assertIn("Não localizei", reply)
+        self.assertNotIn("confirmada", reply)
+
+    def test_existing_reservation_lookup_does_not_start_a_new_lead(self):
+        message = "Quero consultar uma reserva que já fiz"
+        self.assertTrue(main._message_requests_existing_reservation_lookup(message))
+        self.assertFalse(main._message_has_commercial_lead_signal(message))
+        self.assertFalse(main._message_has_booking_intent(message))
+
     def test_site_questions_do_not_open_booking_fields(self):
         state = main.SessionState()
         state.current_user_message = "Qual o valor da trilha?"

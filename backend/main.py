@@ -271,6 +271,22 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "consultar_reserva_cliente",
+            "description": "Consulta o status e os detalhes basicos de uma reserva existente pelo codigo. No WhatsApp o numero verificado deve coincidir com o da reserva; no chat do site exige tambem CPF do titular. Nao use para cotacoes ou reservas em andamento.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "codigo": {"type": "string", "description": "Codigo da reserva recebido pelo cliente"},
+                    "cpf": {"type": "string", "description": "CPF do titular, obrigatorio somente no chat do site"},
+                },
+                "required": ["codigo"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "consultar_disponibilidade",
             "description": "Valida data, horario, vagas e calcula o valor antes de oferecer pagamento.",
             "parameters": {
@@ -622,6 +638,40 @@ def _clear_reservation_draft(state: SessionState, session_id: str, mode: str) ->
     )
 
 
+def _customer_reservation_lookup_reply(result: Dict[str, Any], mode: str) -> str:
+    if result.get("motivo") == "cpf_necessario" and mode == "site":
+        return "Para consultar sua reserva por aqui, me informe o CPF do titular, por favor."
+    if result.get("motivo") == "codigo_invalido":
+        return "Pode me enviar o código completo da reserva? Ele está na confirmação que você recebeu. 🌿"
+    if not result.get("encontrada"):
+        return (
+            "Não localizei uma reserva com esses dados. Confira o código e, se preferir, "
+            "consulte pelo CPF em https://vagafogo.com.br/minha-reserva. 🌿"
+        )
+    labels = {
+        "confirmada": "confirmada",
+        "aguardando_pagamento": "aguardando pagamento — ainda não está confirmada",
+        "cancelada": "cancelada",
+        "nao_confirmada": "ainda não confirmada",
+    }
+    status = labels.get(str(result.get("situacao") or ""), "em análise")
+    date = str(result.get("data") or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+        year, month, day = date.split("-")
+        date = f"{day}/{month}/{year}"
+    lines = [f"🌿 Sua reserva está {status}."]
+    if result.get("atividade"):
+        lines.append(f"• Experiência: {result['atividade']}")
+    if date:
+        lines.append(f"• Data: {date}")
+    if result.get("horario"):
+        lines.append(f"• Horário: {result['horario']}")
+    if result.get("participantes") is not None:
+        lines.append(f"• Participantes: {result['participantes']}")
+    lines.append(f"• Código: {result.get('codigo') or 'não informado'}")
+    return "\n".join(lines)
+
+
 def _has_commercial_lead_signal(arguments: Dict[str, Any]) -> bool:
     """Do not turn greetings or unrelated operational messages into leads."""
     if arguments.get("pacoteIds") or arguments.get("atividades"):
@@ -650,7 +700,7 @@ def _has_commercial_lead_signal(arguments: Dict[str, Any]) -> bool:
 
 def _message_has_commercial_lead_signal(message: str) -> bool:
     """Bootstrap only clear reservation/experience interests, without storing text."""
-    if _message_is_noncommercial_operational_contact(message):
+    if _message_is_noncommercial_operational_contact(message) or _message_requests_existing_reservation_lookup(message):
         return False
     normalized = unicodedata.normalize("NFD", str(message or "").lower())
     normalized = "".join(char for char in normalized if unicodedata.category(char) != "Mn")
@@ -677,6 +727,14 @@ def _normalized_customer_message(message: str) -> str:
     normalized = unicodedata.normalize("NFD", str(message or "").lower())
     normalized = "".join(char for char in normalized if unicodedata.category(char) != "Mn")
     return re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+
+
+def _message_requests_existing_reservation_lookup(message: str) -> bool:
+    normalized = _normalized_customer_message(message)
+    return "reserva" in normalized and bool(re.search(
+        r"\b(consultar|acompanhar|localizar|verificar|ver o status|qual o status|minha reserva|reserva que ja fiz)\b",
+        normalized,
+    )) and "disponibilidade" not in normalized
 
 
 def _message_requests_location(message: str) -> bool:
@@ -1814,6 +1872,21 @@ def _execute_agent_tool(
         )
     if name == "listar_experiencias":
         return _vagafogo_request("GET", "/internal/agente/ferramentas/pacotes")
+    if name == "consultar_reserva_cliente":
+        if mode == "test":
+            return {"encontrada": False, "motivo": "consulta_indisponivel_em_teste"}
+        result = _vagafogo_request(
+            "POST",
+            "/internal/agente/ferramentas/consultar-reserva",
+            {
+                "codigo": str(arguments.get("codigo") or "").strip(),
+                "cpf": str(arguments.get("cpf") or "").strip() if mode == "site" else "",
+                "telefone": _session_phone(state, session_id),
+                "canal": mode,
+            },
+        )
+        state.forced_reply = _customer_reservation_lookup_reply(result, mode)
+        return result
     if name == "enviar_fotos_galeria":
         category = str(arguments.get("categoria") or "").strip()
         amount = max(1, min(3, int(arguments.get("quantidade") or 3)))
@@ -2386,7 +2459,8 @@ def build_system_prompt(
         f"- Se uma pergunta ja foi respondida, nao repita a explicacao completa. Reconheca brevemente e acrescente apenas informacao nova. Nunca produza duas respostas para a mesma solicitacao.\n"
         f"- O cliente pode enviar dados em qualquer ordem. Atualize o checklist temporario a cada novo dado, preserve o que ja foi coletado e pergunte somente o que falta.\n"
         f"- O historico temporario pode ser restaurado depois de um reinicio e complementa o checklist estruturado. Antes de perguntar algo, considere ambos e nunca peca novamente experiencia, data, horario, participantes, nome, e-mail, CPF, pet ou consentimento que ja estejam claros.\n"
-        f"- Cotacao, disponibilidade confirmada ou dados em coleta ainda fazem parte da nova reserva atual; so trate como reserva existente depois que o sistema confirmar o pagamento e fornecer a reserva. Expressoes como 'essa de agora' retomam o fluxo atual.\n"
+        f"- Cotacao, disponibilidade confirmada ou dados em coleta ainda fazem parte da nova reserva atual; nao os trate como reserva ja realizada. Expressoes como 'essa de agora' retomam o fluxo atual.\n"
+        f"- Se o cliente pedir para consultar uma reserva ja realizada, priorize essa pergunta sem reiniciar nem continuar o checklist e sem criar um novo lead comercial. Peca somente o codigo da reserva; no chat do site, peca tambem o CPF do titular. No WhatsApp, nao peca CPF: o sistema confere o numero verificado. Com os dados necessarios, use consultar_reserva_cliente e informe apenas o status, data, horario, experiencia e participantes retornados. Nunca invente confirmacao, exponha CPF nem mostre dados de reserva nao localizada. Se o cliente nao tiver o codigo, ofereca https://vagafogo.com.br/minha-reserva para consulta pelo CPF. Alteracao e cancelamento ainda exigem atendimento humano.\n"
         f"{completion_rule}"
         f"- Brunch Gastronômico e qualquer combo ou pacote que inclua brunch exigem obrigatoriamente reserva e pagamento antecipados pelo fluxo com voce ou pelo site oficial. Nunca diga que podem ser comprados, marcados ou pagos no balcao e nunca oriente o cliente a chegar para verificar vaga na hora.\n"
         f"- Somente a Trilha individual pode ser adquirida e paga diretamente no balcao, dentro do horario de funcionamento e sujeita a disponibilidade do momento. Compra no balcao nao e reserva e nao garante vaga antecipadamente; para garantir a vaga, inclusive na Trilha, e necessario reservar e pagar antes pelo fluxo com voce ou pelo site oficial. Se o interesse estiver ambiguo, identifique primeiro se e apenas Trilha ou se inclui brunch antes de orientar sobre pagamento no local.\n"

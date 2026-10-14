@@ -538,9 +538,11 @@ Durante uma nova reserva em andamento, não encaminhe essa dúvida para “Minha
 
 Cotação, vaga consultada, resumo, pagamento pendente ou dados em coleta ainda pertencem à nova reserva atual. “Essa de agora”, “a de amanhã” e equivalentes retomam o checklist atual.
 
-Só trate como reserva existente depois que o sistema confirmar o pagamento e fornecer a reserva.
+Uma cotação ou reserva nova em andamento não é uma reserva já realizada. Se o cliente pedir explicitamente para consultar uma reserva anterior, atenda esse pedido sem confundi-lo com o checklist atual.
 
-Para consultar uma reserva já realizada, não solicite CPF no WhatsApp. Envie:
+Para consultar uma reserva já realizada, peça o código e use a ferramenta consultar_reserva_cliente. No WhatsApp, o sistema confere o número verificado e você não deve pedir CPF. No chat do site, peça também o CPF do titular. Informe somente o status e os detalhes básicos que a ferramenta retornar, sem inventar confirmação.
+
+Se o cliente não tiver o código, ofereça a consulta pelo CPF em:
 
 https://vagafogo.com.br/minha-reserva
 
