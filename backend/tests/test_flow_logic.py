@@ -5,6 +5,39 @@ import main
 
 
 class ReservationFlowTests(unittest.TestCase):
+    def test_site_questions_do_not_open_booking_fields(self):
+        state = main.SessionState()
+        state.current_user_message = "Qual o valor da trilha?"
+        state.reservation_draft = {"canalConclusao": "site_chat"}
+        self.assertEqual(main._reservation_flow_snapshot(state.reservation_draft, state)["etapa"], "atender_duvida")
+        self.assertIsNone(main._site_booking_ui(state))
+
+    def test_site_booking_fields_follow_server_stage(self):
+        state = main.SessionState()
+        state.current_user_message = "Quero fazer uma reserva"
+        state.reservation_draft = {"canalConclusao": "site_chat", "siteBookingStarted": True}
+        self.assertEqual(main._site_booking_ui(state)["step"], "experiences")
+        state.reservation_draft.update({"tipoOferta": "pacote", "ofertaId": "brunch-1"})
+        self.assertEqual(main._site_booking_ui(state)["step"], "date")
+        state.reservation_draft["data"] = "2026-10-20"
+        self.assertEqual(main._site_booking_ui(state)["step"], "participants")
+
+    def test_site_booking_only_requests_missing_contact_fields(self):
+        state = main.SessionState()
+        state.current_user_message = "Pode seguir"
+        state.reservation_draft = {
+            "canalConclusao": "site_chat", "siteBookingStarted": True,
+            "tipoOferta": "pacote", "ofertaId": "brunch-1", "data": "2026-10-20",
+            "participantesPorTipo": {"adulto": 2}, "nome": "Pessoa Teste",
+            "email": "pessoa@example.com", "temPet": False,
+        }
+        state.availability_fingerprint = main._availability_fingerprint(state.reservation_draft)
+        state.availability_result = {"disponivel": True}
+        booking_ui = main._site_booking_ui(state)
+        self.assertEqual(booking_ui["step"], "contact")
+        self.assertEqual(booking_ui["fields"], ["CPF valido"])
+        self.assertNotIn("cpf", booking_ui["draft"])
+
     def test_cpf_must_pass_both_check_digits(self):
         self.assertTrue(main._is_valid_cpf("529.982.247-25"))
         self.assertFalse(main._is_valid_cpf("970.560.661-15"))

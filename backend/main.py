@@ -1406,8 +1406,10 @@ def _reservation_flow_snapshot(draft: Dict[str, Any], state: Optional[SessionSta
             "proximaAcao": "Responder somente ao assunto atual. Nao repetir perguntas de mesa ou marketing.",
             "ferramentasPermitidas": [],
         }
-    booking_keys = ("canalConclusao", "tipoOferta", "ofertaId", "data", "participantesPorTipo")
-    booking_started = any(draft.get(key) not in (None, "", [], {}) for key in booking_keys)
+    booking_keys = ("siteBookingStarted", "tipoOferta", "ofertaId", "data", "participantesPorTipo")
+    booking_started = draft.get("canalConclusao") in {"whatsapp", "site"} or any(
+        draft.get(key) not in (None, "", [], {}) for key in booking_keys
+    )
     if not booking_started and not _message_requires_completion_choice(state.current_user_message if state else "", draft):
         return {
             "etapa": "atender_duvida",
@@ -1516,6 +1518,39 @@ def _reservation_flow_snapshot(draft: Dict[str, Any], state: Optional[SessionSta
         "etapa": "gerar_pagamento",
         "proximaAcao": "Gerar somente a forma de pagamento escolhida, sem repetir a cotacao.",
         "ferramentasPermitidas": ["criar_pix" if draft.get("formaPagamento") == "PIX" else "gerar_link_cartao", "registrar_lead"],
+    }
+
+
+def _site_booking_ui(state: SessionState) -> Optional[Dict[str, Any]]:
+    """Expose only the next client input, never a parallel booking wizard."""
+    draft = state.reservation_draft
+    if state.handoff_request or _is_customer_deferring_decision(state.current_user_message):
+        return None
+    flow = _reservation_flow_snapshot(draft, state)
+    step = {
+        "escolher_experiencia": "experiences",
+        "coletar_data": "date",
+        "coletar_participantes": "participants",
+        "validar_disponibilidade": "availability",
+        "resolver_disponibilidade": "availability",
+        "coletar_dados_cliente": "contact",
+        "corrigir_dados_cliente": "contact",
+        "confirmar_resumo": "summary",
+        "escolher_pagamento": "payment",
+    }.get(flow.get("etapa"))
+    if not step:
+        return None
+    return {
+        "step": step,
+        "fields": flow.get("camposPendentes") or [],
+        "draft": {
+            "tipoOferta": draft.get("tipoOferta") or "",
+            "ofertaId": draft.get("ofertaId") or "",
+            "data": draft.get("data") or "",
+            "horario": draft.get("horario") or "",
+            "horariosPorPacote": draft.get("horariosPorPacote") or {},
+            "participantesPorTipo": draft.get("participantesPorTipo") or {},
+        },
     }
 
 
@@ -2351,6 +2386,7 @@ class AskResponse(BaseModel):
     media: Optional[Dict[str, Any]] = None
     mensagens_adicionais: List[str] = Field(default_factory=list)
     handoff: Optional[Dict[str, Any]] = None
+    booking_ui: Optional[Dict[str, Any]] = None
 
 
 class PromptRequest(BaseModel):
@@ -2606,10 +2642,17 @@ def ask(req: AskRequest) -> AskResponse:
         # que o agente solicite novamente dados ja coletados.
         _hydrate_reservation_draft(state, session_id, req.mode)
 
-        # No site, o cliente ja esta dentro do canal assistido. Nao existe uma
-        # escolha adicional entre WhatsApp e site e o checklist pode avancar.
-        if req.mode == "site" and state.reservation_draft.get("canalConclusao") != "site_chat":
-            state.reservation_draft["canalConclusao"] = "site_chat"
+        # O site ja define o canal de conclusao, mas uma duvida comum nao deve
+        # abrir o checklist nem mostrar campos de reserva sem intencao comercial.
+        if req.mode == "site" and _message_has_booking_intent(req.pergunta):
+            state.reservation_draft["siteBookingStarted"] = True
+        if req.mode == "site" and (
+            state.reservation_draft.get("siteBookingStarted")
+            or state.reservation_draft.get("tipoOferta")
+            or state.reservation_draft.get("ofertaId")
+        ):
+            if state.reservation_draft.get("canalConclusao") != "site_chat":
+                state.reservation_draft["canalConclusao"] = "site_chat"
             _persist_reservation_draft(state, session_id, req.mode)
 
         # A confirmacao transacional e enviada pelo gateway e permanece no
@@ -2905,6 +2948,7 @@ def ask(req: AskRequest) -> AskResponse:
         media=state.outbound_media,
         mensagens_adicionais=state.followup_messages,
         handoff=state.handoff_request,
+        booking_ui=_site_booking_ui(state) if req.mode == "site" else None,
     )
 
 
