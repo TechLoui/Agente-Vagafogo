@@ -1402,6 +1402,35 @@ def _merge_draft(current: Dict[str, Any], update: Dict[str, Any]) -> Dict[str, A
     return merged
 
 
+def _site_time_selection_update(draft: Dict[str, Any], selection: Any) -> Dict[str, Any]:
+    """Accept the time selected in the site form only for the current offer/date.
+
+    This is a preference, not a claim that a place is available: the normal
+    availability tool still validates the selected time before payment.
+    """
+    if not isinstance(selection, dict) or selection.get("step") != "time":
+        return {}
+    if not all(
+        draft.get(key) and selection.get(key) == draft.get(key)
+        for key in ("tipoOferta", "ofertaId", "data")
+    ):
+        return {}
+    selected = selection.get("horariosPorPacote")
+    if not isinstance(selected, dict) or not 1 <= len(selected) <= 4:
+        return {}
+    if any(
+        not isinstance(package_id, str)
+        or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", package_id)
+        or not isinstance(hour, str)
+        or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", hour)
+        for package_id, hour in selected.items()
+    ):
+        return {}
+    if draft.get("tipoOferta") == "pacote" and set(selected) != {draft.get("ofertaId")}:
+        return {}
+    return {"horario": next(iter(selected.values())), "horariosPorPacote": selected}
+
+
 def _payment_identity(arguments: Dict[str, Any], session_id: str, phone: str = "") -> tuple[str, str]:
     """Create a stable identity for one confirmed booking attempt.
 
@@ -2523,6 +2552,7 @@ class AskRequest(BaseModel):
     telefone: Optional[str] = Field(None, max_length=40)
     nome_contato: Optional[str] = Field(None, max_length=120)
     historico: List[HistoryMessage] = Field(default_factory=list, max_length=80)
+    resposta_interativa: Optional[Dict[str, Any]] = None
     mode: str = Field("test", pattern="^(test|whatsapp|site)$")
     internal_test: bool = False
 
@@ -2801,6 +2831,19 @@ def ask(req: AskRequest) -> AskResponse:
             if state.reservation_draft.get("canalConclusao") != "site_chat":
                 state.reservation_draft["canalConclusao"] = "site_chat"
             _persist_reservation_draft(state, session_id, req.mode)
+
+        if req.mode == "site":
+            time_update = _site_time_selection_update(state.reservation_draft, req.resposta_interativa)
+            if time_update:
+                previous_fingerprint = _availability_fingerprint(state.reservation_draft)
+                previous_summary_fingerprint = _summary_fingerprint(state.reservation_draft)
+                state.reservation_draft = _merge_draft(state.reservation_draft, time_update)
+                if _availability_fingerprint(state.reservation_draft) != previous_fingerprint:
+                    state.availability_fingerprint = ""
+                    state.availability_result = {}
+                if _summary_fingerprint(state.reservation_draft) != previous_summary_fingerprint:
+                    state.reservation_draft["confirmouResumo"] = False
+                _persist_reservation_draft(state, session_id, req.mode)
 
         # A confirmacao transacional e enviada pelo gateway e permanece no
         # historico temporario. Ela abre exclusivamente a coleta opcional

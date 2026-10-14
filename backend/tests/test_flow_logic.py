@@ -43,6 +43,39 @@ class ReservationFlowTests(unittest.TestCase):
         state.reservation_draft["data"] = "2026-10-20"
         self.assertEqual(main._site_booking_ui(state)["step"], "participants")
 
+    def test_site_time_survives_participants_and_availability_stage(self):
+        state = main.SessionState(verified_phone="5562999999999")
+        state.current_user_message = "Prefiro o brunch às 11h"
+        state.reservation_draft = {
+            "canalConclusao": "site_chat", "siteBookingStarted": True,
+            "tipoOferta": "combo", "ofertaId": "combo-1", "data": "2026-10-20",
+        }
+        selection = {
+            "step": "time", "tipoOferta": "combo", "ofertaId": "combo-1",
+            "data": "2026-10-20", "horariosPorPacote": {"brunch-1": "11:00"},
+        }
+        state.reservation_draft = main._merge_draft(
+            state.reservation_draft,
+            main._site_time_selection_update(state.reservation_draft, selection),
+        )
+        self.assertEqual(main._site_booking_ui(state)["step"], "participants")
+        self.assertEqual(main._site_booking_ui(state)["draft"]["horariosPorPacote"], {"brunch-1": "11:00"})
+
+        state.reservation_draft["participantesPorTipo"] = {"adulto": 1}
+        self.assertEqual(main._site_booking_ui(state)["step"], "availability")
+        self.assertEqual(main._site_booking_ui(state)["draft"]["horario"], "11:00")
+
+    def test_site_time_rejects_stale_or_invalid_selection(self):
+        draft = {"tipoOferta": "pacote", "ofertaId": "brunch-1", "data": "2026-10-20"}
+        selection = {
+            "step": "time", "tipoOferta": "pacote", "ofertaId": "brunch-1",
+            "data": "2026-10-20", "horariosPorPacote": {"brunch-1": "11:00"},
+        }
+        self.assertEqual(main._site_time_selection_update(draft, selection)["horario"], "11:00")
+        self.assertEqual(main._site_time_selection_update(draft, {**selection, "data": "2026-10-21"}), {})
+        self.assertEqual(main._site_time_selection_update(draft, {**selection, "horariosPorPacote": {"trilha-1": "11:00"}}), {})
+        self.assertEqual(main._site_time_selection_update(draft, {**selection, "horariosPorPacote": {"brunch-1": "25:00"}}), {})
+
     def test_site_booking_only_requests_missing_contact_fields(self):
         state = main.SessionState(verified_phone="5562999999999")
         state.current_user_message = "Pode seguir"
