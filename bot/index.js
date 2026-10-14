@@ -75,7 +75,7 @@ const PORT = envNumber("PORT", 8080);
 const BACKEND_URL = stripQuotes(process.env.BACKEND_URL || "");
 const MAIN_BACKEND_URL = stripQuotes(process.env.MAIN_BACKEND_URL || "").replace(/\/+$/, "");
 const WEB_CHAT_REDIRECT_ENABLED = envFlag("WEB_CHAT_REDIRECT_ENABLED", true);
-const WEB_CHAT_URL = stripQuotes(process.env.WEB_CHAT_URL || "https://vagafogo.com.br/?atendimento=1");
+const WEB_CHAT_URL = stripQuotes(process.env.WEB_CHAT_URL || "https://vagafogo.com.br/?atendimento=1&origem=whatsapp");
 // Deve ficar ACIMA do pior caso do backend: DEEPSEEK_TIMEOUT_S (default 30s)
 // vezes ate 3 tentativas (retry em erro de conexao/resposta cortada por
 // tokens) = ate ~90s. Sem essa folga o bot desiste e manda "erro" antes do
@@ -1786,7 +1786,7 @@ async function answerWithSiteRedirect(remoteJid) {
     "Por lá você pode tirar dúvidas, consultar disponibilidade e concluir sua reserva:",
     WEB_CHAT_URL,
     "",
-    "Toque no link para continuar. Se já iniciou o atendimento no site, é só retomar por lá.",
+    "Toque no link para continuar. O chat abrirá automaticamente com a mensagem de boas-vindas; se já iniciou o atendimento, é só retomar por lá.",
   ].join("\n");
   const sent = await sendRecordedText(remoteJid, text, "bot", requestId, [], phone);
   if (!sent.ok) {
