@@ -147,6 +147,7 @@ const INACTIVITY_MESSAGES = {
   2: "Oi! 🌿 Passando só para saber se você ainda gostaria de continuar. Quando puder, é só me responder — as informações que você já enviou continuam salvas, e retomamos de onde paramos.",
   3: "O atendimento foi suspenso internamente por inatividade.",
 };
+const BOT_REPLY_FAILURE_TEXT = "Desculpe, tive uma dificuldade para responder agora. Sua conversa continua por aqui, e a equipe poderá acompanhar o atendimento. 🌿";
 
 const LEGACY_INACTIVITY_REMINDERS = new Set([
   "Oi! So passando para saber se voce gostaria de continuar. Posso seguir de onde paramos e ajudar com sua duvida ou reserva. 🌿",
@@ -1581,7 +1582,7 @@ async function answerWithBackend(remoteJid, currentMessages) {
   if (await getContactMode(remoteJid) !== "bot") return;
   if (!BACKEND_URL) {
     lastError = "BACKEND_URL is not configured";
-    await notifyReplyFailure(remoteJid, "BACKEND_URL nao configurado", "Desculpe, o servidor está sem configuração no momento.");
+    await notifyReplyFailure(remoteJid, "BACKEND_URL nao configurado", BOT_REPLY_FAILURE_TEXT);
     return;
   }
 
@@ -1622,7 +1623,7 @@ async function answerWithBackend(remoteJid, currentMessages) {
 
     let reply = String(response?.data?.resposta || "").trim();
     if (!reply) {
-      await notifyReplyFailure(remoteJid, "resposta vazia do backend", "Desculpe, não consegui gerar uma resposta agora.");
+      await notifyReplyFailure(remoteJid, "resposta vazia do backend", BOT_REPLY_FAILURE_TEXT);
       return;
     }
 
@@ -1772,7 +1773,7 @@ async function answerWithBackend(remoteJid, currentMessages) {
       err?.response?.data ||
       err?.message ||
       String(err);
-    await notifyReplyFailure(remoteJid, String(lastError).slice(0, 200), "Desculpe, ocorreu um erro ao buscar a resposta.");
+    await notifyReplyFailure(remoteJid, String(lastError).slice(0, 200), BOT_REPLY_FAILURE_TEXT);
   }
 }
 

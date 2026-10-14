@@ -496,6 +496,30 @@ class ReservationFlowTests(unittest.TestCase):
             "Qual opcao voce prefere?",
         )
 
+    def test_customer_reply_restores_common_accents_without_changing_links_or_payment_codes(self):
+        pix = "000201" + "VOCE" * 12
+        raw = (
+            "Bom dia! Voce ja pode escolher a opcao de cartao ou PIX. "
+            "Nao se preocupe: as informacoes estao disponiveis.\n"
+            "https://exemplo.com/voce-nao\n"
+            "voce.nao@example.com\n"
+            f"{pix}"
+        )
+        self.assertEqual(
+            main._polish_customer_portuguese(raw),
+            "Bom dia! Você já pode escolher a opção de cartão ou PIX. "
+            "Não se preocupe: as informações estão disponíveis.\n"
+            "https://exemplo.com/voce-nao\n"
+            "voce.nao@example.com\n"
+            f"{pix}",
+        )
+
+    def test_customer_reply_keeps_accents_and_proper_names(self):
+        self.assertEqual(
+            main._polish_customer_portuguese("Olá, Joao! A Trilha Ecológica está disponível amanhã."),
+            "Olá, Joao! A Trilha Ecológica está disponível amanhã.",
+        )
+
     def test_tool_signature_is_stable_for_argument_order(self):
         self.assertEqual(
             main._tool_call_signature("consultar", {"data": "2026-10-05", "pessoas": 2}),
