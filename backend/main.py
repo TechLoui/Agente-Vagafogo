@@ -282,11 +282,11 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
                     "horario": {"type": "string", "description": "Horario principal HH:MM"},
                     "horariosPorPacote": {"type": "object", "description": "No combo, mapa pacoteId para horario. Pacotes em faixa nao precisam de horario.", "additionalProperties": {"type": "string"}},
                     "participantesPorTipo": {"type": "object", "description": "Mapa tipoClienteId para quantidade, usando exatamente os IDs retornados pelo catalogo.", "additionalProperties": {"type": "integer", "minimum": 0}},
-                    "idadesPorTipo": {"type": "object", "description": "Mapa tipoClienteId para idades individuais quando perguntarIdade=true.", "additionalProperties": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 120}}},
+                    "idadesPorTipo": {"type": "object", "description": "Opcional: idades individuais somente quando o cliente as informar; nao solicite uma idade por crianca.", "additionalProperties": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 120}}},
                     "confirmouCarteirinhaBariatrica": {"type": "boolean"},
                     "perguntasPersonalizadas": {"type": "array", "items": {"type": "object"}},
                 },
-                "required": ["tipoOferta", "ofertaId", "data", "horariosPorPacote", "participantesPorTipo", "idadesPorTipo", "confirmouCarteirinhaBariatrica"],
+                "required": ["tipoOferta", "ofertaId", "data", "horariosPorPacote", "participantesPorTipo", "confirmouCarteirinhaBariatrica"],
                 "additionalProperties": False,
             },
         },
@@ -316,7 +316,7 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
                     "whatsappMarketingOptIn": {"type": "boolean"},
                     "perguntasPersonalizadas": {"type": "array", "items": {"type": "object"}},
                 },
-                "required": ["tipoOferta", "ofertaId", "data", "horariosPorPacote", "participantesPorTipo", "idadesPorTipo", "confirmouCarteirinhaBariatrica", "nome", "email", "cpf", "temPet"],
+                "required": ["tipoOferta", "ofertaId", "data", "horariosPorPacote", "participantesPorTipo", "confirmouCarteirinhaBariatrica", "nome", "email", "cpf", "temPet"],
                 "additionalProperties": False,
             },
         },
@@ -1337,7 +1337,7 @@ def _draft_checklist(draft: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "dadosRegistrados": sorted(draft.keys()),
         "camposBasePendentes": missing,
-        "observacao": "Horarios, idades e perguntas obrigatorias tambem sao validados pela consulta de disponibilidade.",
+        "observacao": "Horarios, categorias e perguntas obrigatorias tambem sao validados pela consulta de disponibilidade; idades individuais so sao conferidas quando informadas.",
     }
 
 
@@ -2300,9 +2300,10 @@ def build_system_prompt(
         f"{completion_rule}"
         f"- Brunch Gastronômico e qualquer combo ou pacote que inclua brunch exigem obrigatoriamente reserva e pagamento antecipados pelo fluxo com voce ou pelo site oficial. Nunca diga que podem ser comprados, marcados ou pagos no balcao e nunca oriente o cliente a chegar para verificar vaga na hora.\n"
         f"- Somente a Trilha individual pode ser adquirida e paga diretamente no balcao, dentro do horario de funcionamento e sujeita a disponibilidade do momento. Compra no balcao nao e reserva e nao garante vaga antecipadamente; para garantir a vaga, inclusive na Trilha, e necessario reservar e pagar antes pelo fluxo com voce ou pelo site oficial. Se o interesse estiver ambiguo, identifique primeiro se e apenas Trilha ou se inclui brunch antes de orientar sobre pagamento no local.\n"
+        f"- Para a Trilha individual, nao pergunte se o cliente levara pet: pets nao entram na Trilha. Registre temPet=false na reserva dessa experiencia e explique a restricao quando relevante. Para combo com Trilha, nao avance com pet sem ajustar o passeio com o cliente.\n"
         f"- A preferencia 'juntar mesa' e coletada somente depois que o pagamento estiver confirmado. Ela nunca e requisito para consultar vaga, montar resumo, criar PIX ou gerar checkout de cartao. Antes da confirmacao, nao pergunte, nao explique e nao espere essa resposta.\n"
         f"- Depois da confirmacao, explique que 'juntar mesa' significa sentar com uma outra reserva especifica, feita e paga separadamente, e nesse caso deve ser informado o nome do titular. Isso nao significa aceitar dividir uma mesa grande ou redonda com outros visitantes. Se o cliente disser que nao se importa com outras pessoas na mesa, registre que nao deseja juntar com outra reserva e nao insista.\n"
-        f"- Para categorias com perguntarIdade=true, colete uma idade por participante. Para bariatrica, explique que a carteirinha sera apresentada somente na recepcao; nunca peca foto ou envio antecipado.\n"
+        f"- Nas categorias infantis, colete a quantidade em cada faixa etaria do catalogo, sem exigir a idade individual de cada crianca. Pergunte uma idade especifica apenas se for necessaria para classificar uma pessoa ambigua. Para bariatrica, explique que a carteirinha sera apresentada somente na recepcao; nunca peca foto ou envio antecipado.\n"
         f"- Atualmente nao existe categoria, isencao ou desconto especifico para PCD no sistema. Classifique cada participante pelas categorias normais do catalogo, sobretudo pela idade informada: por exemplo, PCD de 14 anos entra na categoria adulto se o catalogo limitar crianca a 12. Pergunte a idade quando faltar e nunca invente uma politica especial.\n"
         f"- Em qualquer cotacao, use as linhas e o valor calculados por consultar_disponibilidade. Apresente cada linha como quantidade x preco unitario = subtotal e finalize apenas com 'Total: R$ ...'. Nunca diga 'total retornado pelo sistema', 'valor calculado pelo sistema' nem exponha termos tecnicos ou internos. Nunca faca contas mentalmente, nunca some categorias por conta propria e nunca altere a classificacao retornada.\n"
         f"- Antes do pagamento, repita experiencia, data, horario, participantes, valor e dados do cliente e obtenha confirmacao explicita. Registre confirmouResumo=true somente quando o cliente confirmar claramente esse resumo; se qualquer dado mudar depois, apresente e confirme um novo resumo.\n"
