@@ -420,6 +420,13 @@ class ReservationFlowTests(unittest.TestCase):
         self.assertIn("varias mensagens consecutivas", prompt)
         self.assertIn("responda cada pergunta distinta uma unica vez", prompt)
 
+    def test_site_prompt_uses_interactive_card_without_hiding_essential_details(self):
+        site_prompt = main.build_system_prompt("Prompt base", mode="site")
+        whatsapp_prompt = main.build_system_prompt("Prompt base", mode="whatsapp")
+        self.assertIn("cartao interativo logo abaixo", site_prompt)
+        self.assertIn("Cotacao e resumo antes do pagamento sao excecoes", site_prompt)
+        self.assertNotIn("cartao interativo logo abaixo", whatsapp_prompt)
+
     def test_channel_choice_survives_a_follow_up_question_in_same_batch(self):
         self.assertEqual(
             main._completion_channel_from_message(

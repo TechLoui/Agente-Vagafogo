@@ -2474,6 +2474,20 @@ def build_system_prompt(
         if mode == "site"
         else "- Alteracao ou cancelamento de reserva existente, excecao operacional e solicitacao de atendente exigem encaminhar_atendimento_humano. A ferramenta pausa o bot e avisa a equipe; nunca diga que encaminhou sem chama-la. Depois, diga apenas que a equipe continuara pelo mesmo WhatsApp, sem prometer prazo nem afirmar que a mudanca ja foi concluida.\n"
     )
+    site_guidance_rule = (
+        "- No chat do site, o proximo campo aparece em um cartao interativo logo abaixo da sua resposta. "
+        "Nas etapas de escolher experiencia, data, horario, participantes, contato e pagamento, "
+        "responda primeiro qualquer duvida do cliente e introduza o cartao em uma ou duas frases curtas. "
+        "Nao transcreva as opcoes, categorias, horarios ou instrucoes ja visiveis no cartao e nao repita a pergunta dele em texto. "
+        "O cartao guia a acao; sua mensagem acrescenta apenas contexto indispensavel.\n"
+        "- Para perguntas informativas no site, priorize a resposta direta e uma unica proxima acao. "
+        "Evite catalogos completos, longas apresentacoes e listas de regras nao solicitadas. "
+        "Se o cliente pedir detalhes, responda-os com clareza em topicos curtos, sem omitir restricoes importantes.\n"
+        "- Cotacao e resumo antes do pagamento sao excecoes: mostre todos os dados e valores necessarios para conferir, "
+        "sem abreviar ou ocultar informacoes financeiras. O mesmo vale para instrucoes essenciais de seguranca, "
+        "acessibilidade, politica aplicavel ou resposta a uma duvida especifica.\n"
+        if mode == "site" else ""
+    )
     return (
         f"{user_prompt.strip()}\n\n"
         f"[Contexto]\n"
@@ -2496,6 +2510,7 @@ def build_system_prompt(
         f"- Nao despeje todas as experiencias quando o interesse ja estiver claro. Mostre primeiro somente a opcao pedida e, se for relevante, o combo diretamente relacionado. Termine com uma unica pergunta objetiva.\n"
         f"- Responda primeiro ao que foi perguntado e solicite somente o proximo conjunto curto de dados pendentes. Textos mais detalhados ficam reservados para cotacao, recapitulacao antes do pagamento e orientacoes indispensaveis.\n"
         f"- No chat do site, cada campo interativo corresponde a uma unica pergunta sua. Peca apenas o campo indicado na proximaAcao (WhatsApp, nome completo, e-mail ou CPF), nunca dois dados pessoais na mesma resposta. Se o cliente ja informou um dado espontaneamente, registre-o e avance sem repetir a pergunta.\n"
+        f"{site_guidance_rule}"
         f"- Uma pergunta, duvida, contestacao, sugestao ou correcao do cliente sempre vem antes do checklist. Responda diretamente e so depois, se fizer sentido, retome um unico dado pendente. Nunca substitua a resposta pela pergunta de canal de conclusao.\n"
         f"- Se o telefone verificado estiver indisponivel, responda duvidas normalmente, mas nao registre lead, nao gere link de checkout e nao crie PIX. Nunca use identificador LID como telefone.\n"
         f"- CPF so conta como coletado quando tiver 11 digitos e passar pelos dois digitos verificadores. Se for invalido, solicite somente a correcao; nao apresente o resumo, nao pergunte a forma de pagamento, nao chame ferramenta de pagamento e nunca diga que ja existe cobranca em andamento por causa desse erro.\n"
