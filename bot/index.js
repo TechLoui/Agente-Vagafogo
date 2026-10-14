@@ -20,6 +20,7 @@ const { firebaseEnabled, useFirestoreAuthState, initFirebase } = require("./fire
 const conv = require("./conversationsStore");
 const outboundIdempotency = require("./outboundIdempotencyStore");
 const contactControlStore = require("./contactControlStore");
+const { classifyDispatchValidity } = require("./dispatchExpiry");
 const {
   humanAutoReturnDeadline,
   isCustomerDeferringDecision,
@@ -67,7 +68,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-10.2-gentle-single-followup";
+const BUILD = "2026-10-14.1-expire-stale-dispatches";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -2627,7 +2628,16 @@ app.post("/api/whatsapp/transactional-send", requireService, async (req, res) =>
   const text = String((req.body && req.body.text) || "").trim();
   const requestId = String((req.body && req.body.requestId) || "").trim().slice(0, 160);
   const contactName = normalizeContactName(req.body?.contactName);
+  const dispatchKind = String(req.body?.dispatchKind || "transacional").trim().slice(0, 80);
+  const validity = classifyDispatchValidity(req.body?.notAfterDate);
   if (!rawPhone || !text) return res.status(400).json({ ok: false, error: "phone e text sao obrigatorios" });
+  if (validity === "data_invalida") {
+    return res.status(400).json({ ok: false, error: "INVALID_DISPATCH_DATE" });
+  }
+  if (validity === "expirado") {
+    console.log(`[transactional-send] Disparo vencido descartado: ${dispatchKind} | ${requestId || "sem requestId"}`);
+    return res.status(410).json({ ok: false, error: "DISPATCH_EXPIRED" });
+  }
   if (!sock || !ready) return res.status(409).json({ ok: false, error: "WhatsApp nao conectado" });
   const target = await resolveOutboundContact(rawPhone);
   if (target.controlsUnavailable) return res.status(503).json({ ok: false, error: "CONTACT_CONTROLS_UNAVAILABLE" });
