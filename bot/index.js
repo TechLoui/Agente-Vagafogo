@@ -68,12 +68,14 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-14.1-expire-stale-dispatches";
+const BUILD = "2026-10-14.2-site-chat-redirect";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
 const BACKEND_URL = stripQuotes(process.env.BACKEND_URL || "");
 const MAIN_BACKEND_URL = stripQuotes(process.env.MAIN_BACKEND_URL || "").replace(/\/+$/, "");
+const WEB_CHAT_REDIRECT_ENABLED = envFlag("WEB_CHAT_REDIRECT_ENABLED", true);
+const WEB_CHAT_URL = stripQuotes(process.env.WEB_CHAT_URL || "https://vagafogo.com.br/?atendimento=1");
 // Deve ficar ACIMA do pior caso do backend: DEEPSEEK_TIMEOUT_S (default 30s)
 // vezes ate 3 tentativas (retry em erro de conexao/resposta cortada por
 // tokens) = ate ~90s. Sem essa folga o bot desiste e manda "erro" antes do
@@ -1773,6 +1775,36 @@ async function answerWithBackend(remoteJid, currentMessages) {
   }
 }
 
+async function answerWithSiteRedirect(remoteJid) {
+  if (await getContactMode(remoteJid) !== "bot") return;
+  const phone = realPhone(remoteJid);
+  const bucket = Math.floor(Date.now() / (6 * 60 * 60 * 1000));
+  const requestId = `site-chat-redirect:${phone || remoteJid}:${bucket}`.slice(0, 160);
+  const text = [
+    "Olá! Agora o atendimento com a Jatobá é feito diretamente no site oficial da Fazenda Vagafogo. 🌿",
+    "",
+    "Por lá você pode tirar dúvidas, consultar disponibilidade e concluir sua reserva:",
+    WEB_CHAT_URL,
+    "",
+    "Toque no link para continuar. Se já iniciou o atendimento no site, é só retomar por lá.",
+  ].join("\n");
+  const sent = await sendRecordedText(remoteJid, text, "bot", requestId, [], phone);
+  if (!sent.ok) {
+    console.error("[SITE-CHAT] Falha ao enviar redirecionamento:", sent.error);
+    await conv.setStatus(remoteJid, "bot", { unread: 1, awaitingClientSince: null });
+    return;
+  }
+  await conv.setStatus(remoteJid, "bot", {
+    lastActivityAt: Date.now(),
+    unread: 0,
+    inactivityStage: 0,
+    awaitingClientSince: null,
+    inactivityLastSentAt: null,
+    suspendedAt: null,
+    leadClosureReportedAt: null,
+  });
+}
+
 // Fila de mensagens por contato aguardando resposta. Cada mensagem nova reinicia
 // o timer; quando o cliente para de mandar, o lote inteiro vira UMA pergunta.
 const pendingReplies = new Map(); // jid -> { texts: [], timer, processing, scheduleVersion }
@@ -1835,7 +1867,8 @@ async function flushPendingReplies(jid) {
       if (LOG_LIFECYCLE) console.log("[PAUSED] Resposta automatica impedida:", { jid, mode });
       return;
     }
-    await answerWithBackend(jid, texts);
+    if (WEB_CHAT_REDIRECT_ENABLED) await answerWithSiteRedirect(jid);
+    else await answerWithBackend(jid, texts);
   } finally {
     p.processing = false;
     if (p.texts.length) {
@@ -2158,7 +2191,7 @@ async function handleIncomingMessage(msg) {
         // enviados por texto ou preenchidos no site oficial para evitar erros.
         label = "[Áudio recebido — conteúdo não armazenado]";
       }
-      await conv.addMessage(remoteJid, {
+      const storedMediaMessage = await conv.addMessage(remoteJid, {
         from: "client",
         text: label,
         name: msg.pushName,
@@ -2167,6 +2200,11 @@ async function handleIncomingMessage(msg) {
         sourceTimestamp: messageTimestampMs(msg),
       });
       if (humano) await refreshHumanAutoReturn(remoteJid, { phone, name: contactName, updatedBy: "client_activity" });
+
+      if (podeResponder && WEB_CHAT_REDIRECT_ENABLED) {
+        queueForReply(remoteJid, { id: storedMediaMessage.id, ts: storedMediaMessage.ts, text: label });
+        return;
+      }
 
       if (m && m.audioMessage && podeResponder) {
         // Orienta para texto ou para o fluxo oficial do site. Cooldown evita

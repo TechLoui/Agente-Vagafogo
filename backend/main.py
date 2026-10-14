@@ -244,7 +244,7 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
                     "email": {"type": "string"},
                     "cpf": {"type": "string"},
                     "temPet": {"type": "boolean"},
-                    "canalConclusao": {"type": "string", "enum": ["whatsapp", "site"]},
+                    "canalConclusao": {"type": "string", "enum": ["whatsapp", "site", "site_chat"]},
                     "formaPagamento": {"type": "string", "enum": ["PIX", "CREDIT_CARD"]},
                     "confirmouResumo": {"type": "boolean"},
                     "whatsappMarketingOptIn": {"type": "boolean"},
@@ -1164,7 +1164,7 @@ def _restore_existing_pix_delivery(
     reservation_id = str(state.reservation_draft.get("reservaId") or "").strip()
     payment_id = str(state.reservation_draft.get("pagamentoId") or "").strip()
     session_phone = _session_phone(state, session_id)
-    if mode != "whatsapp" or not reservation_id or not payment_id or not session_phone:
+    if mode not in {"whatsapp", "site"} or not reservation_id or not payment_id or not session_phone:
         return False
     recovered = _vagafogo_request(
         "POST",
@@ -1190,7 +1190,7 @@ def _restore_existing_pix_delivery(
 
 
 def _message_requires_completion_choice(message: str, draft: Dict[str, Any]) -> bool:
-    if draft.get("canalConclusao") in {"whatsapp", "site"}:
+    if draft.get("canalConclusao") in {"whatsapp", "site", "site_chat"}:
         return False
     if _message_is_direct_question(message):
         return False
@@ -1282,7 +1282,7 @@ def _merge_draft(current: Dict[str, Any], update: Dict[str, Any]) -> Dict[str, A
     return merged
 
 
-def _payment_identity(arguments: Dict[str, Any], session_id: str) -> tuple[str, str]:
+def _payment_identity(arguments: Dict[str, Any], session_id: str, phone: str = "") -> tuple[str, str]:
     """Create a stable identity for one confirmed booking attempt.
 
     The WhatsApp JID is authoritative for the phone.  A deterministic key also
@@ -1304,7 +1304,7 @@ def _payment_identity(arguments: Dict[str, Any], session_id: str) -> tuple[str, 
         "perguntasPersonalizadas",
     )
     canonical = {key: arguments.get(key) for key in identity_fields}
-    canonical["telefone"] = _phone_from_session(session_id)
+    canonical["telefone"] = phone or str(arguments.get("telefone") or "") or _phone_from_session(session_id)
     serialized = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     fingerprint = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
     session_hash = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:16]
@@ -1323,7 +1323,7 @@ def _draft_checklist(draft: Dict[str, Any]) -> Dict[str, Any]:
         }
 
     required = [
-        ("canal de conclusao", draft.get("canalConclusao") in {"whatsapp", "site"}),
+        ("canal de conclusao", draft.get("canalConclusao") in {"whatsapp", "site", "site_chat"}),
         ("oferta", bool(draft.get("tipoOferta") and draft.get("ofertaId"))),
         ("data", bool(draft.get("data"))),
         ("participantes por categoria", bool(draft.get("participantesPorTipo"))),
@@ -1421,7 +1421,7 @@ def _reservation_flow_snapshot(draft: Dict[str, Any], state: Optional[SessionSta
             "proximaAcao": "Enviar somente https://vagafogo.com.br/reservar e parar a coleta.",
             "ferramentasPermitidas": ["registrar_lead"],
         }
-    if channel != "whatsapp":
+    if channel not in {"whatsapp", "site_chat"}:
         return {
             "etapa": "escolher_canal",
             "proximaAcao": "Perguntar uma unica vez se prefere concluir pelo WhatsApp ou pelo site.",
@@ -1599,6 +1599,7 @@ def _save_lead_snapshot(
         "sessionId": session_id,
         "telefone": phone,
         "teste": mode == "test",
+        "canal": "site" if mode == "site" else ("teste_privado" if mode == "test" else "whatsapp"),
     }
     if not str(payload.get("nome") or "").strip() and state.contact_name_hint:
         payload["nome"] = state.contact_name_hint
@@ -1671,7 +1672,11 @@ def _execute_agent_tool(
         return {
             "encaminhado": True,
             "motivo": reason,
-            "orientacao": "Informe brevemente que a equipe continuara pelo mesmo WhatsApp. Nao prometa prazo, nao diga que a alteracao ja foi feita e nao faca outra pergunta.",
+            "orientacao": (
+                "Informe brevemente que a equipe recebera o pedido e podera continuar pelo WhatsApp informado. Nao prometa prazo, nao diga que a alteracao ja foi feita e nao faca outra pergunta."
+                if mode == "site"
+                else "Informe brevemente que a equipe continuara pelo mesmo WhatsApp. Nao prometa prazo, nao diga que a alteracao ja foi feita e nao faca outra pergunta."
+            ),
         }
     if name == "consultar_reservas_internas":
         return _vagafogo_request(
@@ -1826,14 +1831,14 @@ def _execute_agent_tool(
                 "fluxo": payment_flow,
                 "orientacao": "Nao gere o link ate a confirmacao explicita do resumo e a escolha de cartao.",
             }
-        if merged_arguments.get("canalConclusao") != "whatsapp":
+        if merged_arguments.get("canalConclusao") not in {"whatsapp", "site_chat"}:
             return {
                 "url": None,
                 "motivo": "canal_de_conclusao_nao_confirmado",
                 "orientacao": "Pergunte se o cliente prefere concluir pelo WhatsApp ou pelo site. Gere o link assistido somente se ele escolher WhatsApp.",
             }
         session_phone = _session_phone(state, session_id)
-        if mode == "whatsapp" and not session_phone:
+        if mode in {"whatsapp", "site"} and not session_phone:
             return {
                 "url": None,
                 "motivo": "telefone_real_indisponivel",
@@ -1970,7 +1975,7 @@ def _execute_agent_tool(
                 "fluxo": _reservation_flow_snapshot(merged_arguments, state),
                 "orientacao": "Nao crie PIX ate a confirmacao explicita do resumo e a escolha de PIX.",
             }
-        if merged_arguments.get("canalConclusao") != "whatsapp":
+        if merged_arguments.get("canalConclusao") not in {"whatsapp", "site_chat"}:
             return {
                 "criado": False,
                 "motivo": "canal_de_conclusao_nao_confirmado",
@@ -2027,7 +2032,7 @@ def _execute_agent_tool(
                 "motivo": "telefone_real_indisponivel",
                 "orientacao": "Nao gere cobranca ate o WhatsApp fornecer o numero real do contato.",
             }
-        payment_fingerprint, idempotency_key = _payment_identity(merged_arguments, session_id)
+        payment_fingerprint, idempotency_key = _payment_identity(merged_arguments, session_id, session_phone)
         if state.payment_created and state.payment_fingerprint == payment_fingerprint:
             if _restore_existing_pix_delivery(state, session_id, mode):
                 return {
@@ -2207,6 +2212,7 @@ def build_system_prompt(
     internal_test: bool = False,
     flow_snapshot: Optional[Dict[str, Any]] = None,
     is_opening_turn: bool = False,
+    mode: str = "whatsapp",
 ) -> str:
     # Provide time context without overriding the user-defined prompt.
     now_sp = datetime.now(ZoneInfo("America/Sao_Paulo"))
@@ -2242,12 +2248,29 @@ def build_system_prompt(
             "- Responda em PT-BR, de forma objetiva. Para listas, use itens curtos e nunca exponha CPF, e-mail ou outros dados que a ferramenta nao retornar.\n"
             + ("- Esta conversa e um teste do painel: consultas usam dados reais, mas qualquer alteracao e apenas simulada e nao modifica o sistema.\n" if internal_test else "")
         )
+    channel_label = "Chat do site oficial" if mode == "site" else "WhatsApp"
+    phone_label = "Telefone informado para manter o atendimento" if mode == "site" else "Telefone verificado da sessao"
+    completion_rule = (
+        "- O cliente ja esta no chat assistido do site oficial. Nunca pergunte se prefere WhatsApp ou site: registre canalConclusao=site_chat e prossiga com a reserva neste chat.\n"
+        if mode == "site"
+        else "- Quando o cliente demonstrar que quer reservar, pergunte uma unica vez se prefere concluir com voce pelo WhatsApp ou pelo site oficial. Registre canalConclusao. 'Contigo', 'com voce', 'com a Jatoba', 'por aqui' e 'aqui' significam WhatsApp. Se escolher site, envie https://vagafogo.com.br/reservar e nao continue pedindo dados; se escolher WhatsApp, prossiga com o checklist. Nao repita a pergunta depois que a escolha estiver clara no checklist ou no historico.\n"
+    )
+    session_phone_rule = (
+        "- O telefone informado na abertura do chat ja esta disponivel; nao obrigue o cliente a repeti-lo.\n"
+        if mode == "site"
+        else "- O telefone do WhatsApp ja esta disponivel pela sessao; nao obrigue o cliente a repeti-lo.\n"
+    )
+    handoff_rule = (
+        "- Alteracao ou cancelamento de reserva existente, excecao operacional e solicitacao de atendente exigem encaminhar_atendimento_humano. A ferramenta avisa a equipe; nunca diga que encaminhou sem chama-la. Depois, diga apenas que a equipe podera continuar pelo WhatsApp informado, sem prometer prazo nem afirmar que a mudanca ja foi concluida.\n"
+        if mode == "site"
+        else "- Alteracao ou cancelamento de reserva existente, excecao operacional e solicitacao de atendente exigem encaminhar_atendimento_humano. A ferramenta pausa o bot e avisa a equipe; nunca diga que encaminhou sem chama-la. Depois, diga apenas que a equipe continuara pelo mesmo WhatsApp, sem prometer prazo nem afirmar que a mudanca ja foi concluida.\n"
+    )
     return (
         f"{user_prompt.strip()}\n\n"
         f"[Contexto]\n"
         f"- Data/hora atual (America/Sao_Paulo): {now_sp.isoformat(timespec='seconds')}\n"
-        f"- Canal: WhatsApp\n"
-        f"- Telefone verificado da sessao: {phone or 'indisponivel'}\n"
+        f"- Canal: {channel_label}\n"
+        f"- {phone_label}: {phone or 'indisponivel'}\n"
         f"- Nome exibido pelo contato: {json.dumps(contact_name, ensure_ascii=False) if contact_name else 'indisponivel'}\n"
         f"- Checklist estruturado restaurado: {json.dumps(safe_reservation_draft, ensure_ascii=False, sort_keys=True)}\n"
         f"- Estado deterministico do fluxo: {json.dumps(flow_snapshot, ensure_ascii=False, sort_keys=True)}\n"
@@ -2274,7 +2297,7 @@ def build_system_prompt(
         f"- O cliente pode enviar dados em qualquer ordem. Atualize o checklist temporario a cada novo dado, preserve o que ja foi coletado e pergunte somente o que falta.\n"
         f"- O historico temporario pode ser restaurado depois de um reinicio e complementa o checklist estruturado. Antes de perguntar algo, considere ambos e nunca peca novamente experiencia, data, horario, participantes, nome, e-mail, CPF, pet ou consentimento que ja estejam claros.\n"
         f"- Cotacao, disponibilidade confirmada ou dados em coleta ainda fazem parte da nova reserva atual; so trate como reserva existente depois que o sistema confirmar o pagamento e fornecer a reserva. Expressoes como 'essa de agora' retomam o fluxo atual.\n"
-        f"- Quando o cliente demonstrar que quer reservar, pergunte uma unica vez se prefere concluir com voce pelo WhatsApp ou pelo site oficial. Registre canalConclusao. 'Contigo', 'com voce', 'com a Jatoba', 'por aqui' e 'aqui' significam WhatsApp. Se escolher site, envie https://vagafogo.com.br/reservar e nao continue pedindo dados; se escolher WhatsApp, prossiga com o checklist. Nao repita a pergunta depois que a escolha estiver clara no checklist ou no historico.\n"
+        f"{completion_rule}"
         f"- Brunch Gastronômico e qualquer combo ou pacote que inclua brunch exigem obrigatoriamente reserva e pagamento antecipados pelo fluxo com voce ou pelo site oficial. Nunca diga que podem ser comprados, marcados ou pagos no balcao e nunca oriente o cliente a chegar para verificar vaga na hora.\n"
         f"- Somente a Trilha individual pode ser adquirida e paga diretamente no balcao, dentro do horario de funcionamento e sujeita a disponibilidade do momento. Compra no balcao nao e reserva e nao garante vaga antecipadamente; para garantir a vaga, inclusive na Trilha, e necessario reservar e pagar antes pelo fluxo com voce ou pelo site oficial. Se o interesse estiver ambiguo, identifique primeiro se e apenas Trilha ou se inclui brunch antes de orientar sobre pagamento no local.\n"
         f"- A preferencia 'juntar mesa' e coletada somente depois que o pagamento estiver confirmado. Ela nunca e requisito para consultar vaga, montar resumo, criar PIX ou gerar checkout de cartao. Antes da confirmacao, nao pergunte, nao explique e nao espere essa resposta.\n"
@@ -2292,13 +2315,13 @@ def build_system_prompt(
         f"- Separe consentimento operacional de marketing. Nunca pergunte sobre campanhas antes do pagamento: essa preferencia e opcional e so pode ser solicitada depois que a reserva estiver confirmada. Marketing so e true com aceite explicito e a falta dessa resposta jamais bloqueia a reserva.\n"
         f"- Quando o historico trouxer 'Pagamento confirmado' e o codigo da reserva, use atualizar_preferencias_pos_reserva para gravar as respostas posteriores. Primeiro conclua a preferencia de mesa; depois pergunte marketing uma unica vez. Nunca volte a cotacao, resumo ou pagamento.\n"
         f"- Se o cliente disser que aceita uma mesa grande, redonda ou compartilhada com outros visitantes, isso NAO e juntar mesa com outra reserva: registre juntarMesa=false. JuntarMesa=true exige uma outra reserva especifica e o nome do titular; se nao houver esse nome, explique a diferenca em uma frase curta.\n"
-        f"- O telefone do WhatsApp ja esta disponivel pela sessao; nao obrigue o cliente a repeti-lo.\n"
+        f"{session_phone_rule}"
         f"- Assim que houver o primeiro sinal comercial, chame registrar_lead. O mesmo lead fica visivel no CRM e deve ser atualizado com os novos dados ao longo de todo o atendimento.\n"
         f"- Antes de cada resposta final em que houver novos dados comerciais, atualize esse mesmo lead considerando todo o atendimento. Ele e unico por telefone; nunca tente criar varios leads durante a conversa.\n"
         f"- Quando uma duvida estiver resolvida e o cliente responder apenas com agradecimento, confirmacao curta ou despedida, encerre imediatamente como atendimento_concluido/duvida_resolvida. Nao aguarde duas horas nesse caso.\n"
         f"- Se o cliente disser que vai decidir, pensar, alinhar com outras pessoas, retornar depois ou chamar se resolver ir, responda brevemente e sem nova pergunta. Encerre o ciclo atual sem reserva e nao solicite retomada automatica; preserve o contexto para quando ele voltar por iniciativa propria.\n"
         f"- Se o cliente informar que aquela reserva e antiga ou que a visita ja aconteceu, reconheca o engano de forma breve, nao ofereca outro assunto e nao faca nenhuma pergunta. Encerre o atendimento como visita_ja_realizada, sem retomadas automaticas.\n"
-        f"- Alteracao ou cancelamento de reserva existente, excecao operacional e solicitacao de atendente exigem encaminhar_atendimento_humano. A ferramenta pausa o bot e avisa a equipe; nunca diga que encaminhou sem chama-la. Depois, diga apenas que a equipe continuara pelo mesmo WhatsApp, sem prometer prazo nem afirmar que a mudanca ja foi concluida.\n"
+        f"{handoff_rule}"
         f"- Nao encerre por agradecimento se houver dados obrigatorios, confirmacao ou pagamento pendente. Esses casos continuam em acompanhamento. Sem resposta, o gateway faz uma unica retomada educada dentro da janela permitida e depois suspende; pagamento confirmado fecha automaticamente pelo webhook.\n"
         f"- Saudacoes, recados, fornecedores, curriculos, avisos e assuntos sem relacao com reserva ou duvidas das experiencias nao sao leads; nao chame registrar_lead nesses casos.\n"
         f"- Para etapa e resultado do lead, use apenas os valores enumerados pela ferramenta; nunca invente tags ou sinonimos.\n"
@@ -2317,7 +2340,7 @@ class AskRequest(BaseModel):
     telefone: Optional[str] = Field(None, max_length=40)
     nome_contato: Optional[str] = Field(None, max_length=120)
     historico: List[HistoryMessage] = Field(default_factory=list, max_length=80)
-    mode: str = Field("test", pattern="^(test|whatsapp)$")
+    mode: str = Field("test", pattern="^(test|whatsapp|site)$")
     internal_test: bool = False
 
 
@@ -2349,7 +2372,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-10.7-official-location-link",
+        "build": "2026-10-14.2-site-chat",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -2545,7 +2568,7 @@ def ask(req: AskRequest) -> AskResponse:
     # O gateway preserva por sete dias somente o texto temporario ja exibido
     # no painel. Ele e a fonte de retomada apos deploy/restart; nao criamos uma
     # segunda copia permanente da conversa no backend da IA.
-    if req.mode == "whatsapp" and req.historico:
+    if req.mode in {"whatsapp", "site"} and req.historico:
         state.messages = [
             {"role": item.role, "content": item.content.strip()}
             for item in req.historico
@@ -2570,7 +2593,7 @@ def ask(req: AskRequest) -> AskResponse:
     # O numero verificado pelo proprio WhatsApp define o modo da conversa. Um
     # operador interno nunca herda checklist, cobranca ou lead de cliente.
     operator_phone = verified_phone or _phone_from_session(session_id)
-    state.operator_context = _load_operator_context(operator_phone)
+    state.operator_context = _load_operator_context(operator_phone) if req.mode == "whatsapp" else {}
     is_internal_operator = state.operator_context.get("autorizado") is True
 
     if is_internal_operator:
@@ -2581,6 +2604,12 @@ def ask(req: AskRequest) -> AskResponse:
         # restaurado antes de cada resposta para sobreviver a reinicios e impedir
         # que o agente solicite novamente dados ja coletados.
         _hydrate_reservation_draft(state, session_id, req.mode)
+
+        # No site, o cliente ja esta dentro do canal assistido. Nao existe uma
+        # escolha adicional entre WhatsApp e site e o checklist pode avancar.
+        if req.mode == "site" and state.reservation_draft.get("canalConclusao") != "site_chat":
+            state.reservation_draft["canalConclusao"] = "site_chat"
+            _persist_reservation_draft(state, session_id, req.mode)
 
         # A confirmacao transacional e enviada pelo gateway e permanece no
         # historico temporario. Ela abre exclusivamente a coleta opcional
@@ -2595,7 +2624,7 @@ def ask(req: AskRequest) -> AskResponse:
 
         # A escolha do canal e uma etapa funcional, nao apenas uma sugestao ao
         # modelo. Uma resposta explicita e persistida antes da proxima inferencia.
-        completion_channel = _completion_channel_from_message(req.pergunta)
+        completion_channel = None if req.mode == "site" else _completion_channel_from_message(req.pergunta)
         if completion_channel:
             state.reservation_draft = _merge_draft(
                 state.reservation_draft,
@@ -2610,7 +2639,7 @@ def ask(req: AskRequest) -> AskResponse:
                 _save_lead_snapshot(state, session_id, req.mode, {
                     "etapa": "contato_iniciado",
                     "resultado": "em_andamento",
-                    "resumo": "Interesse comercial iniciado pelo WhatsApp; dados em coleta.",
+                    "resumo": f"Interesse comercial iniciado pelo {'site' if req.mode == 'site' else 'WhatsApp'}; dados em coleta.",
                 })
             except Exception as exc:
                 # O atendimento nao deve parar se o CRM estiver temporariamente fora.
@@ -2643,7 +2672,7 @@ def ask(req: AskRequest) -> AskResponse:
         if (
             selected_payment_method
             and state.reservation_draft.get("confirmouResumo") is True
-            and state.reservation_draft.get("canalConclusao") == "whatsapp"
+            and state.reservation_draft.get("canalConclusao") in {"whatsapp", "site_chat"}
             and flow_before_payment.get("etapa") in {"escolher_pagamento", "validar_disponibilidade"}
         ):
             state.reservation_draft["formaPagamento"] = selected_payment_method
@@ -2692,7 +2721,7 @@ def ask(req: AskRequest) -> AskResponse:
         should_generate_card = (
             selected_payment_method == "CREDIT_CARD"
             and state.reservation_draft.get("confirmouResumo") is True
-            and state.reservation_draft.get("canalConclusao") == "whatsapp"
+            and state.reservation_draft.get("canalConclusao") in {"whatsapp", "site_chat"}
             and flow_after_payment.get("etapa") == "gerar_pagamento"
         )
         if should_generate_card:
@@ -2738,7 +2767,7 @@ def ask(req: AskRequest) -> AskResponse:
     # esses dados imediatamente e avance sem reiniciar uma apresentacao geral.
     booking_intent = False if is_internal_operator else _message_has_booking_intent(req.pergunta)
     active_booking_flow = bool(
-        state.reservation_draft.get("canalConclusao") == "whatsapp"
+        state.reservation_draft.get("canalConclusao") in {"whatsapp", "site_chat"}
         or state.reservation_draft.get("tipoOferta")
         or state.reservation_draft.get("ofertaId")
     )
@@ -2766,7 +2795,7 @@ def ask(req: AskRequest) -> AskResponse:
             # A explicacao continua normalmente caso a galeria esteja indisponivel.
             print(f"[gallery] Falha ao anexar foto introdutoria: {str(exc)[:300]}")
 
-    if not is_internal_operator and _message_requires_completion_choice(req.pergunta, state.reservation_draft):
+    if req.mode != "site" and not is_internal_operator and _message_requires_completion_choice(req.pergunta, state.reservation_draft):
         opening = "Olá! Eu sou a Jatobá, atendente da Fazenda Vagafogo. 🌿\n\n" if is_opening_turn else ""
         introduction = _experience_intro_text(experience_intro_category)
         answer = opening + ((introduction + "\n\n") if introduction else "") + (
@@ -2785,6 +2814,7 @@ def ask(req: AskRequest) -> AskResponse:
         req.internal_test,
         _reservation_flow_snapshot(state.reservation_draft, state) if not is_internal_operator else {},
         is_opening_turn and not is_internal_operator,
+        req.mode,
     )
     if experience_intro_category:
         category_label = {
