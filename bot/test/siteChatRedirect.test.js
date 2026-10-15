@@ -30,6 +30,7 @@ test("orienta com gentileza para o chat do site e para a ligacao humana", () => 
   assert.match(message, /chat do site oficial/);
   assert.match(message, /seu WhatsApp já estará preenchido/);
   assert.match(message, /ligar pelo botão de chamada deste mesmo WhatsApp/);
+  assert.match(message, /atendimento por chamada é das 08h às 17h/);
   assert.ok(message.indexOf(url) < message.indexOf("📞"));
 });
 
@@ -42,6 +43,7 @@ test("pedido de atendente orienta ligacao e mantem opcao de mensagem", () => {
   const url = buildSiteChatRedirectUrl("https://vagafogo.com.br/", "5562992225471");
   const message = buildHumanHandoffMessage(url);
   assert.match(message, /ligar pelo botão de chamada/);
+  assert.match(message, /atendimento por chamada é das 08h às 17h/);
   assert.match(message, /sinalizei seu pedido para a equipe/);
   assert.match(message, /chat do site oficial/);
   assert.ok(message.includes(url));

@@ -23,13 +23,13 @@ function buildSiteChatRedirectMessage(url, hasPhone) {
       ? "É só tocar no link: seu WhatsApp já estará preenchido, e eu vou te guiando uma etapa de cada vez. 💚"
       : "É só tocar no link: eu vou te guiando uma etapa de cada vez. 💚",
     "",
-    "📞 Prefere falar com uma pessoa da equipe? Você pode ligar pelo botão de chamada deste mesmo WhatsApp.",
+    "📞 Prefere falar com uma pessoa da equipe? Você pode ligar pelo botão de chamada deste mesmo WhatsApp. O atendimento por chamada é das 08h às 17h.",
   ].join("\n");
 }
 
 function buildHumanHandoffMessage(url) {
   return [
-    "Claro! Se preferir falar com uma pessoa da equipe, pode ligar pelo botão de chamada aqui neste WhatsApp. 📞",
+    "Claro! Se preferir falar com uma pessoa da equipe, pode ligar pelo botão de chamada aqui neste WhatsApp. O atendimento por chamada é das 08h às 17h. 📞",
     "",
     "Também sinalizei seu pedido para a equipe. Se preferir continuar por mensagem, ela poderá responder por aqui quando estiver disponível.",
     "",
