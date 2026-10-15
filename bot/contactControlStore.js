@@ -25,9 +25,9 @@ async function loadAll() {
   }
 }
 
-async function save(jid, mode, extra = {}) {
+function buildRecord(jid, mode, extra = {}) {
   if (!["bot", "human", "blocked"].includes(mode)) throw new Error("CONTACT_MODE_INVALID");
-  const data = {
+  return {
     jid,
     mode,
     phone: extra.phone || null,
@@ -35,10 +35,18 @@ async function save(jid, mode, extra = {}) {
     reason: extra.reason || null,
     updatedAt: Date.now(),
     updatedBy: extra.updatedBy || null,
+    handoffPending: extra.handoffPending === true,
+    handoffRequestedAt: Number.isFinite(Number(extra.handoffRequestedAt)) && Number(extra.handoffRequestedAt) > 0
+      ? Number(extra.handoffRequestedAt)
+      : null,
     autoReturnAt: Number.isFinite(Number(extra.autoReturnAt)) && Number(extra.autoReturnAt) > 0
       ? Number(extra.autoReturnAt)
       : null,
   };
+}
+
+async function save(jid, mode, extra = {}) {
+  const data = buildRecord(jid, mode, extra);
   const collection = col();
   if (!collection) throw new Error("CONTACT_CONTROLS_STORAGE_UNAVAILABLE");
   await collection.doc(fixId(jid)).set(data, { merge: true });
@@ -51,4 +59,4 @@ async function remove(jid) {
   await collection.doc(fixId(jid)).delete();
 }
 
-module.exports = { loadAll, save, remove };
+module.exports = { loadAll, save, remove, buildRecord };

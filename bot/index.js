@@ -1183,25 +1183,15 @@ function normalizeHumanHandoff(value = {}) {
   };
 }
 
-async function notifyHumanHandoffWithRetry(payload, attempt = 0) {
-  const delivered = await notifyMainBackend("/internal/agente/eventos/atendimento-humano", payload);
-  if (delivered || attempt >= 2) return delivered;
-  const timer = setTimeout(
-    () => void notifyHumanHandoffWithRetry(payload, attempt + 1),
-    attempt === 0 ? 15_000 : 60_000,
-  );
-  timer.unref?.();
-  return false;
-}
-
-async function activateHumanHandoff(remoteJid, phone, contactName, handoffValue, sourceMessageId, lastMessage) {
+async function activateHumanHandoff(remoteJid, phone, contactName, handoffValue) {
   const handoff = normalizeHumanHandoff(handoffValue);
-  const sourceId = String(sourceMessageId || `handoff-${phone || remoteJid}-${Date.now()}`).slice(0, 180);
   await setContactMode(remoteJid, "human", {
     phone,
     name: contactName,
     reason: handoff.motivo,
     updatedBy: "bot_handoff",
+    handoffPending: true,
+    handoffRequestedAt: Date.now(),
   });
   await conv.setStatus(remoteJid, "human", {
     lastActivityAt: Date.now(),
@@ -1222,25 +1212,15 @@ async function activateHumanHandoff(remoteJid, phone, contactName, handoffValue,
     proximaAcao: "Equipe deve assumir e continuar o atendimento pelo WhatsApp",
     resumo: handoff.resumo,
   });
-  await notifyHumanHandoffWithRetry({
-    telefone: phone,
-    nome: contactName || undefined,
-    motivo: handoff.motivo,
-    resumo: handoff.resumo,
-    ultimaMensagem: String(lastMessage || "").trim().slice(0, 500),
-    sourceMessageId: sourceId,
-  });
 }
 
-async function handoffRequestedByCustomer(remoteJid, phone, contactName, sourceMessageId, lastMessage) {
+async function handoffRequestedByCustomer(remoteJid, phone, contactName) {
   const confirmation = "Claro! Encaminhei seu atendimento para nossa equipe. Assim que alguém estiver disponível, continuará por aqui com as informações que você já enviou.";
   await activateHumanHandoff(
     remoteJid,
     phone,
     contactName,
     { motivo: "solicitacao_cliente", resumo: "Cliente solicitou atendimento de uma pessoa da equipe." },
-    sourceMessageId,
-    lastMessage,
   );
   const sent = await humanizedSend(remoteJid, confirmation);
   if (sent.ok) {
@@ -1727,14 +1707,11 @@ async function answerWithBackend(remoteJid, currentMessages) {
         await conv.addMessage(remoteJid, { from: "bot", text });
       }
       if (handoff) {
-        const sourceMessageId = [...entries].reverse().find((item) => item?.id)?.id;
         await activateHumanHandoff(
           remoteJid,
           phone,
           contactName,
           handoff,
-          sourceMessageId,
-          pergunta,
         );
         return;
       }
@@ -2139,7 +2116,7 @@ async function handleIncomingMessage(msg) {
         from: "agent",
         text: aText,
       });
-      await refreshHumanAutoReturn(remoteJid, { updatedBy: "human_reply" });
+      await refreshHumanAutoReturn(remoteJid, { updatedBy: "human_reply", handoffPending: false, handoffRequestedAt: null });
     }
     return;
   }
@@ -2267,7 +2244,7 @@ async function handleIncomingMessage(msg) {
   if (humano) await refreshHumanAutoReturn(remoteJid, { phone, name: contactName, updatedBy: "client_activity" });
 
   if (podeResponder && isExplicitHumanHandoffRequest(text)) {
-    await handoffRequestedByCustomer(remoteJid, phone, contactName, msgId || storedMessage.id, text);
+    await handoffRequestedByCustomer(remoteJid, phone, contactName);
     return;
   }
 
@@ -2638,6 +2615,8 @@ app.post("/api/whatsapp/send", requireService, async (req, res) => {
       name: req.body?.name || knownNames.get(jid),
       reason: "manual_reply",
       updatedBy: "panel_reply",
+      handoffPending: false,
+      handoffRequestedAt: null,
     });
     res.json({ ok: true, messageId: sent.messageId || null, duplicate: sent.duplicate === true });
   } catch (e) {
@@ -2730,6 +2709,9 @@ app.get("/api/contacts", requireUserOrService, async (_req, res) => {
       name: currentName || rememberedName || controlName || null,
       blockReason: control.reason || null,
       controlUpdatedAt: control.updatedAt || null,
+      handoffPending: control.mode === "human" && (control.handoffPending === true
+        || (control.handoffPending == null && control.updatedBy === "bot_handoff")),
+      handoffRequestedAt: control.handoffRequestedAt || control.updatedAt || null,
     });
   }
   res.json({ contacts: [...byJid.values()].sort((a, b) => (b.lastMessageAt || b.controlUpdatedAt || 0) - (a.lastMessageAt || a.controlUpdatedAt || 0)) });
@@ -2783,6 +2765,8 @@ app.post("/api/contacts/:jid/mode", requireUserOrService, async (req, res) => {
       name: req.body?.name,
       reason: req.body?.reason,
       updatedBy: req.body?.updatedBy,
+      handoffPending: false,
+      handoffRequestedAt: null,
     });
     res.json({ ok: true, control: saved });
   } catch (error) {
