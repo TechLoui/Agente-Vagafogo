@@ -2,7 +2,12 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const {
   buildSiteChatRedirectUrl,
+  buildReservationUrl,
+  chooseWhatsAppDestination,
+  buildChoiceMessage,
   buildSiteChatRedirectMessage,
+  buildSelfServiceMessage,
+  buildCallMessage,
   buildHumanHandoffMessage,
 } = require("../siteChatRedirect");
 
@@ -14,6 +19,7 @@ test("leva o telefone do contato para o chat oficial do site", () => {
   assert.equal(result.origin, "https://vagafogo.com.br");
   assert.equal(result.searchParams.get("atendimento"), "1");
   assert.equal(result.searchParams.get("origem"), "whatsapp");
+  assert.equal(result.searchParams.get("source_channel"), "whatsapp");
   assert.equal(result.searchParams.get("telefone"), "5562992225471");
 });
 
@@ -23,15 +29,69 @@ test("preserva parametros configurados no endereco base", () => {
   assert.equal(result.searchParams.get("telefone"), "5562992225471");
 });
 
+test("pergunta a preferencia quando ainda nao esta clara", () => {
+  assert.equal(chooseWhatsAppDestination([{ text: "Bom dia" }]), "choice");
+  assert.match(buildChoiceMessage(), /Como você prefere seguir/);
+  assert.match(buildChoiceMessage(), /das 08h às 17h/);
+});
+
+test("oferece duas formas de reservar quando o pedido ainda nao especifica como", () => {
+  assert.equal(chooseWhatsAppDestination([{ text: "Quero fazer uma reserva" }]), "reservation_choice");
+  assert.match(buildChoiceMessage("reservation_choice"), /Comigo, passo a passo/);
+  assert.match(buildChoiceMessage("reservation_choice"), /Preenchendo você mesmo/);
+});
+
+test("interpreta as escolhas de acordo com a pergunta feita", () => {
+  assert.equal(chooseWhatsAppDestination([{ text: "1" }], "choice"), "questions");
+  assert.equal(chooseWhatsAppDestination([{ text: "2" }], "choice"), "assisted");
+  assert.equal(chooseWhatsAppDestination([{ text: "3" }], "choice"), "self_service");
+  assert.equal(chooseWhatsAppDestination([{ text: "1" }], "reservation_choice"), "assisted");
+  assert.equal(chooseWhatsAppDestination([{ text: "2" }], "reservation_choice"), "self_service");
+  assert.equal(chooseWhatsAppDestination([{ text: "2" }]), "choice");
+});
+
+test("entende mensagens agrupadas e escolhas ditas naturalmente", () => {
+  assert.equal(chooseWhatsAppDestination([{ text: "Quanto custa a trilha?" }, { text: "Tem fotos?" }]), "questions");
+  assert.equal(chooseWhatsAppDestination([{ text: "Quero reservar com você" }]), "assisted");
+  assert.equal(chooseWhatsAppDestination([{ text: "Prefiro preencher a reserva sozinho" }]), "self_service");
+  assert.equal(chooseWhatsAppDestination([{ text: "Quero reservar pelo site" }]), "self_service");
+  assert.equal(chooseWhatsAppDestination([{ text: "Quero preencher sozinho" }], "reservation_choice"), "self_service");
+  assert.equal(chooseWhatsAppDestination([{ text: "Quero conversar com a Jatobá" }]), "questions");
+  assert.equal(chooseWhatsAppDestination([{ text: "Aceita PIX?" }]), "questions");
+  assert.equal(chooseWhatsAppDestination([{ text: "Minha reserva está confirmada?" }]), "questions");
+});
+
+test("pedido de chamada orienta diretamente sobre o horario", () => {
+  assert.equal(chooseWhatsAppDestination([{ text: "Posso ligar para vocês?" }]), "call");
+  assert.match(buildCallMessage(), /botão de chamada deste mesmo WhatsApp/);
+  assert.match(buildCallMessage(), /das 08h às 17h/);
+});
+
+test("leva a reserva por conta propria para a pagina oficial com origem identificada", () => {
+  const result = new URL(buildReservationUrl("https://vagafogo.com.br/?atendimento=1&origem=whatsapp"));
+  assert.equal(result.pathname, "/reservar");
+  assert.equal(result.searchParams.get("source_channel"), "whatsapp");
+  const message = buildSelfServiceMessage(result.toString());
+  assert.match(message, /página oficial/);
+  assert.match(message, /das 08h às 17h/);
+  assert.ok(message.includes(result.toString()));
+});
+
 test("orienta com gentileza para o chat do site e para a ligacao humana", () => {
   const url = buildSiteChatRedirectUrl("https://vagafogo.com.br/", "5562992225471");
   const message = buildSiteChatRedirectMessage(url, true);
   assert.match(message, /Eu sou a Jatobá/);
-  assert.match(message, /chat do site oficial/);
-  assert.match(message, /seu WhatsApp já estará preenchido/);
+  assert.match(message, /chat do nosso site oficial/);
+  assert.match(message, /Seu WhatsApp já estará preenchido/);
   assert.match(message, /ligar pelo botão de chamada deste mesmo WhatsApp/);
-  assert.match(message, /atendimento por chamada é das 08h às 17h/);
+  assert.match(message, /das 08h às 17h/);
   assert.ok(message.indexOf(url) < message.indexOf("📞"));
+});
+
+test("reserva guiada explica que a Jatobá acompanha cada etapa", () => {
+  const message = buildSiteChatRedirectMessage("https://vagafogo.com.br/?atendimento=1", true, "assisted");
+  assert.match(message, /fazer sua reserva com você, uma etapa de cada vez/);
+  assert.match(message, /das 08h às 17h/);
 });
 
 test("nao promete telefone preenchido quando ele nao foi identificado", () => {

@@ -68,7 +68,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-14.4-conversational-site-chat";
+const BUILD = "2026-10-15.1-whatsapp-choice-routing";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -76,7 +76,16 @@ const BACKEND_URL = stripQuotes(process.env.BACKEND_URL || "");
 const MAIN_BACKEND_URL = stripQuotes(process.env.MAIN_BACKEND_URL || "").replace(/\/+$/, "");
 const WEB_CHAT_REDIRECT_ENABLED = envFlag("WEB_CHAT_REDIRECT_ENABLED", true);
 const WEB_CHAT_URL = stripQuotes(process.env.WEB_CHAT_URL || "https://vagafogo.com.br/?atendimento=1&origem=whatsapp");
-const { buildSiteChatRedirectUrl, buildSiteChatRedirectMessage, buildHumanHandoffMessage } = require("./siteChatRedirect");
+const {
+  buildSiteChatRedirectUrl,
+  buildReservationUrl,
+  chooseWhatsAppDestination,
+  buildChoiceMessage,
+  buildSiteChatRedirectMessage,
+  buildSelfServiceMessage,
+  buildCallMessage,
+  buildHumanHandoffMessage,
+} = require("./siteChatRedirect");
 // Deve ficar ACIMA do pior caso do backend: DEEPSEEK_TIMEOUT_S (default 30s)
 // vezes ate 3 tentativas (retry em erro de conexao/resposta cortada por
 // tokens) = ate ~90s. Sem essa folga o bot desiste e manda "erro" antes do
@@ -1755,13 +1764,26 @@ async function answerWithBackend(remoteJid, currentMessages) {
   }
 }
 
-async function answerWithSiteRedirect(remoteJid) {
+async function answerWithSiteRedirect(remoteJid, texts) {
   if (await getContactMode(remoteJid) !== "bot") return;
   const phone = realPhone(remoteJid);
-  const bucket = Math.floor(Date.now() / (6 * 60 * 60 * 1000));
-  const requestId = `site-chat-redirect:${phone || remoteJid}:${bucket}`.slice(0, 160);
+  const history = await conv.getMessages(remoteJid);
+  const lastReply = [...history].reverse().find((message) => ["bot", "agent"].includes(message.from));
+  const choiceKind = lastReply?.sourceId?.startsWith("site-chat-reservation_choice:")
+    ? "reservation_choice"
+    : lastReply?.sourceId?.startsWith("site-chat-choice:") ? "choice" : "";
+  const awaitingChoice = Date.now() - Number(lastReply?.ts || 0) <= 6 * 60 * 60 * 1000 ? choiceKind : "";
+  const destination = chooseWhatsAppDestination(texts, awaitingChoice);
+  const bucket = Math.floor(Date.now() / (15 * 60 * 1000));
+  const requestId = `site-chat-${destination}:${phone || remoteJid}:${bucket}`.slice(0, 160);
   const siteChatUrl = buildSiteChatRedirectUrl(WEB_CHAT_URL, phone);
-  const text = buildSiteChatRedirectMessage(siteChatUrl, Boolean(phone));
+  const text = destination === "call"
+    ? buildCallMessage()
+    : destination === "self_service"
+    ? buildSelfServiceMessage(buildReservationUrl(WEB_CHAT_URL))
+    : destination === "choice" || destination === "reservation_choice"
+      ? buildChoiceMessage(destination)
+      : buildSiteChatRedirectMessage(siteChatUrl, Boolean(phone), destination);
   const sent = await sendRecordedText(remoteJid, text, "bot", requestId, [], phone);
   if (!sent.ok) {
     console.error("[SITE-CHAT] Falha ao enviar redirecionamento:", sent.error);
@@ -1841,7 +1863,7 @@ async function flushPendingReplies(jid) {
       if (LOG_LIFECYCLE) console.log("[PAUSED] Resposta automatica impedida:", { jid, mode });
       return;
     }
-    if (WEB_CHAT_REDIRECT_ENABLED) await answerWithSiteRedirect(jid);
+    if (WEB_CHAT_REDIRECT_ENABLED) await answerWithSiteRedirect(jid, texts);
     else await answerWithBackend(jid, texts);
   } finally {
     p.processing = false;
