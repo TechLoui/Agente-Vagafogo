@@ -76,7 +76,7 @@ const BACKEND_URL = stripQuotes(process.env.BACKEND_URL || "");
 const MAIN_BACKEND_URL = stripQuotes(process.env.MAIN_BACKEND_URL || "").replace(/\/+$/, "");
 const WEB_CHAT_REDIRECT_ENABLED = envFlag("WEB_CHAT_REDIRECT_ENABLED", true);
 const WEB_CHAT_URL = stripQuotes(process.env.WEB_CHAT_URL || "https://vagafogo.com.br/?atendimento=1&origem=whatsapp");
-const { buildSiteChatRedirectUrl } = require("./siteChatRedirect");
+const { buildSiteChatRedirectUrl, buildSiteChatRedirectMessage, buildHumanHandoffMessage } = require("./siteChatRedirect");
 // Deve ficar ACIMA do pior caso do backend: DEEPSEEK_TIMEOUT_S (default 30s)
 // vezes ate 3 tentativas (retry em erro de conexao/resposta cortada por
 // tokens) = ate ~90s. Sem essa folga o bot desiste e manda "erro" antes do
@@ -1215,7 +1215,8 @@ async function activateHumanHandoff(remoteJid, phone, contactName, handoffValue)
 }
 
 async function handoffRequestedByCustomer(remoteJid, phone, contactName) {
-  const confirmation = "Claro! Encaminhei seu atendimento para nossa equipe. Assim que alguém estiver disponível, continuará por aqui com as informações que você já enviou.";
+  const siteChatUrl = buildSiteChatRedirectUrl(WEB_CHAT_URL, phone);
+  const confirmation = buildHumanHandoffMessage(siteChatUrl);
   await activateHumanHandoff(
     remoteJid,
     phone,
@@ -1760,14 +1761,7 @@ async function answerWithSiteRedirect(remoteJid) {
   const bucket = Math.floor(Date.now() / (6 * 60 * 60 * 1000));
   const requestId = `site-chat-redirect:${phone || remoteJid}:${bucket}`.slice(0, 160);
   const siteChatUrl = buildSiteChatRedirectUrl(WEB_CHAT_URL, phone);
-  const text = [
-    "Olá! Agora o atendimento com a Jatobá é feito diretamente no site oficial da Fazenda Vagafogo. 🌿",
-    "",
-    "Por lá você pode tirar dúvidas, consultar disponibilidade e concluir sua reserva:",
-    siteChatUrl,
-    "",
-    "Toque no link para continuar. Seu número já estará preenchido, e a Jatobá pedirá somente os dados necessários ao longo da conversa.",
-  ].join("\n");
+  const text = buildSiteChatRedirectMessage(siteChatUrl, Boolean(phone));
   const sent = await sendRecordedText(remoteJid, text, "bot", requestId, [], phone);
   if (!sent.ok) {
     console.error("[SITE-CHAT] Falha ao enviar redirecionamento:", sent.error);

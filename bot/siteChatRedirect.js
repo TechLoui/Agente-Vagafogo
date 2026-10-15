@@ -12,4 +12,30 @@ function buildSiteChatRedirectUrl(baseUrl, phone) {
   }
 }
 
-module.exports = { buildSiteChatRedirectUrl };
+function buildSiteChatRedirectMessage(url, hasPhone) {
+  return [
+    "Olá! Eu sou a Jatobá, atendente da Fazenda Vagafogo. 🌿",
+    "",
+    "Para te atender com atenção e organizar sua reserva, nossa conversa acontece no chat do site oficial. Por lá você pode tirar dúvidas, ver fotos, consultar vagas e concluir sua reserva com segurança:",
+    url,
+    "",
+    hasPhone
+      ? "É só tocar no link: seu WhatsApp já estará preenchido, e eu vou te guiando uma etapa de cada vez. 💚"
+      : "É só tocar no link: eu vou te guiando uma etapa de cada vez. 💚",
+    "",
+    "📞 Prefere falar com uma pessoa da equipe? Você pode ligar pelo botão de chamada deste mesmo WhatsApp.",
+  ].join("\n");
+}
+
+function buildHumanHandoffMessage(url) {
+  return [
+    "Claro! Se preferir falar com uma pessoa da equipe, pode ligar pelo botão de chamada aqui neste WhatsApp. 📞",
+    "",
+    "Também sinalizei seu pedido para a equipe. Se preferir continuar por mensagem, ela poderá responder por aqui quando estiver disponível.",
+    "",
+    "Para dúvidas e reservas com a Jatobá, o atendimento acontece no chat do site oficial: 🌿",
+    url,
+  ].join("\n");
+}
+
+module.exports = { buildSiteChatRedirectUrl, buildSiteChatRedirectMessage, buildHumanHandoffMessage };
