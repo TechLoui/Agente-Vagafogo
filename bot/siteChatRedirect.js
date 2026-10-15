@@ -32,6 +32,21 @@ function normalizeChoice(value) {
     .trim();
 }
 
+function recentChoiceKind(messages, currentTime = Date.now()) {
+  const cutoff = currentTime - 6 * 60 * 60 * 1000;
+  for (let index = (messages?.length || 0) - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message?.from === "agent") return "";
+    if (message?.from !== "bot") continue;
+    if (Number(message.ts || 0) < cutoff) return "";
+    const sourceId = String(message.sourceId || "");
+    if (sourceId.startsWith("site-chat-reservation_choice:")) return "reservation_choice";
+    if (sourceId.startsWith("site-chat-choice:")) return "choice";
+    if (!sourceId.startsWith("site-chat-")) return "";
+  }
+  return "";
+}
+
 function chooseWhatsAppDestination(messages, awaitingChoice = "") {
   const text = normalizeChoice(Array.isArray(messages)
     ? messages.map((message) => typeof message === "string" ? message : message?.text || "").join(" ")
@@ -89,10 +104,14 @@ function buildChoiceMessage(kind = "choice") {
   ].join("\n");
 }
 
-function buildSiteChatRedirectMessage(url, hasPhone, purpose = "questions") {
+function buildSiteChatRedirectMessage(url, hasPhone, purpose = "questions", alreadyIntroduced = false) {
   const introduction = purpose === "assisted"
-    ? "Claro! Eu sou a Jatobá, da Fazenda Vagafogo. 🌿 Posso fazer sua reserva com você, uma etapa de cada vez, pelo chat do nosso site oficial. Por lá conseguimos escolher a experiência, conferir as vagas e concluir a reserva com segurança:"
-    : "Claro! Eu sou a Jatobá, atendente da Fazenda Vagafogo. 🌿 Posso tirar suas dúvidas, mostrar fotos e ajudar você a escolher a melhor experiência pelo chat do nosso site oficial:";
+    ? alreadyIntroduced
+      ? "Claro! 🌿 Posso acompanhar sua reserva, passo a passo, pelo chat do nosso site oficial. Por lá, escolhemos a experiência, conferimos as vagas e concluímos com segurança:"
+      : "Claro! Eu sou a Jatobá, da Fazenda Vagafogo. 🌿 Posso fazer sua reserva com você, uma etapa de cada vez, pelo chat do nosso site oficial. Por lá conseguimos escolher a experiência, conferir as vagas e concluir a reserva com segurança:"
+    : alreadyIntroduced
+      ? "Claro! 🌿 Posso tirar suas dúvidas, mostrar fotos e ajudar você a escolher a melhor experiência pelo chat do nosso site oficial:"
+      : "Claro! Eu sou a Jatobá, atendente da Fazenda Vagafogo. 🌿 Posso tirar suas dúvidas, mostrar fotos e ajudar você a escolher a melhor experiência pelo chat do nosso site oficial:";
   return [
     introduction,
     url,
@@ -134,6 +153,7 @@ function buildHumanHandoffMessage(url) {
 module.exports = {
   buildSiteChatRedirectUrl,
   buildReservationUrl,
+  recentChoiceKind,
   chooseWhatsAppDestination,
   buildChoiceMessage,
   buildSiteChatRedirectMessage,

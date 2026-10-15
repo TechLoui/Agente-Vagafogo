@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const {
   buildSiteChatRedirectUrl,
   buildReservationUrl,
+  recentChoiceKind,
   chooseWhatsAppDestination,
   buildChoiceMessage,
   buildSiteChatRedirectMessage,
@@ -50,6 +51,32 @@ test("interpreta as escolhas de acordo com a pergunta feita", () => {
   assert.equal(chooseWhatsAppDestination([{ text: "2" }]), "choice");
 });
 
+test("mantem o menu ao trocar de opcao depois de receber um link", () => {
+  const now = Date.now();
+  const history = [
+    { from: "bot", sourceId: "site-chat-choice:cliente:1", ts: now - 4 * 60 * 1000 },
+    { from: "client", text: "1", ts: now - 3 * 60 * 1000 },
+    { from: "bot", sourceId: "site-chat-questions:cliente:1", ts: now - 2 * 60 * 1000 },
+    { from: "client", text: "2", ts: now - 60 * 1000 },
+  ];
+  assert.equal(recentChoiceKind(history, now), "choice");
+  assert.equal(chooseWhatsAppDestination([{ text: "2" }], recentChoiceKind(history, now)), "assisted");
+  assert.equal(chooseWhatsAppDestination([{ text: "3" }], recentChoiceKind(history, now)), "self_service");
+  assert.equal(recentChoiceKind([...history, { from: "agent", text: "Vou ajudar", ts: now }], now), "");
+  assert.equal(recentChoiceKind(history, now + 7 * 60 * 60 * 1000), "");
+});
+
+test("usa o menu de reserva mais recente, mesmo apos um link", () => {
+  const now = Date.now();
+  const history = [
+    { from: "bot", sourceId: "site-chat-choice:cliente:1", ts: now - 10_000 },
+    { from: "bot", sourceId: "site-chat-reservation_choice:cliente:2", ts: now - 5_000 },
+    { from: "bot", sourceId: "site-chat-assisted:cliente:2", ts: now - 1_000 },
+  ];
+  assert.equal(recentChoiceKind(history, now), "reservation_choice");
+  assert.equal(chooseWhatsAppDestination([{ text: "2" }], recentChoiceKind(history, now)), "self_service");
+});
+
 test("entende mensagens agrupadas e escolhas ditas naturalmente", () => {
   assert.equal(chooseWhatsAppDestination([{ text: "Quanto custa a trilha?" }, { text: "Tem fotos?" }]), "questions");
   assert.equal(chooseWhatsAppDestination([{ text: "Quero reservar com você" }]), "assisted");
@@ -92,6 +119,12 @@ test("reserva guiada explica que a Jatobá acompanha cada etapa", () => {
   const message = buildSiteChatRedirectMessage("https://vagafogo.com.br/?atendimento=1", true, "assisted");
   assert.match(message, /fazer sua reserva com você, uma etapa de cada vez/);
   assert.match(message, /das 08h às 17h/);
+});
+
+test("nao repete a apresentacao depois que o menu ja apresentou a Jatobá", () => {
+  const message = buildSiteChatRedirectMessage("https://vagafogo.com.br/?atendimento=1", true, "assisted", true);
+  assert.match(message, /acompanhar sua reserva, passo a passo/);
+  assert.doesNotMatch(message, /Eu sou a Jatobá/);
 });
 
 test("nao promete telefone preenchido quando ele nao foi identificado", () => {

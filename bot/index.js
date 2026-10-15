@@ -68,7 +68,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-15.2-seven-day-history";
+const BUILD = "2026-10-15.3-choice-context";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -79,6 +79,7 @@ const WEB_CHAT_URL = stripQuotes(process.env.WEB_CHAT_URL || "https://vagafogo.c
 const {
   buildSiteChatRedirectUrl,
   buildReservationUrl,
+  recentChoiceKind,
   chooseWhatsAppDestination,
   buildChoiceMessage,
   buildSiteChatRedirectMessage,
@@ -1768,14 +1769,13 @@ async function answerWithSiteRedirect(remoteJid, texts) {
   if (await getContactMode(remoteJid) !== "bot") return;
   const phone = realPhone(remoteJid);
   const history = await conv.getMessages(remoteJid);
-  const lastReply = [...history].reverse().find((message) => ["bot", "agent"].includes(message.from));
-  const choiceKind = lastReply?.sourceId?.startsWith("site-chat-reservation_choice:")
-    ? "reservation_choice"
-    : lastReply?.sourceId?.startsWith("site-chat-choice:") ? "choice" : "";
-  const awaitingChoice = Date.now() - Number(lastReply?.ts || 0) <= 6 * 60 * 60 * 1000 ? choiceKind : "";
+  // O link enviado apos a primeira escolha nao encerra o menu: a pessoa pode
+  // mudar de opcao respondendo apenas "2" ou "3" na mensagem seguinte.
+  const awaitingChoice = recentChoiceKind(history);
   const destination = chooseWhatsAppDestination(texts, awaitingChoice);
   const bucket = Math.floor(Date.now() / (15 * 60 * 1000));
-  const requestId = `site-chat-${destination}:${phone || remoteJid}:${bucket}`.slice(0, 160);
+  const lastClient = [...history].reverse().find((message) => message.from === "client");
+  const requestId = `site-chat-${destination}:${phone || remoteJid}:${lastClient?.sourceId || lastClient?.id || bucket}`.slice(0, 160);
   const siteChatUrl = buildSiteChatRedirectUrl(WEB_CHAT_URL, phone);
   const text = destination === "call"
     ? buildCallMessage()
@@ -1783,7 +1783,7 @@ async function answerWithSiteRedirect(remoteJid, texts) {
     ? buildSelfServiceMessage(buildReservationUrl(WEB_CHAT_URL))
     : destination === "choice" || destination === "reservation_choice"
       ? buildChoiceMessage(destination)
-      : buildSiteChatRedirectMessage(siteChatUrl, Boolean(phone), destination);
+      : buildSiteChatRedirectMessage(siteChatUrl, Boolean(phone), destination, history.some((message) => message.from === "bot"));
   const sent = await sendRecordedText(remoteJid, text, "bot", requestId, [], phone);
   if (!sent.ok) {
     console.error("[SITE-CHAT] Falha ao enviar redirecionamento:", sent.error);
