@@ -68,7 +68,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-15.1-whatsapp-choice-routing";
+const BUILD = "2026-10-15.2-seven-day-history";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -2599,7 +2599,7 @@ app.get("/api/whatsapp/status", requireUserOrService, (req, res) => {
     },
     privacy: {
       conversationStorage: "temporary_firestore",
-      ttlSeconds: Math.max(15 * 60, Number(process.env.ACTIVE_SESSION_TTL_SECONDS || 7 * 24 * 60 * 60)),
+      ttlSeconds: Math.round(conv.SESSION_TTL_MS / 1000),
       firestoreMessages: true,
       mediaBinariesStored: false,
     },
