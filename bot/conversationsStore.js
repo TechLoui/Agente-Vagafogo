@@ -11,10 +11,7 @@ const { randomUUID } = require("crypto");
 const { initFirebase } = require("./firebaseAuthState");
 
 const MAX_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
-const requestedTtlMs = Number(process.env.ACTIVE_SESSION_TTL_SECONDS || 7 * 24 * 60 * 60) * 1000;
-const SESSION_TTL_MS = Number.isFinite(requestedTtlMs)
-  ? Math.max(15 * 60 * 1000, Math.min(MAX_RETENTION_MS, requestedTtlMs))
-  : MAX_RETENTION_MS;
+const SESSION_TTL_MS = MAX_RETENTION_MS;
 const MAX_MESSAGES_PER_SESSION = Math.max(
   20,
   Number(process.env.ACTIVE_SESSION_MAX_MESSAGES || 120)
