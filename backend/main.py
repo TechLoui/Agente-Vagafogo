@@ -1224,7 +1224,7 @@ def _message_requests_separate_pix_page(message: str) -> bool:
 def _payment_method_from_message(message: str) -> str:
     """Interpret an explicit payment choice without delegating the critical step to the LLM."""
     normalized = _normalized_customer_message(message)
-    if not normalized or "?" in str(message or ""):
+    if not normalized:
         return ""
     mentions_pix = bool(re.search(r"\b(pix|qr(?: code)?|copia e cola)\b", normalized))
     mentions_card = bool(re.search(r"\b(cartao|credito|cartao de credito)\b", normalized))
@@ -1232,13 +1232,23 @@ def _payment_method_from_message(message: str) -> str:
         return ""
     if re.search(r"\b(nao|nao quero|nao pode|sem)\b.{0,20}\b(pix|cartao|credito)\b", normalized):
         return ""
+    if "?" in str(message or "") and not re.search(
+        r"\b(prefiro|quero|escolho|opto|pode ser|vamos de|vou pagar|pago com)\b"
+        r"|\b(pode|poderia|consegue)\s+(?:me\s+)?(?:enviar|mandar|gerar)\b",
+        normalized,
+    ):
+        # "Aceita PIX?" e uma duvida; "Prefiro PIX. Pode enviar o QR?" e
+        # uma escolha explicita mesmo que a segunda frase seja uma pergunta.
+        return ""
     return "PIX" if mentions_pix else "CREDIT_CARD"
 
 
 def _message_requests_payment_retry(message: str) -> bool:
     normalized = _normalized_customer_message(message)
     return bool(re.search(
-        r"\b(tenta|tente|tentar|pode tentar|tenta de novo|tente novamente|novamente|de novo|gerar de novo|reenviar|manda de novo)\b",
+        r"\b(tenta|tente|tentar|pode tentar|tenta de novo|tente novamente|novamente|de novo|gerar de novo|reenviar|manda de novo)\b"
+        r"|\b(?:esperando|aguardando)\b.{0,40}\b(?:pix|codigo|qr|copia e cola)\b"
+        r"|\bno aguardo\b",
         normalized,
     ))
 
@@ -2947,7 +2957,9 @@ def ask(req: AskRequest) -> AskResponse:
             try:
                 delivered = _restore_existing_pix_delivery(state, session_id, req.mode) if should_resend_pix else False
                 if not delivered:
-                    _execute_agent_tool("criar_pix", {}, state, session_id, req.mode)
+                    pix_result = _execute_agent_tool("criar_pix", {}, state, session_id, req.mode)
+                else:
+                    pix_result = {}
                 if state.forced_reply and state.outbound_media:
                     answer = state.forced_reply
                     state.forced_reply = None
@@ -2958,14 +2970,43 @@ def ask(req: AskRequest) -> AskResponse:
                         media=state.outbound_media,
                         mensagens_adicionais=state.followup_messages,
                     )
+                if pix_result.get("simulado") is True and state.forced_reply:
+                    answer = state.forced_reply
+                    state.forced_reply = None
+                elif isinstance(pix_result.get("disponibilidade"), dict) and pix_result["disponibilidade"].get("disponivel") is False:
+                    answer = (
+                        "🌼 Ao conferir novamente, essa vaga não está mais disponível. "
+                        "Não gerei um PIX. Posso verificar outro horário ou outra data para você."
+                    )
+                elif pix_result.get("requisitosPendentes"):
+                    answer = (
+                        "🌼 Ainda falta confirmar um dado da reserva antes do PIX. "
+                        "Vou conferir o que falta para seguirmos, sem criar outra cobrança."
+                    )
+                else:
+                    answer = (
+                        "🌼 Ainda não consegui enviar o código PIX. Seus dados continuam salvos. "
+                        "Posso tentar recuperá-lo sem refazer a reserva."
+                    )
+                state.messages.append({"role": "assistant", "content": answer})
+                return AskResponse(
+                    resposta=answer,
+                    session_id=session_id,
+                    booking_ui=_site_booking_ui(state) if req.mode == "site" else None,
+                )
             except Exception as exc:
                 print(f"[payment] Falha ao gerar ou recuperar PIX: {str(exc)[:500]}")
                 answer = (
-                    "🌼 Ainda não consegui concluir o envio do PIX. Seus dados continuam salvos e a próxima tentativa "
-                    "reaproveitará a mesma cobrança, sem duplicar a reserva e sem você precisar repetir as informações."
+                    "🌼 Ainda não consegui enviar o código PIX. Seus dados continuam salvos. "
+                    "Pode pedir uma nova tentativa; vou conferir se já existe uma cobrança "
+                    "para esta reserva antes de gerar outra."
                 )
                 state.messages.append({"role": "assistant", "content": answer})
-                return AskResponse(resposta=answer, session_id=session_id)
+                return AskResponse(
+                    resposta=answer,
+                    session_id=session_id,
+                    booking_ui=_site_booking_ui(state) if req.mode == "site" else None,
+                )
 
         should_generate_card = (
             selected_payment_method == "CREDIT_CARD"

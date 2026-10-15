@@ -129,9 +129,19 @@ class ReservationFlowTests(unittest.TestCase):
 
     def test_payment_choice_and_retry_are_detected_deterministically(self):
         self.assertEqual(main._payment_method_from_message("pode ser PIX"), "PIX")
+        self.assertEqual(
+            main._payment_method_from_message("Prefiro pagar por PIX. Pode enviar o QR Code e o copia e cola?"),
+            "PIX",
+        )
+        self.assertEqual(main._payment_method_from_message("Pode me enviar o QR Code do PIX?"), "PIX")
+        self.assertEqual(main._payment_method_from_message("Pagar por pix"), "PIX")
         self.assertEqual(main._payment_method_from_message("Cartão de crédito!"), "CREDIT_CARD")
         self.assertEqual(main._payment_method_from_message("Aceita PIX?"), "")
+        self.assertEqual(main._payment_method_from_message("Qual o valor no PIX?"), "")
+        self.assertEqual(main._payment_method_from_message("Como faço para pagar por PIX?"), "")
         self.assertTrue(main._message_requests_payment_retry("Pode tentar novamente"))
+        self.assertTrue(main._message_requests_payment_retry("Estou esperando o código PIX"))
+        self.assertTrue(main._message_requests_payment_retry("No aguardo"))
         self.assertFalse(main._message_requests_payment_retry("Pode ser PIX"))
 
     def test_pix_delivery_has_three_separate_parts(self):
@@ -147,6 +157,18 @@ class ReservationFlowTests(unittest.TestCase):
         self.assertEqual(state.forced_reply, "00020126330014br.gov.bcb.pix")
         self.assertEqual(len(state.followup_messages), 1)
         self.assertIn("confirmação será enviada automaticamente", state.followup_messages[0])
+
+    def test_existing_pix_is_recovered_without_creating_another_charge(self):
+        state = main.SessionState()
+        state.reservation_draft = {
+            "reservaId": "reserva-existente",
+            "pagamentoId": "pagamento-existente",
+            "pixCopiaCola": "00020126330014br.gov.bcb.pix",
+        }
+        with patch.object(main, "_vagafogo_request", side_effect=AssertionError("não criar outra cobrança")):
+            self.assertTrue(main._restore_existing_pix_delivery(state, "site_teste", "site"))
+        self.assertEqual(state.outbound_media["pixPayload"], "00020126330014br.gov.bcb.pix")
+        self.assertEqual(state.forced_reply, "00020126330014br.gov.bcb.pix")
 
     def test_pix_creation_revalidates_after_restart_and_prepares_delivery(self):
         state = main.SessionState(verified_phone="5562999999999")
