@@ -1,10 +1,76 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import main
 
 
 class ReservationFlowTests(unittest.TestCase):
+    def test_whatsapp_information_mode_greets_without_a_numbered_menu(self):
+        phone = "5562999999888"
+        with patch.object(main, "_load_operator_context", return_value={}), \
+                patch.object(main, "deepseek_chat") as ai:
+            response = main.ask(main.AskRequest(pergunta="Bom dia", telefone=phone, mode="whatsapp", information_only=True))
+        self.assertIn("Eu sou a Jatobá", response.resposta)
+        self.assertIn("Como posso te ajudar?", response.resposta)
+        self.assertNotIn("1.", response.resposta)
+        ai.assert_not_called()
+        main.sessions.pop(f"whatsapp_{phone}", None)
+
+    def test_whatsapp_booking_goes_to_site_without_collecting_payment(self):
+        phone = "5562999999889"
+        with patch.object(main, "_load_operator_context", return_value={}), \
+                patch.object(main, "_save_lead_snapshot"), \
+                patch.object(main, "deepseek_chat") as ai:
+            response = main.ask(main.AskRequest(pergunta="Quero reservar o brunch para amanhã", telefone=phone, mode="whatsapp", information_only=True))
+        self.assertIn("https://vagafogo.com.br/reservar", response.resposta)
+        self.assertNotIn("CPF", response.resposta)
+        self.assertNotIn("1.", response.resposta)
+        ai.assert_not_called()
+        main.sessions.pop(f"whatsapp_{phone}", None)
+
+    def test_whatsapp_questions_use_only_information_tools(self):
+        phone = "5562999999890"
+        with patch.object(main, "_load_operator_context", return_value={}), \
+                patch.object(main, "_save_lead_snapshot"), \
+                patch.object(main, "deepseek_chat", return_value="Claro! Posso explicar a experiência.") as ai:
+            response = main.ask(main.AskRequest(pergunta="Qual o valor da experiência?", telefone=phone, mode="whatsapp", information_only=True))
+        self.assertIn("Posso explicar", response.resposta)
+        allowed = ai.call_args.kwargs["allowed_tool_names"]
+        self.assertIn("listar_experiencias", allowed)
+        self.assertNotIn("criar_pix", allowed)
+        self.assertNotIn("gerar_link_cartao", allowed)
+        main.sessions.pop(f"whatsapp_{phone}", None)
+
+    def test_information_mode_rejects_payment_tool_even_if_model_requests_it(self):
+        requested_payment = Mock(status_code=200, text="")
+        requested_payment.json.return_value = {"choices": [{"message": {"content": "", "tool_calls": [
+            {"id": "call-1", "function": {"name": "criar_pix", "arguments": "{}"}}
+        ]}}]}
+        final_answer = Mock(status_code=200, text="")
+        final_answer.json.return_value = {"choices": [{"message": {"content": "Posso tirar sua dúvida."}}]}
+        with patch.object(main, "DEEPSEEK_API_KEY", "test"), \
+                patch.object(main.requests, "post", side_effect=[requested_payment, final_answer]), \
+                patch.object(main, "_execute_agent_tool") as execute:
+            answer = main.deepseek_chat("Atendimento informativo", [{"role": "user", "content": "Olá"}],
+                                        main.SessionState(), "whatsapp_5562999999890", "whatsapp",
+                                        allowed_tool_names={"listar_experiencias"})
+        self.assertEqual(answer, "Posso tirar sua dúvida.")
+        execute.assert_not_called()
+
+    def test_whatsapp_assisted_booking_opens_site_chat_with_phone(self):
+        link = main._whatsapp_booking_link("Quero reservar com você, passo a passo", "5562999999891")
+        self.assertIn("atendimento=1", link)
+        self.assertIn("telefone=5562999999891", link)
+        self.assertNotIn("WhatsApp já vai preenchido", main._whatsapp_booking_reply("Quero reservar com você", "", False))
+
+    def test_existing_reservation_is_not_treated_as_new_booking(self):
+        self.assertTrue(main._whatsapp_existing_reservation_context("Tenho uma reserva para amanhã"))
+        self.assertTrue(main._whatsapp_existing_reservation_context("Quero mudar minha reserva para amanhã"))
+        self.assertFalse(main._whatsapp_existing_reservation_context("Quero fazer uma reserva para amanhã"))
+        self.assertFalse(main._whatsapp_new_booking_intent("Quero mudar minha reserva para amanhã"))
+        self.assertTrue(main._whatsapp_new_booking_intent("Me ajuda a reservar o brunch?"))
+        self.assertTrue(main._whatsapp_new_booking_intent("Quero fazer a reserva contigo"))
+
     def test_customer_reservation_lookup_does_not_claim_pending_is_confirmed(self):
         reply = main._customer_reservation_lookup_reply({
             "encontrada": True, "situacao": "aguardando_pagamento",

@@ -2311,6 +2311,7 @@ def deepseek_chat(
     state: SessionState,
     session_id: str,
     mode: str,
+    allowed_tool_names: Optional[set[str]] = None,
 ) -> str:
     if not DEEPSEEK_API_KEY:
         raise HTTPException(status_code=500, detail="DEEPSEEK_API_KEY not configured")
@@ -2325,7 +2326,7 @@ def deepseek_chat(
         payload = {
             "model": DEEPSEEK_MODEL,
             "messages": messages,
-            "tools": AGENT_TOOLS,
+            "tools": [tool for tool in AGENT_TOOLS if allowed_tool_names is None or tool["function"]["name"] in allowed_tool_names],
             "tool_choice": "auto",
             "max_tokens": DEEPSEEK_MAX_TOKENS,
             "temperature": DEEPSEEK_TEMPERATURE,
@@ -2376,6 +2377,8 @@ def deepseek_chat(
                             "resultadoReutilizado": True,
                             "orientacaoFluxo": "Esta ferramenta ja foi executada com os mesmos dados. Nao a chame novamente; produza a resposta final ou siga a proxima etapa.",
                         }
+                    elif allowed_tool_names is not None and tool_name not in allowed_tool_names:
+                        result = {"error": "ferramenta_indisponivel_neste_canal"}
                     else:
                         result = _execute_agent_tool(tool_name, arguments, state, session_id, mode)
                         tool_result_cache[signature] = result
@@ -2580,6 +2583,7 @@ class AskRequest(BaseModel):
     resposta_interativa: Optional[Dict[str, Any]] = None
     mode: str = Field("test", pattern="^(test|whatsapp|site)$")
     internal_test: bool = False
+    information_only: bool = False
 
 
 class AskResponse(BaseModel):
@@ -2611,7 +2615,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-14.4-conversational-site-chat",
+        "build": "2026-10-16.1-conversational-whatsapp-info",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -2787,6 +2791,145 @@ def api_enviar(jid: str, req: EnviarRequest) -> Dict[str, Any]:
     return {"ok": True}
 
 
+WHATSAPP_INFORMATION_TOOLS = {
+    "listar_experiencias",
+    "enviar_fotos_galeria",
+    "consultar_reserva_cliente",
+    "registrar_lead",
+    "encaminhar_atendimento_humano",
+}
+
+
+def _whatsapp_existing_reservation_context(message: str) -> bool:
+    normalized = _normalized_customer_message(message)
+    return bool(re.search(
+        r"\b(minha|nossa|tenho|temos|tenho uma|temos uma|ja fiz|ja fiz uma|fiz uma) reserva\b|\breserva (confirmada|paga|feita)\b",
+        normalized,
+    ))
+
+
+def _whatsapp_new_booking_intent(message: str) -> bool:
+    if _message_explicitly_rejects_booking(message) or _whatsapp_existing_reservation_context(message):
+        return False
+    normalized = _normalized_customer_message(message)
+    return _message_has_booking_intent(message) or bool(re.search(
+        r"\b(quero|gostaria|preciso|vamos|pode|posso|me ajud\w*|me gui\w*)\b.{0,55}\b(reservar|agendar|marcar|fazer (uma |a )?reserva)\b",
+        normalized,
+    ))
+
+
+def _whatsapp_booking_link(message: str, phone: str) -> str:
+    normalized = _normalized_customer_message(message)
+    guided = bool(re.search(
+        r"\b(com voce|com a jatoba|me ajud\w*|me gui\w*|passo a passo|pelo chat|contigo|por aqui)\b",
+        normalized,
+    ))
+    if guided:
+        suffix = f"&telefone={phone}" if phone else ""
+        return f"https://vagafogo.com.br/?atendimento=1&origem=whatsapp&source_channel=whatsapp{suffix}"
+    return "https://vagafogo.com.br/reservar?source_channel=whatsapp"
+
+
+def _whatsapp_booking_reply(message: str, phone: str, is_opening_turn: bool) -> str:
+    link = _whatsapp_booking_link(message, phone)
+    opening = "Olá! Eu sou a Jatobá, atendente da Fazenda Vagafogo. 🌿\n\n" if is_opening_turn else ""
+    if "atendimento=1" in link:
+        phone_note = "Seu WhatsApp já vai preenchido no atendimento. " if phone else ""
+        return opening + (
+            "Claro! Posso acompanhar sua reserva, passo a passo, no chat do nosso site oficial:\n"
+            f"{link}\n\n{phone_note}Se surgir alguma dúvida, estou por aqui. 💚"
+        )
+    return opening + (
+        "Claro! Você pode escolher a experiência, conferir as vagas e concluir a reserva na página oficial:\n"
+        f"{link}\n\nSe surgir alguma dúvida, pode me perguntar por aqui. 🌿"
+    )
+
+
+def _whatsapp_information_prompt(phone: str, contact_name: str, is_opening_turn: bool) -> str:
+    now_sp = datetime.now(ZoneInfo("America/Sao_Paulo"))
+    return (
+        f"{prompt_in_memory.strip()}\n\n"
+        "MODO ATUAL: atendimento informativo pelo WhatsApp. Estas regras do canal prevalecem sobre qualquer instrução anterior de reserva pelo WhatsApp.\n"
+        f"Data/hora atual em São Paulo: {now_sp.isoformat(timespec='seconds')}. "
+        f"Telefone verificado: {phone or 'indisponível'}. Nome do contato: {contact_name or 'não informado'}.\n"
+        f"Primeira resposta visível: {'sim' if is_opening_turn else 'não'}.\n"
+        "Converse naturalmente em português brasileiro correto, com gentileza e respostas curtas. "
+        "Não apresente menus, opções numeradas nem pergunte por qual canal a pessoa quer seguir. "
+        "Se for a primeira resposta, apresente-se uma vez como Jatobá; nas próximas, não repita a apresentação. "
+        "Leia todas as mensagens do turno, responda primeiro às dúvidas e não repita informações já dadas.\n"
+        "Use o catálogo oficial para preços, categorias e horários; nunca invente valores, descontos, vagas ou políticas. "
+        "Fotos reais podem ser enviadas pela galeria quando solicitadas. "
+        "Para disponibilidade atual e para uma nova reserva, direcione naturalmente para https://vagafogo.com.br/reservar. "
+        "Se pedirem sua ajuda passo a passo, use o chat do site oficial em https://vagafogo.com.br/?atendimento=1. "
+        "Não colete CPF, e-mail ou dados de pagamento neste WhatsApp; não crie reserva, PIX, cobrança ou checkout. "
+        "Uma reserva existente pode ser consultada com o código e o número verificado; nunca exponha dados de outra pessoa. "
+        "Alterações, cancelamentos e pedidos de atendente exigem encaminhamento humano. "
+        "Para falar por chamada, a equipe atende neste WhatsApp das 08h às 17h. "
+        "Quando o cliente pedir localização, envie o link oficial do Maps. "
+        "Se uma pergunta e um pedido de reserva vierem juntos, responda a pergunta e depois indique o link oficial, sem iniciar checklist."
+    )
+
+
+def _answer_whatsapp_information(req: AskRequest, state: SessionState, session_id: str, phone: str) -> AskResponse:
+    is_opening_turn = not any(item.get("role") == "assistant" for item in state.messages)
+    state.reservation_draft = {}
+    state.messages.append({"role": "user", "content": req.pergunta.strip()})
+    state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
+
+    if not state.lead_draft and _message_has_commercial_lead_signal(req.pergunta):
+        try:
+            _save_lead_snapshot(state, session_id, "whatsapp", {
+                "etapa": "contato_iniciado",
+                "resultado": "em_andamento",
+                "resumo": "Interesse comercial iniciado pelo WhatsApp; atendimento informativo.",
+            })
+        except Exception as exc:
+            print(f"[lead] Falha ao iniciar acompanhamento no CRM: {str(exc)[:300]}")
+
+    if _whatsapp_new_booking_intent(req.pergunta) and not _message_explicitly_requests_prices(req.pergunta):
+        answer = _whatsapp_booking_reply(req.pergunta, phone, is_opening_turn)
+        state.messages.append({"role": "assistant", "content": answer})
+        return AskResponse(resposta=answer, session_id=session_id)
+
+    if is_opening_turn and _is_pure_greeting(req.pergunta):
+        answer = "Olá! Eu sou a Jatobá, atendente da Fazenda Vagafogo. 🌿\n\nComo posso te ajudar?"
+        state.messages.append({"role": "assistant", "content": answer})
+        return AskResponse(resposta=answer, session_id=session_id)
+
+    category = _experience_intro_category(req.pergunta)
+    if category and not _message_explicitly_requests_photos(req.pergunta) \
+            and category not in state.introduced_experience_photos:
+        try:
+            photo = _execute_agent_tool("enviar_fotos_galeria", {"categoria": category, "quantidade": 1}, state, session_id, "whatsapp")
+            if int(photo.get("enviadas") or 0) > 0:
+                state.introduced_experience_photos.append(category)
+        except Exception as exc:
+            print(f"[gallery] Falha ao anexar foto introdutoria: {str(exc)[:300]}")
+
+    prompt = _whatsapp_information_prompt(phone, state.contact_name_hint, is_opening_turn)
+    if category and state.outbound_media:
+        prompt += "\nUma foto real desta experiência já acompanha esta resposta; não envie a mesma foto de novo neste turno."
+    answer = deepseek_chat(
+        system_prompt=prompt,
+        history_messages=state.messages,
+        state=state,
+        session_id=session_id,
+        mode="whatsapp",
+        allowed_tool_names=WHATSAPP_INFORMATION_TOOLS,
+    )
+    answer = _polish_customer_portuguese(_normalize_customer_reply_format(answer))
+    answer = _ensure_official_location_link(answer, req.pergunta)
+    if _whatsapp_new_booking_intent(req.pergunta) and "vagafogo.com.br/" not in answer:
+        answer += "\n\nPara concluir a reserva: https://vagafogo.com.br/reservar"
+    if state.handoff_request is None:
+        reason = _detect_human_support_reason(req.pergunta)
+        if reason or _reply_claims_human_handoff(answer):
+            state.handoff_request = {"motivo": reason or "excecao_operacional", "resumo": req.pergunta.strip()[:600]}
+    state.messages.append({"role": "assistant", "content": answer})
+    state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
+    return AskResponse(resposta=answer, session_id=session_id, media=state.outbound_media, handoff=state.handoff_request)
+
+
 @app.post("/ask", response_model=AskResponse, dependencies=[Depends(require_user_or_service)])
 def ask(req: AskRequest) -> AskResponse:
     cleanup_sessions_if_needed()
@@ -2834,6 +2977,9 @@ def ask(req: AskRequest) -> AskResponse:
     operator_phone = verified_phone or _phone_from_session(session_id)
     state.operator_context = _load_operator_context(operator_phone) if req.mode == "whatsapp" else {}
     is_internal_operator = state.operator_context.get("autorizado") is True
+
+    if req.mode == "whatsapp" and req.information_only and not is_internal_operator:
+        return _answer_whatsapp_information(req, state, session_id, verified_phone)
 
     if is_internal_operator:
         state.reservation_draft = {}
