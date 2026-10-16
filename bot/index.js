@@ -19,6 +19,7 @@ const admin = require("firebase-admin");
 const { firebaseEnabled, useFirestoreAuthState, initFirebase } = require("./firebaseAuthState");
 const conv = require("./conversationsStore");
 const outboundIdempotency = require("./outboundIdempotencyStore");
+const { claimDispatchSlot } = require("./dispatchPacer");
 const contactControlStore = require("./contactControlStore");
 const { classifyDispatchValidity } = require("./dispatchExpiry");
 const {
@@ -68,7 +69,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-16.1-conversational-whatsapp";
+const BUILD = "2026-10-16.2-shared-dispatch-pacing";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -1300,9 +1301,9 @@ async function sendRecordedText(remoteJid, text, from, requestId, aliasJids = []
   )).some(Boolean)) {
     return { ok: true, error: null, messageId: null, duplicate: true };
   }
-  // Compatibilidade com integracoes antigas que ainda nao enviam requestId.
-  // O historico persistido bloqueia imediatamente textos identicos recentes.
-  if (!normalizedRequestId && await hasRecentExactOutbound(idempotencyJids, text)) {
+  // Disparos automaticos identicos para o mesmo contato sao suprimidos mesmo
+  // quando vierem de eventos diferentes com requestId distinto.
+  if ((from === "bot" || !normalizedRequestId) && await hasRecentExactOutbound(idempotencyJids, text)) {
     return { ok: true, error: null, messageId: null, duplicate: true };
   }
   const lockKey = normalizedRequestId ? `${remoteJid}\0${normalizedRequestId}` : null;
@@ -1920,6 +1921,13 @@ async function processInactiveConversations() {
       }
 
       const requestId = `inactivity:${awaitingSince}:${nextStage}`;
+      try {
+        const slot = await claimDispatchSlot("retomada_inatividade");
+        if (!slot.allowed) continue;
+      } catch (error) {
+        console.error("[INACTIVITY] Ritmo de disparos indisponivel:", error?.message || error);
+        continue;
+      }
       const sent = await sendRecordedText(jid, reminderText, "bot", requestId, [], fresh.phone || item.phone);
       if (!sent.ok) {
         if (LOG_LIFECYCLE) console.warn("[INACTIVITY] Lembrete nao enviado:", { jid, stage: nextStage, error: sent.error });
@@ -2603,6 +2611,12 @@ app.post("/api/whatsapp/campaign-send", requireService, async (req, res) => {
   if (target.controlsUnavailable) return res.status(503).json({ ok: false, error: "CONTACT_CONTROLS_UNAVAILABLE" });
   if (target.blocked) return res.status(409).json({ ok: false, error: "CONTACT_BLOCKED" });
   const jid = target.jid;
+  try {
+    const slot = await claimDispatchSlot("campanha");
+    if (!slot.allowed) return res.status(429).json({ ok: false, error: "DISPATCH_PACED", retryAfterMs: slot.retryAfterMs });
+  } catch (error) {
+    return res.status(503).json({ ok: false, error: error?.message || "DISPATCH_PACER_UNAVAILABLE" });
+  }
   const sent = media?.dataUrl ? await safeSendImage(jid, media, text) : await safeSendText(jid, text);
   if (!sent.ok) return res.status(sent.error === "CONTACT_BLOCKED" ? 409 : 502).json(sent);
   return res.json({ ok: true, jid, messageId: sent.messageId || null, mediaSent: Boolean(media?.dataUrl) });
@@ -2631,6 +2645,12 @@ app.post("/api/whatsapp/transactional-send", requireService, async (req, res) =>
   if (target.blocked) return res.status(409).json({ ok: false, error: "CONTACT_BLOCKED" });
   const jid = target.jid;
   rememberIdentity(target.aliases, rawPhone, contactName);
+  try {
+    const slot = await claimDispatchSlot(dispatchKind);
+    if (!slot.allowed) return res.status(429).json({ ok: false, error: "DISPATCH_PACED", retryAfterMs: slot.retryAfterMs });
+  } catch (error) {
+    return res.status(503).json({ ok: false, error: error?.message || "DISPATCH_PACER_UNAVAILABLE" });
+  }
   const sent = await sendRecordedText(jid, text, "bot", requestId, target.aliases, rawPhone);
   if (!sent.ok) return res.status(sent.error === "CONTACT_BLOCKED" ? 409 : 502).json(sent);
   return res.json({ ok: true, jid, messageId: sent.messageId || null, duplicate: sent.duplicate === true });
