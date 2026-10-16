@@ -68,23 +68,15 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-15.3-choice-context";
+const BUILD = "2026-10-16.1-conversational-whatsapp";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
 const BACKEND_URL = stripQuotes(process.env.BACKEND_URL || "");
 const MAIN_BACKEND_URL = stripQuotes(process.env.MAIN_BACKEND_URL || "").replace(/\/+$/, "");
-const WEB_CHAT_REDIRECT_ENABLED = envFlag("WEB_CHAT_REDIRECT_ENABLED", true);
 const WEB_CHAT_URL = stripQuotes(process.env.WEB_CHAT_URL || "https://vagafogo.com.br/?atendimento=1&origem=whatsapp");
 const {
   buildSiteChatRedirectUrl,
-  buildReservationUrl,
-  recentChoiceKind,
-  chooseWhatsAppDestination,
-  buildChoiceMessage,
-  buildSiteChatRedirectMessage,
-  buildSelfServiceMessage,
-  buildCallMessage,
   buildHumanHandoffMessage,
 } = require("./siteChatRedirect");
 // Deve ficar ACIMA do pior caso do backend: DEEPSEEK_TIMEOUT_S (default 30s)
@@ -129,7 +121,7 @@ const TAKEOVER_FRESH_MS = envNumber("TAKEOVER_FRESH_SECONDS", 90) * 1000;
 // Áudios não são baixados nem transcritos. O aviso é fixo para garantir que
 // a coleta de reserva continue por texto ou pela página oficial.
 const AUDIO_NOTICE_TEXT =
-  "Para manter seus dados de reserva corretos, este atendimento automático recebe as informações por texto. Por favor, escreva sua dúvida ou continue pela página oficial:\n\nhttps://vagafogo.com.br/reservar";
+  "Desculpe, ainda não consigo ouvir áudios por aqui. Pode me escrever sua dúvida? Se quiser fazer uma reserva, ela pode ser concluída em https://vagafogo.com.br/reservar. 🌿";
 const AUDIO_NOTICE_COOLDOWN_MS = envNumber("AUDIO_NOTICE_COOLDOWN_MS", 10 * 60 * 1000);
 // Janela de agrupamento: o bot espera o cliente terminar de digitar (X ms apos a
 // ULTIMA mensagem) e responde TUDO de uma vez. Sem isso, 3 mensagens seguidas
@@ -1569,7 +1561,7 @@ async function notifyReplyFailure(remoteJid, reason, fallbackText) {
 }
 
 // Chama o backend (IA) com a(s) pergunta(s) e envia UMA resposta ao contato.
-async function answerWithBackend(remoteJid, currentMessages) {
+async function answerWithBackend(remoteJid, currentMessages, informationOnly = true) {
   if (await getContactMode(remoteJid) !== "bot") return;
   if (!BACKEND_URL) {
     lastError = "BACKEND_URL is not configured";
@@ -1604,6 +1596,7 @@ async function answerWithBackend(remoteJid, currentMessages) {
         pergunta,
         session_id: sessionIdentity,
         mode: "whatsapp",
+        information_only: informationOnly,
         telefone: phone,
         nome_contato: contactName,
         historico,
@@ -1641,7 +1634,7 @@ async function answerWithBackend(remoteJid, currentMessages) {
     const handoff = response?.data?.handoff && typeof response.data.handoff === "object"
       ? response.data.handoff
       : null;
-    if (!media) {
+    if (!media && !informationOnly) {
       const compactedReply = compactReplyAgainstRecentBot(reply, storedHistory);
       if (!compactedReply) {
         if (LOG_LIFECYCLE) console.log("[DEDUP] Resposta recente semanticamente repetida suprimida:", { jid: remoteJid });
@@ -1649,7 +1642,7 @@ async function answerWithBackend(remoteJid, currentMessages) {
       }
       reply = compactedReply;
     }
-    if (!media && await isRecentExactBotReply(remoteJid, reply)) {
+    if (!media && !informationOnly && await isRecentExactBotReply(remoteJid, reply)) {
       if (LOG_LIFECYCLE) console.log("[DEDUP] Resposta identica recente suprimida:", { jid: remoteJid });
       return;
     }
@@ -1765,42 +1758,6 @@ async function answerWithBackend(remoteJid, currentMessages) {
   }
 }
 
-async function answerWithSiteRedirect(remoteJid, texts) {
-  if (await getContactMode(remoteJid) !== "bot") return;
-  const phone = realPhone(remoteJid);
-  const history = await conv.getMessages(remoteJid);
-  // O link enviado apos a primeira escolha nao encerra o menu: a pessoa pode
-  // mudar de opcao respondendo apenas "2" ou "3" na mensagem seguinte.
-  const awaitingChoice = recentChoiceKind(history);
-  const destination = chooseWhatsAppDestination(texts, awaitingChoice);
-  const bucket = Math.floor(Date.now() / (15 * 60 * 1000));
-  const lastClient = [...history].reverse().find((message) => message.from === "client");
-  const requestId = `site-chat-${destination}:${phone || remoteJid}:${lastClient?.sourceId || lastClient?.id || bucket}`.slice(0, 160);
-  const siteChatUrl = buildSiteChatRedirectUrl(WEB_CHAT_URL, phone);
-  const text = destination === "call"
-    ? buildCallMessage()
-    : destination === "self_service"
-    ? buildSelfServiceMessage(buildReservationUrl(WEB_CHAT_URL))
-    : destination === "choice" || destination === "reservation_choice"
-      ? buildChoiceMessage(destination)
-      : buildSiteChatRedirectMessage(siteChatUrl, Boolean(phone), destination, history.some((message) => message.from === "bot"));
-  const sent = await sendRecordedText(remoteJid, text, "bot", requestId, [], phone);
-  if (!sent.ok) {
-    console.error("[SITE-CHAT] Falha ao enviar redirecionamento:", sent.error);
-    await conv.setStatus(remoteJid, "bot", { unread: 1, awaitingClientSince: null });
-    return;
-  }
-  await conv.setStatus(remoteJid, "bot", {
-    lastActivityAt: Date.now(),
-    unread: 0,
-    inactivityStage: 0,
-    awaitingClientSince: null,
-    inactivityLastSentAt: null,
-    suspendedAt: null,
-    leadClosureReportedAt: null,
-  });
-}
-
 // Fila de mensagens por contato aguardando resposta. Cada mensagem nova reinicia
 // o timer; quando o cliente para de mandar, o lote inteiro vira UMA pergunta.
 const pendingReplies = new Map(); // jid -> { texts: [], timer, processing, scheduleVersion }
@@ -1863,8 +1820,7 @@ async function flushPendingReplies(jid) {
       if (LOG_LIFECYCLE) console.log("[PAUSED] Resposta automatica impedida:", { jid, mode });
       return;
     }
-    if (WEB_CHAT_REDIRECT_ENABLED) await answerWithSiteRedirect(jid, texts);
-    else await answerWithBackend(jid, texts);
+    await answerWithBackend(jid, texts, true);
   } finally {
     p.processing = false;
     if (p.texts.length) {
@@ -2187,7 +2143,7 @@ async function handleIncomingMessage(msg) {
         // enviados por texto ou preenchidos no site oficial para evitar erros.
         label = "[Áudio recebido — conteúdo não armazenado]";
       }
-      const storedMediaMessage = await conv.addMessage(remoteJid, {
+      await conv.addMessage(remoteJid, {
         from: "client",
         text: label,
         name: msg.pushName,
@@ -2196,11 +2152,6 @@ async function handleIncomingMessage(msg) {
         sourceTimestamp: messageTimestampMs(msg),
       });
       if (humano) await refreshHumanAutoReturn(remoteJid, { phone, name: contactName, updatedBy: "client_activity" });
-
-      if (podeResponder && WEB_CHAT_REDIRECT_ENABLED) {
-        queueForReply(remoteJid, { id: storedMediaMessage.id, ts: storedMediaMessage.ts, text: label });
-        return;
-      }
 
       if (m && m.audioMessage && podeResponder) {
         // Orienta para texto ou para o fluxo oficial do site. Cooldown evita
