@@ -171,6 +171,7 @@ class SessionState:
     operator_context: Dict[str, Any] = field(default_factory=dict)
     internal_turn: int = 0
     current_user_message: str = ""
+    current_mode: str = "whatsapp"
     pending_internal_action: Dict[str, Any] = field(default_factory=dict)
     pending_internal_action_turn: int = 0
     availability_fingerprint: str = ""
@@ -1228,6 +1229,22 @@ def _completion_channel_from_message(message: str) -> str:
     return ""
 
 
+def _booking_mode_from_message(message: str) -> str:
+    """Interpret an explicit guided-chat or self-service-form choice."""
+    normalized = _normalized_customer_message(message)
+    guided = bool(re.search(
+        r"\b(guiad[ao]?|assistid[ao]?|assistente|com a jatoba|com voce|contigo|passo a passo|me ajud\w*|me gui\w*|por aqui|pelo chat|no chat)\b",
+        normalized,
+    ))
+    form = bool(re.search(
+        r"\b(formulario|preencher|por conta propria|sozinh[ao]?|eu mesm[ao]|sem ajuda|pelo site|no site)\b",
+        normalized,
+    ))
+    if guided == form:
+        return ""
+    return "site_chat" if guided else "site"
+
+
 def _message_is_direct_question(message: str) -> bool:
     normalized = _normalized_customer_message(message)
     if not normalized:
@@ -1668,9 +1685,13 @@ def _reservation_flow_snapshot(draft: Dict[str, Any], state: Optional[SessionSta
             "ferramentasPermitidas": ["registrar_lead"],
         }
     if channel not in {"whatsapp", "site_chat"}:
+        site_choice = state is not None and state.current_mode == "site"
         return {
             "etapa": "escolher_canal",
-            "proximaAcao": "Perguntar uma unica vez se prefere concluir pelo WhatsApp ou pelo site.",
+            "proximaAcao": (
+                "Perguntar uma unica vez se prefere a reserva guiada pela Jatoba aqui no chat ou preencher o formulario por conta propria."
+                if site_choice else "Perguntar uma unica vez se prefere concluir pelo WhatsApp ou pelo site."
+            ),
             "ferramentasPermitidas": ["listar_experiencias", "atualizar_checklist_reserva", "registrar_lead", "enviar_fotos_galeria"],
         }
     if channel == "site_chat" and state and not state.verified_phone:
@@ -1790,6 +1811,7 @@ def _site_booking_ui(state: SessionState) -> Optional[Dict[str, Any]]:
         return None
     flow = _reservation_flow_snapshot(draft, state)
     step = {
+        "escolher_canal": "booking_mode",
         "coletar_telefone": "phone",
         "escolher_experiencia": "experiences",
         "coletar_data": "date",
@@ -2574,7 +2596,7 @@ def build_system_prompt(
     channel_label = "Chat do site oficial" if mode == "site" else "WhatsApp"
     phone_label = "Telefone informado para manter o atendimento" if mode == "site" else "Telefone verificado da sessao"
     completion_rule = (
-        "- O cliente ja esta no chat assistido do site oficial. Nunca pergunte se prefere WhatsApp ou site: registre canalConclusao=site_chat e prossiga com a reserva neste chat.\n"
+        "- No chat do site, quando o cliente quiser reservar, pergunte uma unica vez se prefere fazer a reserva guiada por voce, a Jatoba, ou preencher o formulario por conta propria. Nao ofereca reservar pelo WhatsApp. Se escolher a reserva guiada, registre canalConclusao=site_chat e acompanhe as etapas neste chat. Se escolher preencher por conta propria, registre canalConclusao=site, envie https://vagafogo.com.br/reservar e pare de pedir dados. Respeite escolhas explicitas ja feitas e nao repita a pergunta.\n"
         if mode == "site"
         else "- Quando o cliente demonstrar que quer reservar, pergunte uma unica vez se prefere concluir com voce pelo WhatsApp ou pelo site oficial. Registre canalConclusao. 'Contigo', 'com voce', 'com a Jatoba', 'por aqui' e 'aqui' significam WhatsApp. Se escolher site, envie https://vagafogo.com.br/reservar e nao continue pedindo dados; se escolher WhatsApp, prossiga com o checklist. Nao repita a pergunta depois que a escolha estiver clara no checklist ou no historico.\n"
     )
@@ -2923,15 +2945,18 @@ def _whatsapp_new_booking_intent(message: str) -> bool:
 
 
 def _whatsapp_booking_link(message: str, phone: str) -> str:
-    normalized = _normalized_customer_message(message)
-    guided = bool(re.search(
-        r"\b(com voce|com a jatoba|me ajud\w*|me gui\w*|passo a passo|pelo chat|contigo|por aqui)\b",
-        normalized,
-    ))
-    if guided:
+    if _booking_mode_from_message(message) == "site_chat":
         suffix = f"&telefone={phone}" if phone else ""
         return f"https://vagafogo.com.br/?atendimento=1&origem=whatsapp&source_channel=whatsapp{suffix}"
     return "https://vagafogo.com.br/reservar?source_channel=whatsapp"
+
+
+def _whatsapp_booking_choice_reply(is_opening_turn: bool) -> str:
+    opening = "Olá! Eu sou a Jatobá, atendente da Fazenda Vagafogo. 🌿\n\n" if is_opening_turn else ""
+    return opening + (
+        "Posso acompanhar sua reserva passo a passo pelo chat do nosso site, "
+        "ou você pode preencher o formulário no seu ritmo. Como prefere seguir? 💚"
+    )
 
 
 def _whatsapp_booking_reply(message: str, phone: str, is_opening_turn: bool) -> str:
@@ -2958,24 +2983,27 @@ def _whatsapp_information_prompt(phone: str, contact_name: str, is_opening_turn:
         f"Telefone verificado: {phone or 'indisponível'}. Nome do contato: {contact_name or 'não informado'}.\n"
         f"Primeira resposta visível: {'sim' if is_opening_turn else 'não'}.\n"
         "Converse naturalmente em português brasileiro correto, com gentileza e respostas curtas. "
-        "Não apresente menus, opções numeradas nem pergunte por qual canal a pessoa quer seguir. "
+        "Não apresente menus nem opções numeradas. "
         "Se for a primeira resposta, apresente-se uma vez como Jatobá; nas próximas, não repita a apresentação. "
         "Leia todas as mensagens do turno, responda primeiro às dúvidas e não repita informações já dadas.\n"
         "Use o catálogo oficial para preços, categorias e horários; nunca invente valores, descontos, vagas ou políticas. "
         "Fotos reais podem ser enviadas pela galeria quando solicitadas. "
-        "Para disponibilidade atual e para uma nova reserva, direcione naturalmente para https://vagafogo.com.br/reservar. "
-        "Se pedirem sua ajuda passo a passo, use o chat do site oficial em https://vagafogo.com.br/?atendimento=1. "
+        "Quando a pessoa quiser reservar e ainda não disser como prefere seguir, pergunte se quer a reserva guiada por você no chat do site ou preencher o formulário por conta própria. "
+        "Se escolher a ajuda passo a passo, use https://vagafogo.com.br/?atendimento=1. Se escolher o formulário, use https://vagafogo.com.br/reservar. "
         "Não colete CPF, e-mail ou dados de pagamento neste WhatsApp; não crie reserva, PIX, cobrança ou checkout. "
         "Uma reserva existente pode ser consultada com o código e o número verificado; nunca exponha dados de outra pessoa. "
         "Alterações, cancelamentos e pedidos de atendente exigem encaminhamento humano. "
         "Para falar por chamada, a equipe atende neste WhatsApp das 08h às 17h. "
         "Quando o cliente pedir localização, envie o link oficial do Maps. "
-        "Se uma pergunta e um pedido de reserva vierem juntos, responda a pergunta e depois indique o link oficial, sem iniciar checklist."
+        "Se uma pergunta e um pedido de reserva vierem juntos, responda a pergunta e depois apresente a escolha, sem iniciar checklist."
     )
 
 
 def _answer_whatsapp_information(req: AskRequest, state: SessionState, session_id: str, phone: str) -> AskResponse:
     is_opening_turn = not any(item.get("role") == "assistant" for item in state.messages)
+    last_assistant = next((str(item.get("content") or "") for item in reversed(state.messages) if item.get("role") == "assistant"), "")
+    awaiting_booking_mode = "acompanhar sua reserva passo a passo" in last_assistant and "formulário" in last_assistant
+    booking_mode = _booking_mode_from_message(req.pergunta)
     state.reservation_draft = {}
     state.messages.append({"role": "user", "content": req.pergunta.strip()})
     state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
@@ -2990,8 +3018,13 @@ def _answer_whatsapp_information(req: AskRequest, state: SessionState, session_i
         except Exception as exc:
             print(f"[lead] Falha ao iniciar acompanhamento no CRM: {str(exc)[:300]}")
 
-    if _whatsapp_new_booking_intent(req.pergunta) and not _message_explicitly_requests_prices(req.pergunta):
-        answer = _whatsapp_booking_reply(req.pergunta, phone, is_opening_turn)
+    if (awaiting_booking_mode and booking_mode) or (
+        _whatsapp_new_booking_intent(req.pergunta)
+        and not _message_explicitly_requests_prices(req.pergunta)
+        and not _message_is_direct_question(req.pergunta)
+    ):
+        answer = (_whatsapp_booking_reply(req.pergunta, phone, is_opening_turn)
+                  if booking_mode else _whatsapp_booking_choice_reply(is_opening_turn))
         state.messages.append({"role": "assistant", "content": answer})
         return AskResponse(resposta=answer, session_id=session_id)
 
@@ -3023,8 +3056,8 @@ def _answer_whatsapp_information(req: AskRequest, state: SessionState, session_i
     )
     answer = _polish_customer_portuguese(_normalize_customer_reply_format(answer))
     answer = _ensure_official_location_link(answer, req.pergunta)
-    if _whatsapp_new_booking_intent(req.pergunta) and "vagafogo.com.br/" not in answer:
-        answer += "\n\nPara concluir a reserva: https://vagafogo.com.br/reservar"
+    if _whatsapp_new_booking_intent(req.pergunta) and not booking_mode and "prefere" not in _normalized_customer_message(answer):
+        answer += "\n\nVocê prefere reservar comigo, passo a passo, ou preencher o formulário por conta própria?"
     if state.handoff_request is None:
         reason = _detect_human_support_reason(req.pergunta)
         if reason or _reply_claims_human_handoff(answer):
@@ -3075,6 +3108,7 @@ def ask(req: AskRequest) -> AskResponse:
     state.followup_messages = []
     state.internal_turn += 1
     state.current_user_message = req.pergunta.strip()
+    state.current_mode = req.mode
 
     # O numero verificado pelo proprio WhatsApp define o modo da conversa. Um
     # operador interno nunca herda checklist, cobranca ou lead de cliente.
@@ -3094,9 +3128,9 @@ def ask(req: AskRequest) -> AskResponse:
         # que o agente solicite novamente dados ja coletados.
         _hydrate_reservation_draft(state, session_id, req.mode)
 
-        # O site ja define o canal de conclusao, mas uma duvida comum nao deve
-        # abrir o checklist nem mostrar campos de reserva sem intencao comercial.
-        if req.mode == "site" and _message_has_booking_intent(req.pergunta):
+        # No site, uma intencao de reservar abre primeiro a escolha entre
+        # atendimento guiado e formulario. Duvidas isoladas nao abrem o checklist.
+        if req.mode == "site" and _message_requires_completion_choice(req.pergunta, state.reservation_draft):
             if not state.reservation_draft.get("siteBookingStarted"):
                 state.reservation_draft["orientacoesReservaNecessarias"] = True
             state.reservation_draft["siteBookingStarted"] = True
@@ -3107,8 +3141,6 @@ def ask(req: AskRequest) -> AskResponse:
             or state.reservation_draft.get("tipoOferta")
             or state.reservation_draft.get("ofertaId")
         ):
-            if state.reservation_draft.get("canalConclusao") != "site_chat":
-                state.reservation_draft["canalConclusao"] = "site_chat"
             _persist_reservation_draft(state, session_id, req.mode)
 
         if req.mode == "site":
@@ -3137,7 +3169,11 @@ def ask(req: AskRequest) -> AskResponse:
 
         # A escolha do canal e uma etapa funcional, nao apenas uma sugestao ao
         # modelo. Uma resposta explicita e persistida antes da proxima inferencia.
-        completion_channel = None if req.mode == "site" else _completion_channel_from_message(req.pergunta)
+        completion_channel = (
+            _booking_mode_from_message(req.pergunta)
+            if req.mode == "site" and state.reservation_draft.get("siteBookingStarted")
+            else _completion_channel_from_message(req.pergunta) if req.mode != "site" else ""
+        )
         if completion_channel:
             state.reservation_draft = _merge_draft(
                 state.reservation_draft,
@@ -3243,6 +3279,20 @@ def ask(req: AskRequest) -> AskResponse:
         )
         state.messages.append({"role": "assistant", "content": answer})
         return AskResponse(resposta=answer, session_id=session_id, media=None)
+
+    if req.mode == "site" and not is_internal_operator:
+        current_step = _reservation_flow_snapshot(state.reservation_draft, state).get("etapa")
+        if current_step == "escolher_canal" and not _message_is_direct_question(req.pergunta):
+            answer = ("Posso acompanhar sua reserva passo a passo aqui no chat, ou você pode "
+                      "preencher o formulário no seu ritmo. Como prefere seguir? 🌿")
+            state.messages.append({"role": "assistant", "content": answer})
+            return AskResponse(resposta=answer, session_id=session_id, booking_ui=_site_booking_ui(state))
+        if completion_channel == "site" and current_step == "encaminhar_site":
+            answer = ("Claro! Para preencher a reserva por conta própria, acesse o formulário oficial: "
+                      "https://vagafogo.com.br/reservar\n\n"
+                      "Por lá você escolhe a experiência, confere as vagas e conclui o pagamento com segurança. 🌿")
+            state.messages.append({"role": "assistant", "content": answer})
+            return AskResponse(resposta=answer, session_id=session_id)
 
     # Pagamento e uma operacao critica: a escolha explicita de PIX e tentativas
     # de reenvio nao ficam sujeitas a um ciclo de ferramentas da IA. O servidor

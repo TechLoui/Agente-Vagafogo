@@ -16,17 +16,61 @@ class ReservationFlowTests(unittest.TestCase):
         ai.assert_not_called()
         main.sessions.pop(f"whatsapp_{phone}", None)
 
-    def test_whatsapp_booking_goes_to_site_without_collecting_payment(self):
+    def test_whatsapp_booking_asks_then_opens_self_service_form(self):
         phone = "5562999999889"
         with patch.object(main, "_load_operator_context", return_value={}), \
                 patch.object(main, "_save_lead_snapshot"), \
                 patch.object(main, "deepseek_chat") as ai:
-            response = main.ask(main.AskRequest(pergunta="Quero reservar o brunch para amanhã", telefone=phone, mode="whatsapp", information_only=True))
-        self.assertIn("https://vagafogo.com.br/reservar", response.resposta)
-        self.assertNotIn("CPF", response.resposta)
-        self.assertNotIn("1.", response.resposta)
+            first = main.ask(main.AskRequest(pergunta="Quero fazer uma reserva", telefone=phone, mode="whatsapp", information_only=True))
+            second = main.ask(main.AskRequest(pergunta="Prefiro preencher o formulário por conta própria", telefone=phone, mode="whatsapp", information_only=True))
+        self.assertIn("passo a passo", first.resposta)
+        self.assertNotIn("https://vagafogo.com.br/reservar", first.resposta)
+        self.assertIn("https://vagafogo.com.br/reservar", second.resposta)
+        self.assertNotIn("CPF", second.resposta)
+        self.assertNotIn("1.", first.resposta)
         ai.assert_not_called()
         main.sessions.pop(f"whatsapp_{phone}", None)
+
+    def test_whatsapp_guided_choice_opens_site_chat_with_phone(self):
+        phone = "5562999999892"
+        with patch.object(main, "_load_operator_context", return_value={}), \
+                patch.object(main, "_save_lead_snapshot"), \
+                patch.object(main, "deepseek_chat") as ai:
+            main.ask(main.AskRequest(pergunta="Quero fazer uma reserva", telefone=phone, mode="whatsapp", information_only=True))
+            response = main.ask(main.AskRequest(pergunta="Quero a reserva guiada pela Jatobá", telefone=phone, mode="whatsapp", information_only=True))
+        self.assertIn("atendimento=1", response.resposta)
+        self.assertIn(f"telefone={phone}", response.resposta)
+        ai.assert_not_called()
+        main.sessions.pop(f"whatsapp_{phone}", None)
+
+    def test_site_booking_choice_opens_card_and_form_link(self):
+        session_id = "site_booking_mode_form_test_123"
+        with patch.object(main, "_hydrate_reservation_draft"), \
+                patch.object(main, "_persist_reservation_draft"), \
+                patch.object(main, "_save_lead_snapshot"), \
+                patch.object(main, "deepseek_chat") as ai:
+            first = main.ask(main.AskRequest(pergunta="Quero fazer uma reserva", mode="site", session_id=session_id))
+            second = main.ask(main.AskRequest(pergunta="Prefiro preencher o formulário por conta própria", mode="site", session_id=session_id))
+        self.assertEqual(first.booking_ui["step"], "booking_mode")
+        self.assertIn("passo a passo", first.resposta)
+        self.assertIn("https://vagafogo.com.br/reservar", second.resposta)
+        self.assertIsNone(second.booking_ui)
+        ai.assert_not_called()
+        main.sessions.pop(session_id, None)
+
+    def test_site_guided_choice_continues_in_chat(self):
+        state = main.SessionState(verified_phone="5562999999893", current_mode="site")
+        state.current_user_message = "Quero fazer a reserva guiada pela Jatobá"
+        state.reservation_draft = {"siteBookingStarted": True}
+        self.assertEqual(main._site_booking_ui(state)["step"], "booking_mode")
+        self.assertEqual(main._booking_mode_from_message(state.current_user_message), "site_chat")
+        state.reservation_draft["canalConclusao"] = "site_chat"
+        self.assertEqual(main._site_booking_ui(state)["step"], "experiences")
+
+    def test_booking_mode_recognizes_natural_choices(self):
+        self.assertEqual(main._booking_mode_from_message("Quero reservar com a Jatobá"), "site_chat")
+        self.assertEqual(main._booking_mode_from_message("Prefiro preencher o formulário por conta própria"), "site")
+        self.assertEqual(main._booking_mode_from_message("Quero fazer uma reserva"), "")
 
     def test_whatsapp_questions_use_only_information_tools(self):
         phone = "5562999999890"
