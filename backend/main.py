@@ -1522,7 +1522,7 @@ def _site_guidance_reply(state: SessionState) -> str:
     total = f"{float(availability.get('valor') or 0):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
     lines.append(f"Total: R$ {total}")
     return ("\n".join(lines) + "\n\nAntes de pedir seus dados, confira as orientações abaixo e escolha "
-            "*Concordo* ou *Não concordo*. O brunch exige reserva antecipada; sua vaga só fica "
+            "*Concordo* ou *Não concordo*. Brunch e combo não são vendidos no balcão; sua vaga só fica "
             "garantida após o pagamento. 🌿")
 
 
