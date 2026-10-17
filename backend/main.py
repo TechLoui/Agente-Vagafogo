@@ -1486,6 +1486,46 @@ def _site_time_selection_update(draft: Dict[str, Any], selection: Any) -> Dict[s
     return {"horario": next(iter(selected.values())), "horariosPorPacote": selected}
 
 
+def _site_guidance_choice(message: str, selection: Any) -> Optional[bool]:
+    if isinstance(selection, dict) and selection.get("step") == "guidance":
+        if isinstance(selection.get("accepted"), bool):
+            return selection["accepted"]
+    normalized = _normalized_customer_message(message).strip(" .!?")
+    if normalized in {"concordo", "aceito", "estou de acordo", "li e concordo"}:
+        return True
+    if normalized in {"nao concordo", "nao aceito", "nao estou de acordo"}:
+        return False
+    return None
+
+
+def _site_guidance_separate_question(message: str) -> bool:
+    normalized = _normalized_customer_message(message)
+    return _message_is_direct_question(message) and not re.search(
+        r"\b(vaga|vagas|valor|preco|cotacao|orcamento|resumo)\b", normalized,
+    )
+
+
+def _site_guidance_reply(state: SessionState) -> str:
+    availability = state.availability_result
+    offer = availability.get("oferta") if isinstance(availability.get("oferta"), dict) else {}
+    offer_name = str(offer.get("nome") or "Sua experiência").strip()
+    lines = [f"*{offer_name}* 🌿"]
+    for item in availability.get("cotacao") or []:
+        if not isinstance(item, dict):
+            continue
+        quantity = int(item.get("quantidade") or 0)
+        if quantity < 1:
+            continue
+        unit = f"{float(item.get('precoUnitario') or 0):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+        subtotal = f"{float(item.get('subtotal') or 0):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+        lines.append(f"• {quantity} × R$ {unit} = R$ {subtotal} ({item.get('nome') or 'participante'})")
+    total = f"{float(availability.get('valor') or 0):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    lines.append(f"Total: R$ {total}")
+    return ("\n".join(lines) + "\n\nAntes de pedir seus dados, confira as orientações abaixo e escolha "
+            "*Concordo* ou *Não concordo*. O brunch exige reserva antecipada; sua vaga só fica "
+            "garantida após o pagamento. 🌿")
+
+
 def _payment_identity(arguments: Dict[str, Any], session_id: str, phone: str = "") -> tuple[str, str]:
     """Create a stable identity for one confirmed booking attempt.
 
@@ -1692,6 +1732,17 @@ def _reservation_flow_snapshot(draft: Dict[str, Any], state: Optional[SessionSta
             "ferramentasPermitidas": ["atualizar_checklist_reserva", "consultar_disponibilidade", "registrar_lead"],
         }
 
+    # Conversas ja na coleta de dados nao devem voltar uma etapa no deploy.
+    if (channel == "site_chat"
+            and draft.get("orientacoesReservaAceitas") is not True
+            and (draft.get("orientacoesReservaNecessarias") is True
+                 or not any(draft.get(key) for key in ("nome", "email", "cpf")))):
+        return {
+            "etapa": "confirmar_orientacoes_reserva",
+            "proximaAcao": "Explicar as orientacoes e aguardar concordancia antes de coletar dados pessoais.",
+            "ferramentasPermitidas": [],
+        }
+
     personal_fields = (
         ("nome", bool(draft.get("nome"))),
         ("e-mail", bool(draft.get("email"))),
@@ -1745,6 +1796,7 @@ def _site_booking_ui(state: SessionState) -> Optional[Dict[str, Any]]:
         "coletar_participantes": "participants",
         "validar_disponibilidade": "availability",
         "resolver_disponibilidade": "availability",
+        "confirmar_orientacoes_reserva": "guidance",
         "coletar_dados_cliente": "contact",
         "corrigir_dados_cliente": "contact",
         "confirmar_resumo": "summary",
@@ -1752,12 +1804,16 @@ def _site_booking_ui(state: SessionState) -> Optional[Dict[str, Any]]:
     }.get(flow.get("etapa"))
     if not step:
         return None
+    if step == "guidance" and draft.get("orientacoesReservaRecusadas") is True:
+        return None
     return {
         "step": step,
+        "reminderOptIn": draft.get("orientacoesReservaAceitas") is True,
         "fields": flow.get("camposPendentes") or [],
         "draft": {
             "tipoOferta": draft.get("tipoOferta") or "",
             "ofertaId": draft.get("ofertaId") or "",
+            "ofertaNome": (state.availability_result.get("oferta") or {}).get("nome") or draft.get("ofertaNome") or "",
             "data": draft.get("data") or "",
             "horario": draft.get("horario") or "",
             "horariosPorPacote": draft.get("horariosPorPacote") or {},
@@ -2660,7 +2716,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-17.1-site-phone-copy",
+        "build": "2026-10-17.2-site-booking-guidance",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -3038,7 +3094,11 @@ def ask(req: AskRequest) -> AskResponse:
         # O site ja define o canal de conclusao, mas uma duvida comum nao deve
         # abrir o checklist nem mostrar campos de reserva sem intencao comercial.
         if req.mode == "site" and _message_has_booking_intent(req.pergunta):
+            if not state.reservation_draft.get("siteBookingStarted"):
+                state.reservation_draft["orientacoesReservaNecessarias"] = True
             state.reservation_draft["siteBookingStarted"] = True
+            if state.reservation_draft.get("orientacoesReservaRecusadas") is True:
+                state.reservation_draft["orientacoesReservaRecusadas"] = False
         if req.mode == "site" and (
             state.reservation_draft.get("siteBookingStarted")
             or state.reservation_draft.get("tipoOferta")
@@ -3106,11 +3166,54 @@ def ask(req: AskRequest) -> AskResponse:
         state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
 
     if req.mode == "site" and not is_internal_operator:
+        guidance_stage = _reservation_flow_snapshot(state.reservation_draft, state).get("etapa")
+        choice = _site_guidance_choice(req.pergunta, req.resposta_interativa)
+        pending_acknowledgment = (
+            state.reservation_draft.get("orientacoesReservaNecessarias") is True
+            and state.reservation_draft.get("orientacoesReservaAceitas") is not True
+        )
+        if guidance_stage == "confirmar_orientacoes_reserva" or (pending_acknowledgment and choice is not None):
+            if choice is not None:
+                state.reservation_draft["orientacoesReservaAceitas"] = choice
+                state.reservation_draft["orientacoesReservaRecusadas"] = not choice
+                _persist_reservation_draft(state, session_id, req.mode)
+                if choice:
+                    next_flow = _reservation_flow_snapshot(state.reservation_draft, state)
+                    if next_flow.get("etapa") in {"coletar_dados_cliente", "corrigir_dados_cliente"}:
+                        pending = next_flow.get("camposPendentes") or []
+                        field = str(pending[0]) if pending else "nome"
+                        question = {
+                            "nome": "qual é o seu nome completo?",
+                            "e-mail": "qual é o seu e-mail?",
+                            "CPF valido": "qual é o CPF do titular?",
+                            "presenca de pet": "vocês vão levar algum pet?",
+                        }.get(field, "qual é o seu nome completo?")
+                        answer = f"Combinado! Para continuar a reserva, {question} 🌿"
+                    else:
+                        answer = ""
+                else:
+                    answer = ("Tudo bem. Não vou pedir seus dados nem continuar esta reserva. "
+                              "Se mudar de ideia, é só escrever ‘concordo’ por aqui. 🌿")
+                if answer:
+                    state.messages.append({"role": "assistant", "content": answer})
+                    return AskResponse(
+                        resposta=answer, session_id=session_id,
+                        booking_ui=_site_booking_ui(state),
+                    )
+            if (state.reservation_draft.get("orientacoesReservaAceitas") is not True
+                    and not state.reservation_draft.get("orientacoesReservaRecusadas")
+                    and not _site_guidance_separate_question(req.pergunta)):
+                answer = _site_guidance_reply(state)
+                state.messages.append({"role": "assistant", "content": answer})
+                return AskResponse(resposta=answer, session_id=session_id, booking_ui=_site_booking_ui(state))
+
+    if req.mode == "site" and not is_internal_operator:
         cpf_in_message = _cpf_in_customer_message(req.pergunta)
         lookup_requested = (
             _message_requests_existing_reservation_lookup(req.pergunta)
-            or _site_reservation_lookup_followup(state.messages[:-1])
-            or (bool(cpf_in_message) and not state.reservation_draft.get("siteBookingStarted"))
+            or (not state.reservation_draft.get("siteBookingStarted") and (
+                _site_reservation_lookup_followup(state.messages[:-1]) or bool(cpf_in_message)
+            ))
         )
         if lookup_requested:
             if not cpf_in_message:
@@ -3355,6 +3458,11 @@ def ask(req: AskRequest) -> AskResponse:
         mode=req.mode,
     )
     answer = _normalize_customer_reply_format(answer)
+    if (req.mode == "site" and not is_internal_operator
+            and _reservation_flow_snapshot(state.reservation_draft, state).get("etapa") == "confirmar_orientacoes_reserva"
+            and not state.reservation_draft.get("orientacoesReservaRecusadas")
+            and not _site_guidance_separate_question(req.pergunta)):
+        answer = _site_guidance_reply(state)
     if _reply_exposes_internal_workflow(answer):
         answer = _normalize_customer_reply_format(_tool_loop_fallback_reply(state.reservation_draft, state))
     if not is_internal_operator:

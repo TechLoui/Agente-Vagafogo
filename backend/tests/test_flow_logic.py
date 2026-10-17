@@ -213,6 +213,7 @@ class ReservationFlowTests(unittest.TestCase):
         state = main.SessionState(verified_phone="5562999999999")
         state.reservation_draft = {
             "canalConclusao": "site_chat", "siteBookingStarted": True,
+            "orientacoesReservaAceitas": True,
             "tipoOferta": "pacote", "ofertaId": "brunch-1", "data": "2026-10-20",
             "participantesPorTipo": {"adulto": 2}, "temPet": False,
         }
@@ -221,6 +222,25 @@ class ReservationFlowTests(unittest.TestCase):
         self.assertEqual(main._site_booking_ui(state)["fields"], ["nome"])
         state.reservation_draft["nome"] = "Pessoa Teste"
         self.assertEqual(main._site_booking_ui(state)["fields"], ["e-mail"])
+
+    def test_site_requires_guidance_acknowledgment_before_personal_data(self):
+        state = main.SessionState(verified_phone="5562999999999")
+        state.reservation_draft = {
+            "canalConclusao": "site_chat", "siteBookingStarted": True,
+            "orientacoesReservaNecessarias": True,
+            "tipoOferta": "pacote", "ofertaId": "brunch-1", "data": "2026-10-20",
+            "participantesPorTipo": {"adulto": 2}, "temPet": False,
+        }
+        state.availability_fingerprint = main._availability_fingerprint(state.reservation_draft)
+        state.availability_result = {"disponivel": True, "oferta": {"nome": "Brunch Gastronômico"}, "cotacao": [], "valor": 260}
+        self.assertEqual(main._site_booking_ui(state)["step"], "guidance")
+        self.assertEqual(main._site_booking_ui(state)["reminderOptIn"], False)
+        self.assertTrue(main._site_guidance_choice("Concordo", None))
+        self.assertFalse(main._site_guidance_choice("Não concordo", None))
+        self.assertTrue(main._site_guidance_choice("Li as orientações", {"step": "guidance", "accepted": True}))
+        state.reservation_draft["orientacoesReservaAceitas"] = True
+        self.assertEqual(main._site_booking_ui(state)["step"], "contact")
+        self.assertEqual(main._site_booking_ui(state)["reminderOptIn"], True)
 
     def test_cpf_must_pass_both_check_digits(self):
         self.assertTrue(main._is_valid_cpf("529.982.247-25"))
