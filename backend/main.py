@@ -1636,7 +1636,7 @@ def _reservation_flow_snapshot(draft: Dict[str, Any], state: Optional[SessionSta
     if channel == "site_chat" and state and not state.verified_phone:
         return {
             "etapa": "coletar_telefone",
-            "proximaAcao": "Pedir somente o WhatsApp com DDD para manter esta reserva e o atendimento organizados. Explicar brevemente que isso nao autoriza campanhas.",
+            "proximaAcao": "Pedir somente o WhatsApp com DDD para manter esta reserva e o atendimento organizados.",
             "ferramentasPermitidas": [],
         }
     if draft.get("formaPagamento") == "PIX" and draft.get("reservaId") and draft.get("pagamentoId"):
@@ -1780,7 +1780,7 @@ def _tool_loop_fallback_reply(draft: Dict[str, Any], state: SessionState) -> str
     if stage == "validar_disponibilidade":
         return "🌼 Não consegui concluir a nova consulta de disponibilidade agora. Posso tentar novamente ou encaminhar para nossa equipe continuar por aqui."
     if stage == "coletar_telefone":
-        return "🌼 Para seguirmos com a reserva por aqui, qual é o seu WhatsApp com DDD? Usaremos o número para este atendimento; isso não autoriza campanhas."
+        return "🌼 Para seguirmos com a reserva por aqui, qual é o seu WhatsApp com DDD? Usaremos o número para acompanhar este atendimento."
     if stage in {"coletar_dados_cliente", "corrigir_dados_cliente"}:
         pending = flow.get("camposPendentes") if isinstance(flow.get("camposPendentes"), list) else []
         if pending:
@@ -2660,7 +2660,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-16.2-site-reservation-cpf-only",
+        "build": "2026-10-17.1-site-phone-copy",
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
