@@ -17,6 +17,7 @@ const {
 } = require("@whiskeysockets/baileys");
 const admin = require("firebase-admin");
 const { firebaseEnabled, useFirestoreAuthState, initFirebase } = require("./firebaseAuthState");
+const { createDecryptRetryCache, shouldResetSignalSession } = require("./decryptRetryCache");
 const conv = require("./conversationsStore");
 const outboundIdempotency = require("./outboundIdempotencyStore");
 const { claimDispatchSlot } = require("./dispatchPacer");
@@ -69,7 +70,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-16.2-shared-dispatch-pacing";
+const BUILD = "2026-10-17.1-decrypt-retry-cap";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -1963,6 +1964,7 @@ const signalUser = (jid) => String(jid || "").split("@")[0].split(":")[0];
 
 // Falhas de decifragem por contato + trava para nao resetar em duplicidade.
 const decryptFailures = new Map(); // user -> { count, firstAt, resetAt }
+const decryptRetryCache = createDecryptRetryCache();
 const DECRYPT_FAIL_THRESHOLD = envNumber("DECRYPT_FAIL_THRESHOLD", 3);
 // Nao reseta a mesma sessao repetidamente: apos um reset, o par precisa de um
 // tempo para mandar o pkmsg novo.
@@ -2014,8 +2016,14 @@ async function handleDecryptFailure(msg) {
   f.motivo = motivo;
   const isSelf = connectedNumber && user === connectedNumber;
   lastError = `falha ao decifrar mensagem de ${user}${isSelf ? " (aparelho principal)" : ""}: ${motivo}`;
-  console.error("[WA] Falha ao decifrar:", { de: peer, tentativas: f.count, motivo, proprioAparelho: !!isSelf });
+  if (f.count === 1 || now - (f.lastLoggedAt || 0) >= 60_000) {
+    console.error("[WA] Falha ao decifrar:", { de: peer, tentativas: f.count, motivo, proprioAparelho: !!isSelf });
+    f.lastLoggedAt = now;
+  }
 
+  // Nao existe sessao para apagar nesse caso. O Baileys pede um reenvio com
+  // prekey; invalidar outras chaves desse contato pioraria a recuperacao.
+  if (!shouldResetSignalSession(motivo)) return;
   if (f.count < DECRYPT_FAIL_THRESHOLD) return;
   if (now - f.resetAt < DECRYPT_RESET_COOLDOWN_MS) return;
   f.resetAt = now;
@@ -2414,6 +2422,8 @@ async function startWhatsApp() {
       sock = makeWASocket({
         version,
         auth: { creds: state.creds, keys: authKeys },
+        msgRetryCounterCache: decryptRetryCache,
+        maxMsgRetryCount: Math.max(1, Math.min(5, envNumber("MAX_MSG_RETRY_COUNT", 3))),
         logger,
         printQRInTerminal: false,
         browser: ["Atom Chatbot", "Chrome", "1.0.0"],
