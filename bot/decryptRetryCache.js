@@ -39,6 +39,9 @@ function createDecryptRetryCache(ttlMs = 60 * 60 * 1000, maxEntries = 2000) {
   };
 }
 
-const shouldResetSignalSession = (reason) => !/no session record/i.test(String(reason || ""));
+// Uma prekey ausente nao e reparada apagando a sessao do contato. O Baileys
+// solicita reenvio; resetar a sessao aqui pode provocar ainda mais falhas.
+const shouldResetSignalSession = (reason) =>
+  !/no session record|invalid prekey id/i.test(String(reason || ""));
 
 module.exports = { createDecryptRetryCache, shouldResetSignalSession };

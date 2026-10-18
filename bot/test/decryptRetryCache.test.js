@@ -24,5 +24,6 @@ test("expira contadores antigos e permite limpar em reinicializacao manual", asy
 
 test("nao apaga sessoes de outros dispositivos quando falta uma sessao", () => {
   assert.equal(shouldResetSignalSession("No session record"), false);
+  assert.equal(shouldResetSignalSession("Invalid PreKey ID"), false);
   assert.equal(shouldResetSignalSession("Bad MAC"), true);
 });

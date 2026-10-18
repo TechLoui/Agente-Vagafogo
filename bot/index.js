@@ -18,6 +18,8 @@ const {
 const admin = require("firebase-admin");
 const { firebaseEnabled, useFirestoreAuthState, initFirebase } = require("./firebaseAuthState");
 const { createDecryptRetryCache, shouldResetSignalSession } = require("./decryptRetryCache");
+const { installSignalLogRedaction } = require("./signalLogRedaction");
+installSignalLogRedaction();
 const conv = require("./conversationsStore");
 const outboundIdempotency = require("./outboundIdempotencyStore");
 const { claimDispatchSlot } = require("./dispatchPacer");
@@ -2017,7 +2019,7 @@ async function handleDecryptFailure(msg) {
   const isSelf = connectedNumber && user === connectedNumber;
   lastError = `falha ao decifrar mensagem de ${user}${isSelf ? " (aparelho principal)" : ""}: ${motivo}`;
   if (f.count === 1 || now - (f.lastLoggedAt || 0) >= 60_000) {
-    console.error("[WA] Falha ao decifrar:", { de: peer, tentativas: f.count, motivo, proprioAparelho: !!isSelf });
+    console.error("[WA] Falha ao decifrar:", { de: peer, falhasDoContato: f.count, motivo, proprioAparelho: !!isSelf });
     f.lastLoggedAt = now;
   }
 
