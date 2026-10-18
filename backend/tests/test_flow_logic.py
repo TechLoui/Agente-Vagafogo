@@ -18,9 +18,9 @@ class ReservationFlowTests(unittest.TestCase):
                 pergunta=message, telefone=phone, mode="whatsapp", information_only=True,
             ))
         self.assertIn("ligue", response.resposta)
-        self.assertIn("(62) 99222-5471", response.resposta)
+        self.assertNotIn("(62) 99222-5471", response.resposta)
         self.assertIn("08h às 17h", response.resposta)
-        self.assertIn("botão de chamada", response.resposta)
+        self.assertIn("botão de chamada aqui neste WhatsApp", response.resposta)
         self.assertIn("Não consigo confirmar", response.resposta)
         handoff = response.handoff or {}
         self.assertEqual(handoff["motivo"], "objeto_perdido")
@@ -38,6 +38,7 @@ class ReservationFlowTests(unittest.TestCase):
             ))
         self.assertIn("ligue", response.resposta)
         self.assertIn("(62) 99222-5471", response.resposta)
+        self.assertNotIn("botão de chamada", response.resposta)
         self.assertEqual((response.handoff or {})["motivo"], "objeto_perdido")
         ai.assert_not_called()
         main.sessions.pop(session_id, None)
@@ -55,7 +56,8 @@ class ReservationFlowTests(unittest.TestCase):
                 telefone=phone, mode="whatsapp", information_only=True,
             ))
         self.assertIn("ligue", response.resposta)
-        self.assertIn("(62) 99222-5471", response.resposta)
+        self.assertNotIn("(62) 99222-5471", response.resposta)
+        self.assertIn("botão de chamada aqui neste WhatsApp", response.resposta)
         self.assertIsNone(response.handoff)
         ai.assert_not_called()
         main.sessions.pop(f"whatsapp_{phone}", None)
@@ -69,6 +71,7 @@ class ReservationFlowTests(unittest.TestCase):
                 mode="site", session_id=session_id,
             ))
         self.assertIn("ligue", response.resposta)
+        self.assertIn("(62) 99222-5471", response.resposta)
         self.assertIsNone(response.handoff)
         ai.assert_not_called()
         main.sessions.pop(session_id, None)

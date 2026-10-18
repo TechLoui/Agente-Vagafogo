@@ -1191,10 +1191,13 @@ def _message_reports_late_arrival(message: str) -> bool:
 
 
 def _late_arrival_call_reply(mode: str) -> str:
-    call_hint = " Você também pode usar o botão de chamada deste WhatsApp." if mode == "whatsapp" else ""
+    call_instruction = (
+        "pelo botão de chamada aqui neste WhatsApp"
+        if mode == "whatsapp" else "no (62) 99222-5471"
+    )
     return (
         "Entendo. Se precisar avisar que vai se atrasar, por favor, ligue para nossa equipe "
-        f"no (62) 99222-5471.{call_hint} Atendemos chamadas das 08h às 17h. "
+        f"{call_instruction}. Atendemos chamadas das 08h às 17h. "
         "Assim a equipe pode orientar você sobre a sua reserva; não consigo garantir "
         "tolerância adicional nem mudar o horário por aqui. 🌿"
     )
@@ -1219,12 +1222,15 @@ def _message_reports_lost_item(message: str) -> bool:
 
 
 def _lost_item_call_reply(mode: str) -> str:
-    call_hint = " Você também pode usar o botão de chamada deste WhatsApp." if mode == "whatsapp" else ""
+    call_instruction = (
+        "pelo botão de chamada aqui neste WhatsApp"
+        if mode == "whatsapp" else "para (62) 99222-5471"
+    )
     return (
         "Sinto muito pelo objeto perdido. Não consigo confirmar por aqui se ele foi encontrado. "
         "Vou encaminhar seu relato para nossa equipe verificar os achados e perdidos. "
-        "Para conferir diretamente, por favor, ligue para (62) 99222-5471. "
-        f"Atendemos chamadas das 08h às 17h.{call_hint} 🌿"
+        f"Para conferir diretamente, por favor, ligue {call_instruction}. "
+        "Atendemos chamadas das 08h às 17h. 🌿"
     )
 
 
@@ -2665,16 +2671,20 @@ def build_system_prompt(
         if mode == "site"
         else "- Alteracao ou cancelamento de reserva existente, excecao operacional e solicitacao de atendente exigem encaminhar_atendimento_humano. A ferramenta pausa o bot e avisa a equipe; nunca diga que encaminhou sem chama-la. Depois, diga apenas que a equipe continuara pelo mesmo WhatsApp, sem prometer prazo nem afirmar que a mudanca ja foi concluida.\n"
     )
+    call_instruction = (
+        "pelo botao de chamada desta conversa no proprio WhatsApp"
+        if mode == "whatsapp" else "para (62) 99222-5471"
+    )
     late_arrival_rule = (
         "- Se o cliente avisar que vai se atrasar ou perguntar sobre uma chegada posterior, "
-        "peca que ligue para (62) 99222-5471 (chamadas das 08h as 17h). "
-        "No WhatsApp, pode usar o botao de chamada. Nao confirme tolerancia adicional, "
+        f"peca que ligue {call_instruction} (chamadas das 08h as 17h). "
+        "Nao confirme tolerancia adicional, "
         "nao altere o horario e nao encaminhe ao atendimento humano apenas por esse aviso.\n"
     )
     lost_item_rule = (
         "- Se o visitante disser que perdeu ou esqueceu um objeto na fazenda, nao afirme que ele foi encontrado. "
-        "Encaminhe o relato para a equipe verificar os achados e perdidos e peca tambem que ligue para "
-        "(62) 99222-5471, das 08h as 17h. No WhatsApp, pode usar o botao de chamada desta conversa.\n"
+        "Encaminhe o relato para a equipe verificar os achados e perdidos e peca tambem que ligue "
+        f"{call_instruction}, das 08h as 17h.\n"
     )
     site_guidance_rule = (
         "- No chat do site, o proximo campo aparece em um cartao interativo logo abaixo da sua resposta. "
@@ -3047,8 +3057,8 @@ def _whatsapp_information_prompt(phone: str, contact_name: str, is_opening_turn:
     return (
         f"{prompt_in_memory.strip()}\n\n"
         "Em relatos de objetos perdidos ou esquecidos na fazenda, nao afirme que foram encontrados. "
-        "Encaminhe o caso a equipe e peca tambem uma ligacao para (62) 99222-5471, das 08h as 17h, "
-        "pelo botao de chamada deste WhatsApp.\n"
+        "Encaminhe o caso a equipe e peca tambem que a pessoa ligue pelo botao de chamada "
+        "deste proprio WhatsApp, das 08h as 17h.\n"
         "MODO ATUAL: atendimento informativo pelo WhatsApp. Estas regras do canal prevalecem sobre qualquer instrução anterior de reserva pelo WhatsApp.\n"
         f"Data/hora atual em São Paulo: {now_sp.isoformat(timespec='seconds')}. "
         f"Telefone verificado: {phone or 'indisponível'}. Nome do contato: {contact_name or 'não informado'}.\n"
@@ -3064,7 +3074,7 @@ def _whatsapp_information_prompt(phone: str, contact_name: str, is_opening_turn:
         "Não colete CPF, e-mail ou dados de pagamento neste WhatsApp; não crie reserva, PIX, cobrança ou checkout. "
         "Uma reserva existente pode ser consultada com o código e o número verificado; nunca exponha dados de outra pessoa. "
         "Alterações, cancelamentos e pedidos de atendente exigem encaminhamento humano. "
-        "Se o cliente avisar que vai se atrasar, peça que ligue para (62) 99222-5471 pelo botão de chamada deste WhatsApp; não confirme tolerância extra nem pause o bot apenas por esse aviso. "
+        "Se o cliente avisar que vai se atrasar, peça que ligue pelo botão de chamada aqui neste próprio WhatsApp; não confirme tolerância extra nem pause o bot apenas por esse aviso. "
         "Para falar por chamada, a equipe atende neste WhatsApp das 08h às 17h. "
         "Quando o cliente pedir localização, envie o link oficial do Maps. "
         "Se uma pergunta e um pedido de reserva vierem juntos, responda a pergunta e depois apresente a escolha, sem iniciar checklist."
