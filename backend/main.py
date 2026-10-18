@@ -1200,6 +1200,34 @@ def _late_arrival_call_reply(mode: str) -> str:
     )
 
 
+def _message_reports_lost_item(message: str) -> bool:
+    """Recognize a visitor's lost property without confusing it with a reservation."""
+    normalized = _normalized_customer_message(message)
+    if re.search(r"\bachados? e perdidos?\b", normalized):
+        return True
+    item = re.search(
+        r"\b(mochila|bolsa|carteira|celular|telefone|oculos|chaves?|documentos?|"
+        r"brinquedo|roupa|casaco|bone|garrafa|camera|objeto|pertences?|item)\b",
+        normalized,
+    )
+    loss = re.search(
+        r"\b(perdi|perdeu|perdemos|perdido|perdida|esqueci|esqueceu|deixei|"
+        r"deixou|sumiu|encontraram|acharam|encontrado|encontrada)\b",
+        normalized,
+    )
+    return bool(item and loss)
+
+
+def _lost_item_call_reply(mode: str) -> str:
+    call_hint = " Você também pode usar o botão de chamada deste WhatsApp." if mode == "whatsapp" else ""
+    return (
+        "Sinto muito pelo objeto perdido. Não consigo confirmar por aqui se ele foi encontrado. "
+        "Vou encaminhar seu relato para nossa equipe verificar os achados e perdidos. "
+        "Para conferir diretamente, por favor, ligue para (62) 99222-5471. "
+        f"Atendemos chamadas das 08h às 17h.{call_hint} 🌿"
+    )
+
+
 def _reply_claims_human_handoff(message: str) -> bool:
     normalized = _normalized_customer_message(message)
     return bool(
@@ -2643,6 +2671,11 @@ def build_system_prompt(
         "No WhatsApp, pode usar o botao de chamada. Nao confirme tolerancia adicional, "
         "nao altere o horario e nao encaminhe ao atendimento humano apenas por esse aviso.\n"
     )
+    lost_item_rule = (
+        "- Se o visitante disser que perdeu ou esqueceu um objeto na fazenda, nao afirme que ele foi encontrado. "
+        "Encaminhe o relato para a equipe verificar os achados e perdidos e peca tambem que ligue para "
+        "(62) 99222-5471, das 08h as 17h. No WhatsApp, pode usar o botao de chamada desta conversa.\n"
+    )
     site_guidance_rule = (
         "- No chat do site, o proximo campo aparece em um cartao interativo logo abaixo da sua resposta. "
         "Nas etapas de escolher experiencia, data, horario, participantes, contato e pagamento, "
@@ -2697,6 +2730,7 @@ def build_system_prompt(
         f"- Se o cliente pedir para consultar uma reserva ja realizada, priorize essa pergunta sem reiniciar nem continuar o checklist e sem criar um novo lead comercial. No chat do site, peca somente o CPF do titular, nunca codigo; assim que o receber, use consultar_reserva_cliente e apresente o resumo no proprio chat. No WhatsApp, peca somente o codigo da reserva, nunca CPF: o sistema confere o numero verificado. Informe apenas status, data, horario, experiencia e participantes retornados. Nunca invente confirmacao, exponha CPF nem mostre dados de reserva nao localizada. Alteracao e cancelamento ainda exigem atendimento humano.\n"
         f"{completion_rule}"
         f"{late_arrival_rule}"
+        f"{lost_item_rule}"
         f"- Brunch Gastronômico e qualquer combo ou pacote que inclua brunch exigem obrigatoriamente reserva e pagamento antecipados pelo fluxo com voce ou pelo site oficial. Nunca diga que podem ser comprados, marcados ou pagos no balcao e nunca oriente o cliente a chegar para verificar vaga na hora.\n"
         f"- Somente a Trilha individual pode ser adquirida e paga diretamente no balcao, dentro do horario de funcionamento e sujeita a disponibilidade do momento. Compra no balcao nao e reserva e nao garante vaga antecipadamente; para garantir a vaga, inclusive na Trilha, e necessario reservar e pagar antes pelo fluxo com voce ou pelo site oficial. Se o interesse estiver ambiguo, identifique primeiro se e apenas Trilha ou se inclui brunch antes de orientar sobre pagamento no local.\n"
         f"- Para a Trilha individual, nao pergunte se o cliente levara pet: pets nao entram na Trilha. Registre temPet=false na reserva dessa experiencia e explique a restricao quando relevante. Para combo com Trilha, nao avance com pet sem ajustar o passeio com o cliente.\n"
@@ -3012,6 +3046,9 @@ def _whatsapp_information_prompt(phone: str, contact_name: str, is_opening_turn:
     now_sp = datetime.now(ZoneInfo("America/Sao_Paulo"))
     return (
         f"{prompt_in_memory.strip()}\n\n"
+        "Em relatos de objetos perdidos ou esquecidos na fazenda, nao afirme que foram encontrados. "
+        "Encaminhe o caso a equipe e peca tambem uma ligacao para (62) 99222-5471, das 08h as 17h, "
+        "pelo botao de chamada deste WhatsApp.\n"
         "MODO ATUAL: atendimento informativo pelo WhatsApp. Estas regras do canal prevalecem sobre qualquer instrução anterior de reserva pelo WhatsApp.\n"
         f"Data/hora atual em São Paulo: {now_sp.isoformat(timespec='seconds')}. "
         f"Telefone verificado: {phone or 'indisponível'}. Nome do contato: {contact_name or 'não informado'}.\n"
@@ -3048,6 +3085,13 @@ def _answer_whatsapp_information(req: AskRequest, state: SessionState, session_i
         state.messages.append({"role": "assistant", "content": answer})
         state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
         return AskResponse(resposta=answer, session_id=session_id)
+
+    if _message_reports_lost_item(req.pergunta):
+        answer = _lost_item_call_reply("whatsapp")
+        state.handoff_request = {"motivo": "objeto_perdido", "resumo": req.pergunta.strip()[:600]}
+        state.messages.append({"role": "assistant", "content": answer})
+        state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
+        return AskResponse(resposta=answer, session_id=session_id, handoff=state.handoff_request)
 
     if not state.lead_draft and _message_has_commercial_lead_signal(req.pergunta):
         try:
@@ -3254,6 +3298,13 @@ def ask(req: AskRequest) -> AskResponse:
             session_id=session_id,
             booking_ui=_site_booking_ui(state) if req.mode == "site" else None,
         )
+
+    if not is_internal_operator and _message_reports_lost_item(req.pergunta):
+        answer = _lost_item_call_reply(req.mode)
+        state.handoff_request = {"motivo": "objeto_perdido", "resumo": req.pergunta.strip()[:600]}
+        state.messages.append({"role": "assistant", "content": answer})
+        state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
+        return AskResponse(resposta=answer, session_id=session_id, handoff=state.handoff_request)
 
     if req.mode == "site" and not is_internal_operator:
         guidance_stage = _reservation_flow_snapshot(state.reservation_draft, state).get("etapa")

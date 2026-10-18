@@ -5,6 +5,43 @@ import main
 
 
 class ReservationFlowTests(unittest.TestCase):
+    def test_lost_property_requests_call_and_hands_off_on_whatsapp(self):
+        message = ("Bom dia. Ontem estive aí com minha família. Minha filha perdeu "
+                   "uma mochila preta pequena com orelhas de coelho. Vocês a encontraram?")
+        self.assertTrue(main._message_reports_lost_item(message))
+        self.assertTrue(main._message_reports_lost_item("Esqueci meus óculos na fazenda"))
+        self.assertFalse(main._message_reports_lost_item("Perdi minha reserva"))
+        phone = "5562999999881"
+        with patch.object(main, "_load_operator_context", return_value={}), \
+                patch.object(main, "deepseek_chat") as ai:
+            response = main.ask(main.AskRequest(
+                pergunta=message, telefone=phone, mode="whatsapp", information_only=True,
+            ))
+        self.assertIn("ligue", response.resposta)
+        self.assertIn("(62) 99222-5471", response.resposta)
+        self.assertIn("08h às 17h", response.resposta)
+        self.assertIn("botão de chamada", response.resposta)
+        self.assertIn("Não consigo confirmar", response.resposta)
+        handoff = response.handoff or {}
+        self.assertEqual(handoff["motivo"], "objeto_perdido")
+        self.assertIn("mochila preta pequena", handoff["resumo"])
+        ai.assert_not_called()
+        main.sessions.pop(f"whatsapp_{phone}", None)
+
+    def test_lost_property_on_site_also_requests_call_and_hands_off(self):
+        session_id = "site_lost_property_test_123"
+        with patch.object(main, "_hydrate_reservation_draft"), \
+                patch.object(main, "deepseek_chat") as ai:
+            response = main.ask(main.AskRequest(
+                pergunta="Deixei minha bolsa aí ontem. Vocês acharam?",
+                mode="site", session_id=session_id,
+            ))
+        self.assertIn("ligue", response.resposta)
+        self.assertIn("(62) 99222-5471", response.resposta)
+        self.assertEqual((response.handoff or {})["motivo"], "objeto_perdido")
+        ai.assert_not_called()
+        main.sessions.pop(session_id, None)
+
     def test_late_arrival_notice_asks_for_a_call_without_handoff(self):
         self.assertTrue(main._message_reports_late_arrival("Talvez eu me atrase por causa do trânsito"))
         self.assertTrue(main._message_reports_late_arrival("Vamos chegar mais tarde"))
