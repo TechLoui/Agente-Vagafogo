@@ -1173,6 +1173,33 @@ def _detect_human_support_reason(message: str) -> Optional[str]:
     return None
 
 
+def _message_reports_late_arrival(message: str) -> bool:
+    normalized = _normalized_customer_message(message)
+    if not normalized:
+        return False
+    if re.search(r"\b(nao|sem) (vou|vamos|irei|iremos) (me |nos )?atrasar\b", normalized):
+        return False
+    if re.search(r"\b(pagamento|pix|cartao|boleto|cobranca)\b", normalized) and not re.search(
+        r"\b(chegar|chego|chegaremos|visita|reserva)\b", normalized,
+    ):
+        return False
+    return bool(re.search(
+        r"\b(atras\w+|chegar (mais tarde|depois)|"
+        r"chegaremos (mais tarde|depois)|chego (mais tarde|depois))\b",
+        normalized,
+    ))
+
+
+def _late_arrival_call_reply(mode: str) -> str:
+    call_hint = " Você também pode usar o botão de chamada deste WhatsApp." if mode == "whatsapp" else ""
+    return (
+        "Entendo. Se precisar avisar que vai se atrasar, por favor, ligue para nossa equipe "
+        f"no (62) 99222-5471.{call_hint} Atendemos chamadas das 08h às 17h. "
+        "Assim a equipe pode orientar você sobre a sua reserva; não consigo garantir "
+        "tolerância adicional nem mudar o horário por aqui. 🌿"
+    )
+
+
 def _reply_claims_human_handoff(message: str) -> bool:
     normalized = _normalized_customer_message(message)
     return bool(
@@ -2610,6 +2637,12 @@ def build_system_prompt(
         if mode == "site"
         else "- Alteracao ou cancelamento de reserva existente, excecao operacional e solicitacao de atendente exigem encaminhar_atendimento_humano. A ferramenta pausa o bot e avisa a equipe; nunca diga que encaminhou sem chama-la. Depois, diga apenas que a equipe continuara pelo mesmo WhatsApp, sem prometer prazo nem afirmar que a mudanca ja foi concluida.\n"
     )
+    late_arrival_rule = (
+        "- Se o cliente avisar que vai se atrasar ou perguntar sobre uma chegada posterior, "
+        "peca que ligue para (62) 99222-5471 (chamadas das 08h as 17h). "
+        "No WhatsApp, pode usar o botao de chamada. Nao confirme tolerancia adicional, "
+        "nao altere o horario e nao encaminhe ao atendimento humano apenas por esse aviso.\n"
+    )
     site_guidance_rule = (
         "- No chat do site, o proximo campo aparece em um cartao interativo logo abaixo da sua resposta. "
         "Nas etapas de escolher experiencia, data, horario, participantes, contato e pagamento, "
@@ -2663,6 +2696,7 @@ def build_system_prompt(
         f"- Cotacao, disponibilidade confirmada ou dados em coleta ainda fazem parte da nova reserva atual; nao os trate como reserva ja realizada. Expressoes como 'essa de agora' retomam o fluxo atual.\n"
         f"- Se o cliente pedir para consultar uma reserva ja realizada, priorize essa pergunta sem reiniciar nem continuar o checklist e sem criar um novo lead comercial. No chat do site, peca somente o CPF do titular, nunca codigo; assim que o receber, use consultar_reserva_cliente e apresente o resumo no proprio chat. No WhatsApp, peca somente o codigo da reserva, nunca CPF: o sistema confere o numero verificado. Informe apenas status, data, horario, experiencia e participantes retornados. Nunca invente confirmacao, exponha CPF nem mostre dados de reserva nao localizada. Alteracao e cancelamento ainda exigem atendimento humano.\n"
         f"{completion_rule}"
+        f"{late_arrival_rule}"
         f"- Brunch Gastronômico e qualquer combo ou pacote que inclua brunch exigem obrigatoriamente reserva e pagamento antecipados pelo fluxo com voce ou pelo site oficial. Nunca diga que podem ser comprados, marcados ou pagos no balcao e nunca oriente o cliente a chegar para verificar vaga na hora.\n"
         f"- Somente a Trilha individual pode ser adquirida e paga diretamente no balcao, dentro do horario de funcionamento e sujeita a disponibilidade do momento. Compra no balcao nao e reserva e nao garante vaga antecipadamente; para garantir a vaga, inclusive na Trilha, e necessario reservar e pagar antes pelo fluxo com voce ou pelo site oficial. Se o interesse estiver ambiguo, identifique primeiro se e apenas Trilha ou se inclui brunch antes de orientar sobre pagamento no local.\n"
         f"- Para a Trilha individual, nao pergunte se o cliente levara pet: pets nao entram na Trilha. Registre temPet=false na reserva dessa experiencia e explique a restricao quando relevante. Para combo com Trilha, nao avance com pet sem ajustar o passeio com o cliente.\n"
@@ -2993,6 +3027,7 @@ def _whatsapp_information_prompt(phone: str, contact_name: str, is_opening_turn:
         "Não colete CPF, e-mail ou dados de pagamento neste WhatsApp; não crie reserva, PIX, cobrança ou checkout. "
         "Uma reserva existente pode ser consultada com o código e o número verificado; nunca exponha dados de outra pessoa. "
         "Alterações, cancelamentos e pedidos de atendente exigem encaminhamento humano. "
+        "Se o cliente avisar que vai se atrasar, peça que ligue para (62) 99222-5471 pelo botão de chamada deste WhatsApp; não confirme tolerância extra nem pause o bot apenas por esse aviso. "
         "Para falar por chamada, a equipe atende neste WhatsApp das 08h às 17h. "
         "Quando o cliente pedir localização, envie o link oficial do Maps. "
         "Se uma pergunta e um pedido de reserva vierem juntos, responda a pergunta e depois apresente a escolha, sem iniciar checklist."
@@ -3007,6 +3042,12 @@ def _answer_whatsapp_information(req: AskRequest, state: SessionState, session_i
     state.reservation_draft = {}
     state.messages.append({"role": "user", "content": req.pergunta.strip()})
     state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
+
+    if _message_reports_late_arrival(req.pergunta):
+        answer = _late_arrival_call_reply("whatsapp")
+        state.messages.append({"role": "assistant", "content": answer})
+        state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
+        return AskResponse(resposta=answer, session_id=session_id)
 
     if not state.lead_draft and _message_has_commercial_lead_signal(req.pergunta):
         try:
@@ -3203,6 +3244,16 @@ def ask(req: AskRequest) -> AskResponse:
     # Keep only the last N messages.
     if len(state.messages) > MAX_HISTORY_MESSAGES:
         state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
+
+    if not is_internal_operator and _message_reports_late_arrival(req.pergunta):
+        answer = _late_arrival_call_reply(req.mode)
+        state.messages.append({"role": "assistant", "content": answer})
+        state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
+        return AskResponse(
+            resposta=answer,
+            session_id=session_id,
+            booking_ui=_site_booking_ui(state) if req.mode == "site" else None,
+        )
 
     if req.mode == "site" and not is_internal_operator:
         guidance_stage = _reservation_flow_snapshot(state.reservation_draft, state).get("etapa")

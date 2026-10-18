@@ -5,6 +5,37 @@ import main
 
 
 class ReservationFlowTests(unittest.TestCase):
+    def test_late_arrival_notice_asks_for_a_call_without_handoff(self):
+        self.assertTrue(main._message_reports_late_arrival("Talvez eu me atrase por causa do trânsito"))
+        self.assertTrue(main._message_reports_late_arrival("Vamos chegar mais tarde"))
+        self.assertFalse(main._message_reports_late_arrival("Não vamos nos atrasar"))
+        self.assertFalse(main._message_reports_late_arrival("Meu pagamento está atrasado"))
+        phone = "5562999999887"
+        with patch.object(main, "_load_operator_context", return_value={}), \
+                patch.object(main, "deepseek_chat") as ai:
+            response = main.ask(main.AskRequest(
+                pergunta="Talvez eu me atrase por causa do trânsito",
+                telefone=phone, mode="whatsapp", information_only=True,
+            ))
+        self.assertIn("ligue", response.resposta)
+        self.assertIn("(62) 99222-5471", response.resposta)
+        self.assertIsNone(response.handoff)
+        ai.assert_not_called()
+        main.sessions.pop(f"whatsapp_{phone}", None)
+
+    def test_site_late_arrival_notice_asks_for_a_call(self):
+        session_id = "site_late_arrival_test_123"
+        with patch.object(main, "_hydrate_reservation_draft"), \
+                patch.object(main, "deepseek_chat") as ai:
+            response = main.ask(main.AskRequest(
+                pergunta="Vou me atrasar para a minha reserva",
+                mode="site", session_id=session_id,
+            ))
+        self.assertIn("ligue", response.resposta)
+        self.assertIsNone(response.handoff)
+        ai.assert_not_called()
+        main.sessions.pop(session_id, None)
+
     def test_whatsapp_information_mode_greets_without_a_numbered_menu(self):
         phone = "5562999999888"
         with patch.object(main, "_load_operator_context", return_value={}), \
