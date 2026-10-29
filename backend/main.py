@@ -36,6 +36,7 @@ PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
 PROMPT_SCHEMA_VERSION = "2026-10-10.7-official-location-link"
 TEST_LEAD_PHONE = "5500000000000"
 OFFICIAL_MAPS_URL = "https://maps.app.goo.gl/47wbDVWwAHQuKho86"
+OWNER_WHATSAPP_URL = "https://wa.me/5562991150376"
 DEFAULT_PROMPT = (
     "Você é uma assistente virtual gentil e prestativa. "
     "Responda sempre em português brasileiro correto, com mensagens curtas e objetivas."
@@ -448,13 +449,13 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "encaminhar_atendimento_humano",
-            "description": "Pausa o bot e solicita atendimento da equipe. Use quando a demanda exigir acao humana, como alterar ou cancelar reserva existente, tratar excecao operacional, problema de pagamento nao resolvido pelas ferramentas ou quando o cliente pedir um atendente.",
+            "description": "Pausa o bot e solicita atendimento da equipe. Use para pedido concreto de alterar/cancelar reserva existente, excecao operacional, problema de pagamento nao resolvido ou pedido de atendente. Duvidas gerais sobre politica, prazo de cancelamento, reembolso ou desconto nao sao pedidos de encaminhamento; uma oferta de ajuda depende do aceite do cliente.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "motivo": {
                         "type": "string",
-                        "enum": ["alteracao_reserva", "cancelamento_reserva", "problema_pagamento", "solicitacao_cliente", "excecao_operacional"],
+                        "enum": ["alteracao_reserva", "cancelamento_reserva", "problema_pagamento", "solicitacao_cliente", "excecao_operacional", "ligacao_nao_atendida"],
                     },
                     "resumo": {"type": "string", "description": "Resumo curto e objetivo do que a equipe precisa fazer."},
                 },
@@ -794,7 +795,7 @@ def _message_requests_location(message: str) -> bool:
     normalized = _normalized_customer_message(message)
     patterns = (
         r"\b(endereco|localizacao|localizacao no maps|google maps|mapa|rota)\b",
-        r"\b(como (chegar|ir)|onde (fica|e)|qual o caminho)\b",
+        r"\b(como (?:faco para )?(chegar|ir)|onde (fica|e)|qual o caminho)\b",
     )
     return any(re.search(pattern, normalized) for pattern in patterns)
 
@@ -1152,10 +1153,126 @@ def _is_customer_referring_to_completed_visit(message: str) -> bool:
     return any(re.search(pattern, normalized) for pattern in patterns)
 
 
+def _explicit_human_support_request(message: str) -> bool:
+    normalized = _normalized_customer_message(message)
+    return bool(re.search(
+        r"(?<!nao )(?<!nunca )(?<!nem )\b(quero|preciso|gostaria|prefiro|pode|poderia|posso|me coloque|me passe)\b.{0,80}"
+        r"\b(atendente|humano|pessoa da equipe|falar com (uma pessoa|a equipe|alguem)|conversar com (uma pessoa|a equipe|alguem))\b",
+        normalized,
+    ))
+
+
+def _direct_support_operation(message: str) -> bool:
+    normalized = _normalized_customer_message(message)
+    operation = r"(?:cancelar|cancelamento|estornar|estorno|reembolsar|reembolso|alterar|mudar|trocar|remarcar|reagendar|corrigir)"
+    if re.search(
+        rf"(?<!nao )(?<!nunca )(?<!nem )\b(?:quero|queremos|preciso|precisamos|gostaria(?:mos)?(?: de)?|vou) "
+        rf"(?:(?:solicitar|pedir)(?: o)? )?{operation}\b", normalized,
+    ) or re.search(r"(?<!nao )(?<!nunca )(?<!nem )\b(?:cancele|remarque|reagende|altere|estorne)\b", normalized):
+        return True
+    # 'Pode cancelar, por favor?' requests an action, while 'até quantos dias
+    # pode cancelar?' asks about the policy and must leave the bot available.
+    if re.search(r"\b(?:se pode|se poderia|saber|quantos|quantas|qual|quais|quando|prazo)\b", normalized):
+        return False
+    return bool(re.search(
+        rf"(?<!nao )(?<!nunca )(?<!nem )\b(?:pode|poderia) {operation}\b", normalized,
+    ))
+
+
+def _declines_support_action(message: str) -> bool:
+    normalized = _normalized_customer_message(message)
+    if _direct_support_operation(message) or _explicit_human_support_request(message):
+        return False
+    return bool(re.search(
+        r"\b(?:nao|nunca|nem) (?:quero |vou |preciso |gostaria (?:de )?|desejo |pretendo |pode )?"
+        r"(?:cancel\w*|estorn\w*|reembols\w*|alter\w*|mudar|troc\w*|remarc\w*|reagend\w*|encaminh\w*|transfer\w*|falar com (?:a equipe|um atendente))\b",
+        normalized,
+    ))
+
+
+def _is_informational_support_question(message: str) -> bool:
+    """A policy question does not authorize changing or pausing an attendance."""
+    normalized = _normalized_customer_message(message)
+    if not normalized or _explicit_human_support_request(message):
+        return False
+    operation = r"(?:cancelar|cancelamento|estornar|estorno|reembolsar|reembolso|alterar|mudar|trocar|remarcar|reagendar|corrigir)"
+    if _direct_support_operation(message):
+        return False
+    if _declines_support_action(message):
+        return True
+    if not re.search(rf"\b(?:{operation}|desconto|cortesia|aniversariante)\b", normalized):
+        return False
+    return "?" in str(message or "") or bool(re.search(
+        r"\b(?:prazos?|politica|regras?|condicoes|condicao|multa|taxa|direito|desconto|cortesia|aniversariante|"
+        r"como funciona|como e|qual|quais|quanto|quando|posso|e possivel|se|caso|quero saber)\b",
+        normalized,
+    ))
+
+
+def _reply_offers_human_handoff(message: str) -> bool:
+    normalized = _normalized_customer_message(message)
+    return bool(
+        re.search(r"\b(?:equipe|atendente|atendimento humano|uma pessoa)\b", normalized)
+        and re.search(r"\b(?:encaminh\w*|transfer\w*|pedir|solicitar|continu\w*|atend\w*)\b", normalized)
+        and re.search(r"\b(?:posso|podemos|poderia|se quiser|caso queira|quer que|gostaria|deseja)\b", normalized)
+    )
+
+
+def _customer_accepts_human_handoff(state: SessionState) -> bool:
+    normalized = _normalized_customer_message(state.current_user_message)
+    if not re.fullmatch(
+        r"(?:sim(?: por favor)?(?: pode)?(?: encaminhar| pedir| fazer isso)?(?: por favor)?|"
+        r"pode(?: sim)?(?: fazer isso| encaminhar| pedir)?(?: por favor)?|"
+        r"claro|por favor(?: pode(?: encaminhar| pedir)?)?|quero sim|gostaria sim)", normalized,
+    ):
+        return False
+    previous = next((str(item.get("content") or "") for item in reversed(state.messages)
+                     if item.get("role") == "assistant"), "")
+    return _reply_offers_human_handoff(previous)
+
+
+def _message_reports_unanswered_call(message: str) -> bool:
+    normalized = _normalized_customer_message(message)
+    if (re.match(r"^(?:se eu|caso eu|e se|se ninguem)\b", normalized)
+            or re.search(r"\b(?:se|caso) (?:eu |a gente )?(?:ligar|telefonar)\b", normalized)):
+        return False
+    if re.search(r"\b(?:agora|ja|depois) (?:ja )?(?:me )?(?:atendeu|atenderam|falei|consegui falar|conseguimos falar)\b", normalized):
+        return False
+    if re.search(r"\b(?:nao (?:vou|quero|preciso|tentei|liguei)|nem tentei)\b", normalized):
+        return False
+    call = re.search(r"\b(?:ligar|ligando|liguei|ligamos|ligou|ligacao|ligacoes|telefone|telefonar|chamada|chamadas|caixa postal|so chama)\b", normalized)
+    failure = re.search(
+        r"\b(?:nao (?:(?:esta|estao|estava|estavam) )?(?:me |nos )?atend\w*|"
+        r"ninguem (?:me |nos )?(?:atend\w*|responde\w*)|sem (?:resposta|atendimento|retorno)|"
+        r"nao (?:consigo|consegui|conseguimos) (?:falar|contato|ligar|completar)|caixa postal)\b",
+        normalized,
+    )
+    return bool(call and failure)
+
+
+def _is_owner_phone(phone: str) -> bool:
+    digits = re.sub(r"\D", "", phone or "")
+    return digits in {"5562991150376", "556291150376", "62991150376", "6291150376"}
+
+
+def _owner_contact_reply(phone: str = "") -> str:
+    if _is_owner_phone(phone):
+        return "Entendi. Seu relato ficou registrado neste atendimento para a equipe acompanhar. 🌿"
+    return ("Entendi. Vou sinalizar ao Uirá, dono da Fazenda Vagafogo, que você tentou ligar "
+            "e não conseguiu atendimento.\n\n"
+            f"Você também pode falar diretamente com ele pelo WhatsApp:\n{OWNER_WHATSAPP_URL} 🌿")
+
+
 def _detect_human_support_reason(message: str) -> Optional[str]:
     """Detect clear operational requests that the bot cannot execute itself."""
     normalized = _normalized_customer_message(message)
     if not normalized:
+        return None
+    if _message_reports_unanswered_call(message):
+        return "ligacao_nao_atendida"
+    if _explicit_human_support_request(message):
+        return "solicitacao_cliente"
+    if _is_informational_support_question(message) or _declines_support_action(message):
         return None
     reservation_context = bool(re.search(r"\b(reserva|reservei|agendamento|ingresso)\b", normalized))
     if reservation_context and re.search(r"\b(cancelar|cancelamento|estornar|estorno|reembolso)\b", normalized):
@@ -1234,10 +1351,32 @@ def _lost_item_call_reply(mode: str) -> str:
     )
 
 
+def _handoff_call_instruction(mode: str) -> str:
+    destination = ("pelo botão de chamada deste WhatsApp" if mode == "whatsapp"
+                   else "pelo WhatsApp da equipe: https://wa.me/5562992225471. Abra a conversa e toque no botão de chamada")
+    return (f"Para tratar essa solicitação com a equipe, por favor, ligue {destination}. "
+            "Atendemos chamadas das 08h às 17h. 📞")
+
+
+def _ensure_handoff_call_instruction(answer: str, handoff: Optional[Dict[str, Any]], mode: str) -> str:
+    if not handoff or handoff.get("motivo") == "ligacao_nao_atendida":
+        return answer
+    normalized = _normalized_customer_message(answer)
+    destination_present = ("botao de chamada" in normalized and "whatsapp" in normalized
+                           if mode == "whatsapp" else "https://wa.me/5562992225471" in answer)
+    if destination_present and re.search(r"\b(?:ligue|ligar)\b", normalized) and "08h" in normalized and "17h" in normalized:
+        return answer
+    return f"{answer.rstrip()}\n\n{_handoff_call_instruction(mode)}".strip()
+
+
 def _reply_claims_human_handoff(message: str) -> bool:
     normalized = _normalized_customer_message(message)
+    if _reply_offers_human_handoff(message):
+        return False
+    if re.search(r"\bnao (?:vou |foi |sera |foi possivel )?(?:encaminh\w*|transfer\w*)\b", normalized):
+        return False
     return bool(
-        re.search(r"\b(encaminhei|encaminhar|transferi|transferir)\b", normalized)
+        re.search(r"\b(encaminhei|encaminhado|encaminhada|vou encaminhar|transferi|transferido|transferida|vou transferir)\b", normalized)
         and re.search(r"\b(equipe|atendente|atendimento humano)\b", normalized)
     )
 
@@ -1292,18 +1431,78 @@ def _completion_channel_from_message(message: str) -> str:
 
 def _booking_mode_from_message(message: str) -> str:
     """Interpret an explicit guided-chat or self-service-form choice."""
-    normalized = _normalized_customer_message(message)
-    guided = bool(re.search(
-        r"\b(guiad[ao]?|assistid[ao]?|assistente|com a jatoba|com voce|contigo|passo a passo|me ajud\w*|me gui\w*|por aqui|pelo chat|no chat)\b",
-        normalized,
-    ))
-    form = bool(re.search(
-        r"\b(formulario|preencher|por conta propria|sozinh[ao]?|eu mesm[ao]|sem ajuda|pelo site|no site)\b",
-        normalized,
-    ))
-    if guided == form:
+    choices = []
+    decision = r"(?<!nao )(?<!nunca )\b(?:prefiro|quero|vou|escolho|decidi|optei por|pode ser|gostaria(?: de)?) "
+    for part in re.split(r"[\r\n.!?;]+", str(message or "")):
+        normalized = _normalized_customer_message(part)
+        if not normalized or re.search(r"\b(?:quero|gostaria de) (?:saber|entender)\b", normalized):
+            continue
+        if re.match(r"^(?:como|qual|quais|quanto|quando|onde|por que|sera|posso|pode me explicar)\b", normalized):
+            continue
+        if (re.search(r"\bou\b", normalized)
+                and re.search(r"\b(?:formulario|preencher|por conta propria|pelo site)\b", normalized)
+                and re.search(r"\b(?:guiad[ao]|jatoba|pelo chat|passo a passo)\b", normalized)):
+            continue
+        guided_target = r"(?:fazer )?(?:a |uma )?(?:(?:reserva|atendimento) )?(?:guiad[ao]|assistid[ao])\b|(?:reservar |fazer (?:a |uma )?reserva )?(?:com a jatoba|com voce|contigo|passo a passo|por aqui|pelo chat|no chat)\b"
+        form_target = r"(?:preencher\b|(?:o |um )?formulario\b|(?:fazer |concluir |reservar )?(?:por conta propria|sozinh[ao]|pelo site|no site)\b)"
+        guided = bool(re.search(decision + rf"(?:{guided_target})", normalized)
+                      or re.fullmatch(r"(?:guiad[ao]|reserva guiada|com a jatoba|com voce|contigo|passo a passo|por aqui|pelo chat|no chat)(?: por favor)?", normalized))
+        form = bool(re.search(decision + form_target, normalized)
+                    or re.fullmatch(r"(?:formulario|por conta propria|pelo site|no site)(?: por favor)?", normalized))
+        if guided != form:
+            choices.append("site_chat" if guided else "site")
+    if not choices:
         return ""
-    return "site_chat" if guided else "site"
+    return choices[-1]
+
+
+def _site_booking_mode_selection(message: str, selection: Any = None,
+                                draft: Optional[Dict[str, Any]] = None,
+                                history: Optional[List[Dict[str, Any]]] = None) -> str:
+    if isinstance(selection, dict) and selection.get("step") == "booking_mode":
+        mode = selection.get("mode")
+        selected = {"self_service": "site", "guided": "site_chat"}.get(mode) if isinstance(mode, str) else ""
+        if selected:
+            return selected
+    selected = _booking_mode_from_message(message)
+    if selected and not re.search(
+        r"\b(?:reserva|reservar|formulario|preencher|guiad[ao]|assistid[ao]|por conta propria)\b",
+        _normalized_customer_message(message),
+    ):
+        # Short answers such as 'por aqui' are choices only in a booking
+        # context; they may otherwise mean staying in an ordinary conversation.
+        booking_context = any((draft or {}).get(key) for key in (
+            "siteBookingStarted", "tipoOferta", "ofertaId", "data", "participantesPorTipo",
+        )) or any(item.get("role") == "assistant" and _reply_repeats_booking_choice(str(item.get("content") or ""))
+                  for item in (history or [])[-4:])
+        if not booking_context:
+            return ""
+    return selected
+
+
+def _site_booking_mode_from_history(messages: List[Dict[str, Any]], draft: Dict[str, Any]) -> str:
+    for index in range(len(messages) - 1, -1, -1):
+        item = messages[index]
+        if item.get("role") == "user":
+            selected = _site_booking_mode_selection(str(item.get("content") or ""), draft=draft, history=messages[:index])
+            if selected:
+                return selected
+    return ""
+
+
+def _self_service_booking_reply() -> str:
+    return ("Claro! Para preencher a reserva por conta própria, acesse o formulário oficial: "
+            "https://vagafogo.com.br/reservar\n\n"
+            "Por lá você escolhe a experiência, confere as vagas e conclui o pagamento com segurança. 🌿")
+
+
+def _reply_repeats_booking_choice(message: str) -> bool:
+    normalized = _normalized_customer_message(message)
+    return bool(
+        re.search(r"\b(?:guiad[ao]|chat|passo a passo|jatoba|com voce)\b", normalized)
+        and re.search(r"\b(?:formulario|por conta propria)\b", normalized)
+        and re.search(r"\b(?:prefere|qual (?:opcao|forma)|como (?:quer|deseja) seguir|escolha|escolhe)\b", normalized)
+    )
 
 
 def _message_is_direct_question(message: str) -> bool:
@@ -2051,6 +2250,12 @@ def _execute_agent_tool(
         return {"error": "acesso_interno_negado"}
     operator_phone = _session_phone(state, session_id)
     if name == "encaminhar_atendimento_humano":
+        if _is_informational_support_question(state.current_user_message) or _declines_support_action(state.current_user_message):
+            return {
+                "encaminhado": False,
+                "motivo": "duvida_informativa",
+                "orientacao": "Responda a duvida com a politica ou catalogo oficial, sem inventar condicoes. Se a informacao nao estiver disponivel, explique a limitacao e ofereca contato com a equipe sem pausar o bot; aguarde o aceite do cliente.",
+            }
         reason = str(arguments.get("motivo") or "excecao_operacional").strip()[:80]
         summary = str(arguments.get("resumo") or state.current_user_message or "Atendimento depende da equipe.").strip()[:600]
         state.handoff_request = {
@@ -2061,9 +2266,9 @@ def _execute_agent_tool(
             "encaminhado": True,
             "motivo": reason,
             "orientacao": (
-                "Informe brevemente que a equipe recebera o pedido e podera continuar pelo WhatsApp informado. Nao prometa prazo, nao diga que a alteracao ja foi feita e nao faca outra pergunta."
-                if mode == "site"
-                else "Informe brevemente que a equipe continuara pelo mesmo WhatsApp. Nao prometa prazo, nao diga que a alteracao ja foi feita e nao faca outra pergunta."
+                f"Informe o contato direto do Uira: {OWNER_WHATSAPP_URL}. Nao repita a orientacao de ligar para o numero sem atendimento."
+                if reason == "ligacao_nao_atendida" else
+                f"Informe brevemente que a equipe recebera o pedido. Peca explicitamente que o cliente ligue: {_handoff_call_instruction(mode)} Nao prometa prazo, nao diga que a alteracao ja foi feita e nao faca outra pergunta."
             ),
         }
     if name == "consultar_reservas_internas":
@@ -2667,9 +2872,14 @@ def build_system_prompt(
         else "- O telefone do WhatsApp ja esta disponivel pela sessao; nao obrigue o cliente a repeti-lo.\n"
     )
     handoff_rule = (
-        "- Alteracao ou cancelamento de reserva existente, excecao operacional e solicitacao de atendente exigem encaminhar_atendimento_humano. A ferramenta avisa a equipe; nunca diga que encaminhou sem chama-la. Depois, diga apenas que a equipe podera continuar pelo WhatsApp informado, sem prometer prazo nem afirmar que a mudanca ja foi concluida.\n"
+        "- Alteracao ou cancelamento de reserva existente, excecao operacional e solicitacao de atendente exigem encaminhar_atendimento_humano. A ferramenta avisa a equipe; nunca diga que encaminhou sem chama-la. Depois, peca explicitamente que o cliente ligue pelo WhatsApp da equipe, sem prometer prazo nem afirmar que a mudanca ja foi concluida.\n"
         if mode == "site"
-        else "- Alteracao ou cancelamento de reserva existente, excecao operacional e solicitacao de atendente exigem encaminhar_atendimento_humano. A ferramenta pausa o bot e avisa a equipe; nunca diga que encaminhou sem chama-la. Depois, diga apenas que a equipe continuara pelo mesmo WhatsApp, sem prometer prazo nem afirmar que a mudanca ja foi concluida.\n"
+        else "- Alteracao ou cancelamento de reserva existente, excecao operacional e solicitacao de atendente exigem encaminhar_atendimento_humano. A ferramenta pausa o bot e avisa a equipe; nunca diga que encaminhou sem chama-la. Depois, peca explicitamente que o cliente ligue pelo botao de chamada deste WhatsApp, das 08h as 17h, sem prometer prazo nem afirmar que a mudanca ja foi concluida.\n"
+    )
+    handoff_rule += (
+        "- Se o cliente relatar que tentou ligar e ninguem atende, encaminhe com motivo ligacao_nao_atendida "
+        f"e informe o contato direto do Uira, dono da Fazenda Vagafogo: {OWNER_WHATSAPP_URL}. "
+        "Nao repita a orientacao de ligar para o mesmo numero nem prometa prazo ou que ele ja respondeu.\n"
     )
     call_instruction = (
         "pelo botao de chamada desta conversa no proprio WhatsApp"
@@ -2766,6 +2976,8 @@ def build_system_prompt(
         f"- Se o cliente disser que vai decidir, pensar, alinhar com outras pessoas, retornar depois ou chamar se resolver ir, responda brevemente e sem nova pergunta. Encerre o ciclo atual sem reserva e nao solicite retomada automatica; preserve o contexto para quando ele voltar por iniciativa propria.\n"
         f"- Se o cliente informar que aquela reserva e antiga ou que a visita ja aconteceu, reconheca o engano de forma breve, nao ofereca outro assunto e nao faca nenhuma pergunta. Encerre o atendimento como visita_ja_realizada, sem retomadas automaticas.\n"
         f"{handoff_rule}"
+        f"- Duvida geral sobre politica, prazos de cancelamento, reembolso, multa ou desconto nao e pedido para cancelar/alterar reserva nem autoriza pausar o bot. Responda com informacao oficial; se faltar, explique e ofereca a equipe, aguardando o aceite. 'Posso encaminhar?' e apenas uma oferta. Continue respondendo outras perguntas enquanto nao houver pedido concreto ou aceite.\n"
+        f"- Perguntas sobre desconto de aniversariante sao informativas: consulte o catalogo e a politica oficial. Se nao houver regra disponivel, diga que nao consegue confirmar esse beneficio; nao invente desconto, cortesia nem ausencia deles e nao encaminhe automaticamente.\n"
         f"- Nao encerre por agradecimento se houver dados obrigatorios, confirmacao ou pagamento pendente. Esses casos continuam em acompanhamento. Sem resposta, o gateway faz uma unica retomada educada dentro da janela permitida e depois suspende; pagamento confirmado fecha automaticamente pelo webhook.\n"
         f"- Saudacoes, recados, fornecedores, curriculos, avisos e assuntos sem relacao com reserva ou duvidas das experiencias nao sao leads; nao chame registrar_lead nesses casos.\n"
         f"- Para etapa e resultado do lead, use apenas os valores enumerados pela ferramenta; nunca invente tags ou sinonimos.\n"
@@ -3073,7 +3285,9 @@ def _whatsapp_information_prompt(phone: str, contact_name: str, is_opening_turn:
         "Se escolher a ajuda passo a passo, use https://vagafogo.com.br/?atendimento=1. Se escolher o formulário, use https://vagafogo.com.br/reservar. "
         "Não colete CPF, e-mail ou dados de pagamento neste WhatsApp; não crie reserva, PIX, cobrança ou checkout. "
         "Uma reserva existente pode ser consultada com o código e o número verificado; nunca exponha dados de outra pessoa. "
-        "Alterações, cancelamentos e pedidos de atendente exigem encaminhamento humano. "
+        "Pedidos concretos de alteração/cancelamento e pedidos de atendente exigem encaminhamento humano. "
+        "Ao encaminhar, peça explicitamente que o cliente ligue pelo botão de chamada deste WhatsApp, das 08h às 17h; não diga apenas que deve aguardar a equipe. "
+        "Dúvidas gerais sobre política, prazo de cancelamento, reembolso, multa ou desconto de aniversariante não autorizam encaminhar nem pausar o bot: responda com política/catálogo oficial sem inventar benefícios. Uma oferta de encaminhamento só é efetivada após o aceite do cliente; continue respondendo outras perguntas. "
         "Se o cliente avisar que vai se atrasar, peça que ligue pelo botão de chamada aqui neste próprio WhatsApp; não confirme tolerância extra nem pause o bot apenas por esse aviso. "
         "Para falar por chamada, a equipe atende neste WhatsApp das 08h às 17h. "
         "Quando o cliente pedir localização, envie o link oficial do Maps. "
@@ -3089,6 +3303,14 @@ def _answer_whatsapp_information(req: AskRequest, state: SessionState, session_i
     state.reservation_draft = {}
     state.messages.append({"role": "user", "content": req.pergunta.strip()})
     state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
+
+    if _message_reports_unanswered_call(req.pergunta):
+        answer = _owner_contact_reply(phone)
+        if not _is_owner_phone(phone):
+            state.handoff_request = {"motivo": "ligacao_nao_atendida", "resumo": req.pergunta.strip()[:600]}
+        state.messages.append({"role": "assistant", "content": answer})
+        state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
+        return AskResponse(resposta=answer, session_id=session_id, handoff=state.handoff_request)
 
     if _message_reports_late_arrival(req.pergunta):
         answer = _late_arrival_call_reply("whatsapp")
@@ -3155,8 +3377,12 @@ def _answer_whatsapp_information(req: AskRequest, state: SessionState, session_i
         answer += "\n\nVocê prefere reservar comigo, passo a passo, ou preencher o formulário por conta própria?"
     if state.handoff_request is None:
         reason = _detect_human_support_reason(req.pergunta)
-        if reason or _reply_claims_human_handoff(answer):
+        if not reason and _customer_accepts_human_handoff(state):
+            reason = "solicitacao_cliente"
+        if reason or (not _is_informational_support_question(req.pergunta)
+                      and not _declines_support_action(req.pergunta) and _reply_claims_human_handoff(answer)):
             state.handoff_request = {"motivo": reason or "excecao_operacional", "resumo": req.pergunta.strip()[:600]}
+    answer = _ensure_handoff_call_instruction(answer, state.handoff_request, "whatsapp")
     state.messages.append({"role": "assistant", "content": answer})
     state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
     return AskResponse(resposta=answer, session_id=session_id, media=state.outbound_media, handoff=state.handoff_request)
@@ -3265,14 +3491,17 @@ def ask(req: AskRequest) -> AskResponse:
         # A escolha do canal e uma etapa funcional, nao apenas uma sugestao ao
         # modelo. Uma resposta explicita e persistida antes da proxima inferencia.
         completion_channel = (
-            _booking_mode_from_message(req.pergunta)
-            if req.mode == "site" and state.reservation_draft.get("siteBookingStarted")
+            _site_booking_mode_selection(req.pergunta, req.resposta_interativa, state.reservation_draft, state.messages)
+            if req.mode == "site"
             else _completion_channel_from_message(req.pergunta) if req.mode != "site" else ""
         )
+        if (req.mode == "site" and not completion_channel
+                and state.reservation_draft.get("canalConclusao") not in {"site", "site_chat"}):
+            completion_channel = _site_booking_mode_from_history(state.messages, state.reservation_draft)
         if completion_channel:
             state.reservation_draft = _merge_draft(
                 state.reservation_draft,
-                {"canalConclusao": completion_channel},
+                {"canalConclusao": completion_channel, **({"siteBookingStarted": True} if req.mode == "site" else {})},
             )
             _persist_reservation_draft(state, session_id, req.mode)
 
@@ -3299,6 +3528,15 @@ def ask(req: AskRequest) -> AskResponse:
     if len(state.messages) > MAX_HISTORY_MESSAGES:
         state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
 
+    if not is_internal_operator and _message_reports_unanswered_call(req.pergunta):
+        phone = _session_phone(state, session_id)
+        answer = _owner_contact_reply(phone)
+        if not _is_owner_phone(phone):
+            state.handoff_request = {"motivo": "ligacao_nao_atendida", "resumo": req.pergunta.strip()[:600]}
+        state.messages.append({"role": "assistant", "content": answer})
+        state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
+        return AskResponse(resposta=answer, session_id=session_id, handoff=state.handoff_request)
+
     if not is_internal_operator and _message_reports_late_arrival(req.pergunta):
         answer = _late_arrival_call_reply(req.mode)
         state.messages.append({"role": "assistant", "content": answer})
@@ -3317,6 +3555,10 @@ def ask(req: AskRequest) -> AskResponse:
         return AskResponse(resposta=answer, session_id=session_id, handoff=state.handoff_request)
 
     if req.mode == "site" and not is_internal_operator:
+        if completion_channel == "site":
+            answer = _self_service_booking_reply()
+            state.messages.append({"role": "assistant", "content": answer})
+            return AskResponse(resposta=answer, session_id=session_id)
         guidance_stage = _reservation_flow_snapshot(state.reservation_draft, state).get("etapa")
         choice = _site_guidance_choice(req.pergunta, req.resposta_interativa)
         pending_acknowledgment = (
@@ -3399,10 +3641,8 @@ def ask(req: AskRequest) -> AskResponse:
                       "preencher o formulário no seu ritmo. Como prefere seguir? 🌿")
             state.messages.append({"role": "assistant", "content": answer})
             return AskResponse(resposta=answer, session_id=session_id, booking_ui=_site_booking_ui(state))
-        if completion_channel == "site" and current_step == "encaminhar_site":
-            answer = ("Claro! Para preencher a reserva por conta própria, acesse o formulário oficial: "
-                      "https://vagafogo.com.br/reservar\n\n"
-                      "Por lá você escolhe a experiência, confere as vagas e conclui o pagamento com segurança. 🌿")
+        if current_step == "encaminhar_site" and not _message_is_direct_question(req.pergunta):
+            answer = _self_service_booking_reply()
             state.messages.append({"role": "assistant", "content": answer})
             return AskResponse(resposta=answer, session_id=session_id)
 
@@ -3631,16 +3871,27 @@ def ask(req: AskRequest) -> AskResponse:
     if _reply_exposes_internal_workflow(answer):
         answer = _normalize_customer_reply_format(_tool_loop_fallback_reply(state.reservation_draft, state))
     if not is_internal_operator:
+        if req.mode == "site" and _reply_repeats_booking_choice(answer):
+            selected_mode = state.reservation_draft.get("canalConclusao")
+            if selected_mode == "site":
+                answer = _self_service_booking_reply()
+            elif selected_mode == "site_chat":
+                answer = "Combinado, seguimos com a reserva aqui no chat. Os dados que você já informou continuam preservados. 🌿"
         answer = _polish_customer_portuguese(answer)
         answer = _ensure_official_location_link(answer, req.pergunta)
 
     if not is_internal_operator and state.handoff_request is None:
         detected_handoff_reason = _detect_human_support_reason(req.pergunta)
-        if detected_handoff_reason or _reply_claims_human_handoff(answer):
+        if not detected_handoff_reason and _customer_accepts_human_handoff(state):
+            detected_handoff_reason = "solicitacao_cliente"
+        if detected_handoff_reason or (not _is_informational_support_question(req.pergunta)
+                                       and not _declines_support_action(req.pergunta) and _reply_claims_human_handoff(answer)):
             state.handoff_request = {
                 "motivo": detected_handoff_reason or "excecao_operacional",
                 "resumo": req.pergunta.strip()[:600],
             }
+
+    answer = _ensure_handoff_call_instruction(answer, state.handoff_request, req.mode)
 
     # Uma despedida inequivoca apos uma duvida resolvida fecha o acompanhamento
     # sem apagar o historico temporario. Fluxos de reserva ou pagamento ainda

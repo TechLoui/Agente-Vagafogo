@@ -24,6 +24,9 @@ const conv = require("./conversationsStore");
 const outboundIdempotency = require("./outboundIdempotencyStore");
 const { claimDispatchSlot } = require("./dispatchPacer");
 const contactControlStore = require("./contactControlStore");
+const { createContactModeSetter, applyContactModeRequest } = require("./contactModeMutations");
+const { createOwnerCallEscalator } = require("./ownerCallEscalation");
+const { serializeHumanHandoffs, buildHumanHandoffEvent, notifyHumanHandoffWithRetry } = require("./humanHandoffAlerts");
 const { classifyDispatchValidity } = require("./dispatchExpiry");
 const {
   humanAutoReturnDeadline,
@@ -327,42 +330,12 @@ async function getContactMode(jid) {
   return contactModes.get(jid)?.mode || "bot";
 }
 
-async function setContactMode(jid, mode, extra = {}) {
-  await ensureContactModesLoaded();
-  let saved;
-  if (mode === "bot") {
-    await contactControlStore.remove(jid);
-    contactModes.delete(jid);
-    saved = { jid, mode, updatedAt: Date.now() };
-  } else {
-    const current = contactModes.get(jid) || {};
-    const mergedExtra = { ...current, ...extra };
-    if (mode === "human") {
-      const config = await getBotConfig();
-      const timeoutMinutes = Math.max(1, Math.min(1440, Number(config.humanHandoffAutoReturnMinutes || 20)));
-      mergedExtra.autoReturnAt = Number.isFinite(Number(extra.autoReturnAt)) && Number(extra.autoReturnAt) > 0
-        ? Number(extra.autoReturnAt)
-        : Date.now() + timeoutMinutes * 60 * 1000;
-    } else {
-      mergedExtra.autoReturnAt = null;
-    }
-    saved = await contactControlStore.save(jid, mode, mergedExtra);
-    contactModes.set(jid, saved);
-  }
-  const phone = normalizeRealPhone(extra.phone);
-  const name = normalizeContactName(extra.name);
-  await conv.setStatus(jid, mode, {
-    lastActivityAt: Date.now(),
-    ...(phone ? { phone } : {}),
-    ...(name ? { name } : {}),
-  });
-  if (mode !== "bot") {
-    const pending = pendingReplies.get(jid);
-    if (pending?.timer) clearTimeout(pending.timer);
-    pendingReplies.delete(jid);
-  }
-  return saved;
-}
+const setContactMode = createContactModeSetter({
+  ensureLoaded: ensureContactModesLoaded, controls: contactModes, store: contactControlStore,
+  getConfig: getBotConfig, setConversationStatus: (jid, mode, extra) => conv.setStatus(jid, mode, extra),
+  getPendingReplies: () => pendingReplies,
+  normalizePhone: normalizeRealPhone, normalizeName: normalizeContactName,
+});
 
 async function refreshHumanAutoReturn(jid, extra = {}) {
   await ensureContactModesLoaded();
@@ -1181,6 +1154,8 @@ function normalizeHumanHandoff(value = {}) {
     "problema_pagamento",
     "solicitacao_cliente",
     "excecao_operacional",
+    "objeto_perdido",
+    "ligacao_nao_atendida",
   ]);
   const reason = String(value?.motivo || "excecao_operacional").trim().toLowerCase();
   return {
@@ -1189,25 +1164,36 @@ function normalizeHumanHandoff(value = {}) {
   };
 }
 
-async function activateHumanHandoff(remoteJid, phone, contactName, handoffValue) {
+const activateHumanHandoff = serializeHumanHandoffs(async (remoteJid, phone, contactName, handoffValue) => {
   const handoff = normalizeHumanHandoff(handoffValue);
-  await setContactMode(remoteJid, "human", {
+  const saved = await setContactMode(remoteJid, "human", {
     phone,
     name: contactName,
     reason: handoff.motivo,
     updatedBy: "bot_handoff",
     handoffPending: true,
-    handoffRequestedAt: Date.now(),
+  }, {
+    automaticHumanHandoff: true,
+    conversationStatus: { unread: 1, awaitingClientSince: null, inactivityStage: 0,
+      inactivityLastSentAt: null, suspendedAt: null },
   });
-  await conv.setStatus(remoteJid, "human", {
-    lastActivityAt: Date.now(),
-    unread: 1,
-    awaitingClientSince: null,
-    inactivityStage: 0,
-    inactivityLastSentAt: null,
-    suspendedAt: null,
+  if (!saved) return null;
+  const requestedAt = saved.handoffRequestedAt;
+  if (!phone) return saved;
+  const event = buildHumanHandoffEvent({
+    phone, name: contactName, jid: remoteJid,
+    reason: handoff.motivo, summary: handoff.resumo, requestedAt,
   });
-  if (!phone) return;
+  if (event) void notifyHumanHandoffWithRetry(event, {
+    notify: notifyMainBackend,
+    isCurrent: async () => {
+      const currentMode = await getContactMode(remoteJid);
+      if (currentMode === "unavailable") throw new Error("CONTACT_CONTROLS_UNAVAILABLE");
+      const control = contactModes.get(remoteJid);
+      return currentMode === "human" && control?.handoffPending === true
+        && Number(control.handoffRequestedAt) === requestedAt;
+    },
+  });
   await notifyMainBackend("/internal/agente/ferramentas/lead", {
     sessionId: `whatsapp_${phone}`,
     telefone: phone,
@@ -1218,17 +1204,24 @@ async function activateHumanHandoff(remoteJid, phone, contactName, handoffValue)
     proximaAcao: "Equipe deve assumir e continuar o atendimento pelo WhatsApp",
     resumo: handoff.resumo,
   });
-}
+  return saved;
+});
+
+const escalateUnansweredCallToOwner = createOwnerCallEscalator({
+  getMode: getContactMode, getControl: (jid) => contactModes.get(jid), setMode: setContactMode,
+  notify: notifyMainBackend, sendRecorded: sendRecordedText,
+});
 
 async function handoffRequestedByCustomer(remoteJid, phone, contactName) {
   const siteChatUrl = buildSiteChatRedirectUrl(WEB_CHAT_URL, phone);
   const confirmation = buildHumanHandoffMessage(siteChatUrl);
-  await activateHumanHandoff(
+  const activated = await activateHumanHandoff(
     remoteJid,
     phone,
     contactName,
     { motivo: "solicitacao_cliente", resumo: "Cliente solicitou atendimento de uma pessoa da equipe." },
   );
+  if (!activated) return;
   const sent = await humanizedSend(remoteJid, confirmation);
   if (sent.ok) {
     await conv.addMessage(remoteJid, { from: "bot", text: confirmation });
@@ -1709,18 +1702,15 @@ async function answerWithBackend(remoteJid, currentMessages, informationOnly = t
       if (LOG_LIFECYCLE) console.log(event, { jid: remoteJid, reason: sent.error });
       return;
     }
+    // A falha da confirmação ao cliente não deve impedir a equipe de receber
+    // um pedido humano efetivo. Respostas obsoletas/canceladas saem acima.
+    if (handoff) await activateHumanHandoff(remoteJid, phone, contactName, handoff);
     if (sent.ok) {
       const textsToStore = deliveredTexts.length ? deliveredTexts : [reply];
       for (const text of textsToStore) {
         await conv.addMessage(remoteJid, { from: "bot", text });
       }
       if (handoff) {
-        await activateHumanHandoff(
-          remoteJid,
-          phone,
-          contactName,
-          handoff,
-        );
         return;
       }
       const finalReply = textsToStore[textsToStore.length - 1] || reply;
@@ -2226,6 +2216,7 @@ async function handleIncomingMessage(msg) {
     sourceId: msgId,
     sourceTimestamp: messageTimestampMs(msg),
   });
+  if (await escalateUnansweredCallToOwner(remoteJid, { phone, name: contactName, text, old: velha })) return;
   if (humano) await refreshHumanAutoReturn(remoteJid, { phone, name: contactName, updatedBy: "client_activity" });
 
   if (podeResponder && isExplicitHumanHandoffRequest(text)) {
@@ -2759,14 +2750,8 @@ app.post("/api/contacts/:jid/mode", requireUserOrService, async (req, res) => {
     if (!["bot", "human", "blocked"].includes(mode)) {
       return res.status(400).json({ ok: false, error: "mode deve ser bot, human ou blocked" });
     }
-    const saved = await setContactMode(req.params.jid, mode, {
-      phone: req.body?.phone,
-      name: req.body?.name,
-      reason: req.body?.reason,
-      updatedBy: req.body?.updatedBy,
-      handoffPending: false,
-      handoffRequestedAt: null,
-    });
+    const saved = await applyContactModeRequest(setContactMode, req.params.jid, mode, req.body || {});
+    if (!saved) return res.status(409).json({ ok: false, error: "CONTACT_CONTROL_CHANGED" });
     res.json({ ok: true, control: saved });
   } catch (error) {
     res.status(500).json({ ok: false, error: error?.message || String(error) });

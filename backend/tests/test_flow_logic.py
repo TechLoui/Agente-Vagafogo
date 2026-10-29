@@ -1,10 +1,109 @@
 import unittest
+from copy import deepcopy
 from unittest.mock import Mock, patch
 
 import main
 
 
 class ReservationFlowTests(unittest.TestCase):
+    def test_reservation_handoff_asks_for_whatsapp_call_even_when_ai_omits_it(self):
+        omitted_call_reply = (
+            "Mara, seu pedido de alteração está registrado para 31/10 às 09:00, para 2 pessoas. "
+            "Ainda não consigo confirmar a mudança por aqui. A equipe continuará neste mesmo WhatsApp."
+        )
+
+        def answer_with_handoff(**kwargs):
+            kwargs["state"].handoff_request = {"motivo": "alteracao_reserva", "resumo": "Alterar para 31/10 às 09:00, para 2 pessoas."}
+            return omitted_call_reply
+
+        for mode, information_only in [("whatsapp", True), ("whatsapp", False), ("site", False)]:
+            session_id = f"site_handoff_call_{mode}_{information_only}_test"
+            phone = "5562999999871"
+            with self.subTest(mode=mode, information_only=information_only), \
+                    patch.object(main, "_hydrate_reservation_draft"), \
+                    patch.object(main, "_load_operator_context", return_value={}), \
+                    patch.object(main, "_save_lead_snapshot"), \
+                    patch.object(main, "deepseek_chat", side_effect=answer_with_handoff) as ai:
+                response = main.ask(main.AskRequest(
+                    pergunta="31/10 às 09:00, para 2 pessoas.", telefone=phone, session_id=session_id,
+                    mode=mode, information_only=information_only,
+                ))
+            ai.assert_called_once()
+            self.assertEqual(response.handoff["motivo"], "alteracao_reserva")
+            self.assertIn("por favor, ligue", response.resposta)
+            self.assertIn("08h às 17h", response.resposta)
+            self.assertIn("botão de chamada", response.resposta)
+            self.assertIn("31/10", response.resposta)
+            if mode == "site":
+                self.assertIn("https://wa.me/5562992225471", response.resposta)
+            else:
+                self.assertIn("deste WhatsApp", response.resposta)
+            main.sessions.pop(session_id if mode == "site" else f"whatsapp_{phone}", None)
+
+    def test_call_guard_preserves_unanswered_call_owner_and_does_not_repeat_instruction(self):
+        handoff = {"motivo": "alteracao_reserva"}
+        answer = main._ensure_handoff_call_instruction("Pedido registrado.", handoff, "whatsapp")
+        self.assertEqual(main._ensure_handoff_call_instruction(answer, handoff, "whatsapp"), answer)
+        self.assertEqual(main._ensure_handoff_call_instruction("Uma dúvida informativa.", None, "whatsapp"), "Uma dúvida informativa.")
+        owner_reply = main._owner_contact_reply()
+        self.assertEqual(main._ensure_handoff_call_instruction(owner_reply, {"motivo": "ligacao_nao_atendida"}, "whatsapp"), owner_reply)
+        self.assertNotIn("botão de chamada", owner_reply)
+
+    def test_unanswered_call_routes_directly_to_owner_without_ai(self):
+        messages = [
+            "Estou tentando ligar, mas não atende",
+            "Liguei e ninguém atendeu o telefone",
+            "Estou ligando e não estão atendendo",
+            "Não consegui falar por telefone",
+            "O telefone só cai na caixa postal",
+        ]
+        for message in messages:
+            with self.subTest(message=message):
+                self.assertTrue(main._message_reports_unanswered_call(message))
+                self.assertEqual(main._detect_human_support_reason(message), "ligacao_nao_atendida")
+        for message in ["Oi", "...", "Que horas atendem as ligações?", "Posso ligar para vocês?",
+                        "Se eu ligar e ninguém atender, o que faço?", "Liguei e não atendeu, mas agora consegui falar",
+                        "Liguei e não atendeu, mas agora atendeu", "E caso eu ligar e ninguém atender?",
+                        "Liguei e não atendeu, mas já me atenderam",
+                        "Não tentei ligar, o telefone não atende"]:
+            self.assertFalse(main._message_reports_unanswered_call(message), message)
+        for mode in ["site", "whatsapp"]:
+            session_id = f"site_owner_contact_{mode}_test"
+            phone = "5562999999882"
+            with patch.object(main, "_hydrate_reservation_draft"), \
+                    patch.object(main, "_load_operator_context", return_value={}), \
+                    patch.object(main, "_save_lead_snapshot"), \
+                    patch.object(main, "deepseek_chat") as ai:
+                response = main.ask(main.AskRequest(
+                    pergunta=messages[0], telefone=phone, mode=mode, information_only=mode == "whatsapp",
+                    session_id=session_id,
+                ))
+            self.assertIn("Uirá", response.resposta)
+            self.assertIn("dono da Fazenda", response.resposta)
+            self.assertIn("https://wa.me/5562991150376", response.resposta)
+            self.assertEqual(response.handoff["motivo"], "ligacao_nao_atendida")
+            self.assertEqual(response.handoff["resumo"], messages[0])
+            self.assertNotIn("já respondeu", response.resposta)
+            ai.assert_not_called()
+            main.sessions.pop(session_id if mode == "site" else f"whatsapp_{phone}", None)
+
+    def test_owner_call_complaint_does_not_forward_to_himself(self):
+        for mode in ["site", "whatsapp"]:
+            for phone in ["5562991150376", "556291150376"]:
+                session_id = f"owner_own_contact_{mode}_{phone}"
+                with self.subTest(mode=mode, phone=phone), \
+                        patch.object(main, "_hydrate_reservation_draft"), \
+                        patch.object(main, "_load_operator_context", return_value={}), \
+                        patch.object(main, "deepseek_chat") as ai:
+                    response = main.ask(main.AskRequest(
+                        pergunta="Estou tentando ligar, mas não atende", telefone=phone,
+                        mode=mode, information_only=mode == "whatsapp", session_id=session_id,
+                    ))
+                self.assertIsNone(response.handoff)
+                self.assertNotIn(main.OWNER_WHATSAPP_URL, response.resposta)
+                ai.assert_not_called()
+                main.sessions.pop(session_id if mode == "site" else f"whatsapp_{phone}", None)
+
     def test_lost_property_requests_call_and_hands_off_on_whatsapp(self):
         message = ("Bom dia. Ontem estive aí com minha família. Minha filha perdeu "
                    "uma mochila preta pequena com orelhas de coelho. Vocês a encontraram?")
@@ -142,6 +241,134 @@ class ReservationFlowTests(unittest.TestCase):
         self.assertEqual(main._booking_mode_from_message("Quero reservar com a Jatobá"), "site_chat")
         self.assertEqual(main._booking_mode_from_message("Prefiro preencher o formulário por conta própria"), "site")
         self.assertEqual(main._booking_mode_from_message("Quero fazer uma reserva"), "")
+
+    def test_site_mode_selection_uses_explicit_text_or_structured_choice_only(self):
+        exact = "Prefiro preencher o formulário da reserva por conta própria."
+        self.assertEqual(main._site_booking_mode_selection(exact), "site")
+        self.assertEqual(main._site_booking_mode_selection("Escolhi", {"step": "booking_mode", "mode": "self_service"}), "site")
+        self.assertEqual(main._site_booking_mode_selection("Escolhi", {"step": "booking_mode", "mode": "guided"}), "site_chat")
+        self.assertEqual(main._site_booking_mode_selection("Escolhi", {"step": "booking_mode", "mode": []}), "")
+        self.assertEqual(main._site_booking_mode_selection("Por aqui"), "")
+        self.assertEqual(main._site_booking_mode_selection("Por aqui", draft={"ofertaId": "combo-1"}), "site_chat")
+        for message in ("Como funciona o formulário?", "Quero saber como preencher o formulário",
+                        "Não quero preencher o formulário", "Prefiro não fazer a reserva guiada",
+                        "Prefiro formulário ou reserva guiada?", "O formulário aceita cartão?"):
+            self.assertEqual(main._booking_mode_from_message(message), "", message)
+        self.assertEqual(main._booking_mode_from_message("Não quero formulário; prefiro fazer a reserva guiada"), "site_chat")
+        self.assertEqual(main._booking_mode_from_message("Agora prefiro preencher o formulário"), "site")
+
+    def test_explicit_form_choice_preserves_legacy_combo_without_started_flag(self):
+        session_id = "site_legacy_combo_mode_choice_123"
+        legacy = {"tipoOferta": "combo", "ofertaId": "combo-brunch-trilha", "data": "2026-12-04",
+                  "horario": "09:00", "horariosPorPacote": {"brunch": "09:00"},
+                  "participantesPorTipo": {"adultos": 2, "crianca_1_ano": 1}}
+        persisted = []
+        def hydrate(state, *_):
+            state.reservation_draft = deepcopy(legacy)
+        with patch.object(main, "_hydrate_reservation_draft", side_effect=hydrate), \
+                patch.object(main, "_persist_reservation_draft", side_effect=lambda state, *_: persisted.append(deepcopy(state.reservation_draft))), \
+                patch.object(main, "_save_lead_snapshot"), \
+                patch.object(main, "deepseek_chat") as ai:
+            response = main.ask(main.AskRequest(
+                pergunta="Prefiro preencher o formulário da reserva por conta própria.",
+                mode="site", session_id=session_id,
+            ))
+        ai.assert_not_called()
+        self.assertIn("https://vagafogo.com.br/reservar", response.resposta)
+        self.assertIsNone(response.booking_ui)
+        self.assertIsNone(response.handoff)
+        self.assertTrue(persisted[-1]["siteBookingStarted"])
+        self.assertEqual(persisted[-1]["canalConclusao"], "site")
+        for key, value in legacy.items():
+            self.assertEqual(persisted[-1][key], value, key)
+        main.sessions.pop(session_id, None)
+
+    def test_structured_choice_survives_restart_and_explicit_switch_to_guided(self):
+        session_id = "site_structured_mode_restart_123"
+        remote = {"data": "2026-12-04", "participantesPorTipo": {"adultos": 2}}
+        def hydrate(state, *_):
+            state.reservation_draft = deepcopy(remote)
+        def persist(state, *_):
+            remote.clear()
+            remote.update(deepcopy(state.reservation_draft))
+        with patch.object(main, "_hydrate_reservation_draft", side_effect=hydrate), \
+                patch.object(main, "_persist_reservation_draft", side_effect=persist), \
+                patch.object(main, "_save_lead_snapshot"), \
+                patch.object(main, "deepseek_chat", return_value="Combinado! Seguimos pelo chat com os dados já informados.") as ai:
+            first = main.ask(main.AskRequest(
+                pergunta="Escolhi essa opção", mode="site", session_id=session_id,
+                resposta_interativa={"step": "booking_mode", "mode": "self_service"},
+            ))
+            main.sessions.pop(session_id, None)
+            restored = main.ask(main.AskRequest(pergunta="Oi", mode="site", session_id=session_id))
+            self.assertEqual(ai.call_count, 0)
+            switched = main.ask(main.AskRequest(
+                pergunta="Agora quero a reserva guiada", telefone="5562999999893", mode="site", session_id=session_id,
+                resposta_interativa={"step": "booking_mode", "mode": "guided"},
+            ))
+        self.assertIn("/reservar", first.resposta)
+        self.assertIn("/reservar", restored.resposta)
+        self.assertIsNone(restored.booking_ui)
+        self.assertEqual(remote["canalConclusao"], "site_chat")
+        self.assertEqual(remote["data"], "2026-12-04")
+        self.assertEqual(remote["participantesPorTipo"], {"adultos": 2})
+        self.assertIsNotNone(switched.booking_ui)
+        self.assertNotEqual(switched.booking_ui["step"], "booking_mode")
+        main.sessions.pop(session_id, None)
+
+    def test_legacy_history_restores_form_choice_without_started_flag(self):
+        session_id = "site_mode_from_history_123"
+        def hydrate(state, *_):
+            state.reservation_draft = {"ofertaId": "combo-1", "data": "2026-12-04"}
+        history = [
+            {"role": "assistant", "content": "Prefere reserva guiada no chat ou formulário?"},
+            {"role": "user", "content": "Prefiro preencher o formulário da reserva por conta própria."},
+            {"role": "assistant", "content": "Posso acompanhar a reserva ou você pode preencher o formulário. Como prefere seguir?"},
+        ]
+        with patch.object(main, "_hydrate_reservation_draft", side_effect=hydrate), \
+                patch.object(main, "_persist_reservation_draft"), \
+                patch.object(main, "_save_lead_snapshot"), \
+                patch.object(main, "deepseek_chat") as ai:
+            response = main.ask(main.AskRequest(pergunta="Eu já escolhi", mode="site", session_id=session_id, historico=history))
+        ai.assert_not_called()
+        self.assertIn("/reservar", response.resposta)
+        self.assertIsNone(response.booking_ui)
+        self.assertEqual(main.sessions[session_id].reservation_draft["canalConclusao"], "site")
+        self.assertEqual(main.sessions[session_id].reservation_draft["ofertaId"], "combo-1")
+        main.sessions.pop(session_id, None)
+
+    def test_guided_choice_cannot_be_replaced_by_an_ai_mode_question(self):
+        session_id = "site_guided_mode_echo_test_123"
+        echo = "Posso acompanhar sua reserva passo a passo aqui no chat, ou você pode preencher o formulário no seu ritmo. Como prefere seguir?"
+        with patch.object(main, "_hydrate_reservation_draft"), \
+                patch.object(main, "_persist_reservation_draft"), \
+                patch.object(main, "_save_lead_snapshot"), \
+                patch.object(main, "deepseek_chat", return_value=echo):
+            response = main.ask(main.AskRequest(
+                pergunta="Escolhi essa opção", telefone="5562999999893", mode="site", session_id=session_id,
+                resposta_interativa={"step": "booking_mode", "mode": "guided"},
+            ))
+        self.assertNotIn("Como prefere", response.resposta)
+        self.assertIn("seguimos com a reserva aqui no chat", response.resposta)
+        self.assertEqual(response.booking_ui["step"], "experiences")
+        main.sessions.pop(session_id, None)
+
+    def test_selected_booking_mode_does_not_replace_answer_to_current_question(self):
+        session_id = "site_mode_keeps_current_question_123"
+        def hydrate(state, *_):
+            state.reservation_draft = {"canalConclusao": "site_chat", "siteBookingStarted": True}
+        answer = "Não tenho uma regra oficial de desconto para aniversariante disponível para confirmar esse benefício."
+        with patch.object(main, "_hydrate_reservation_draft", side_effect=hydrate), \
+                patch.object(main, "_persist_reservation_draft"), \
+                patch.object(main, "_save_lead_snapshot"), \
+                patch.object(main, "deepseek_chat", return_value=answer):
+            response = main.ask(main.AskRequest(
+                pergunta="O aniversariante tem desconto?", telefone="5562999999893", mode="site", session_id=session_id,
+            ))
+        self.assertEqual(response.resposta, answer)
+        self.assertIsNone(response.handoff)
+        self.assertFalse(main._reply_repeats_booking_choice("Você escolheu o formulário e pode voltar ao chat quando quiser."))
+        main.sessions.pop(session_id, None)
 
     def test_whatsapp_questions_use_only_information_tools(self):
         phone = "5562999999890"
@@ -677,6 +904,126 @@ class ReservationFlowTests(unittest.TestCase):
     def test_handoff_claim_in_reply_is_detected_as_safety_net(self):
         self.assertTrue(main._reply_claims_human_handoff("Encaminhei seu atendimento para nossa equipe."))
         self.assertFalse(main._reply_claims_human_handoff("Nossa equipe funciona todos os dias."))
+
+    def test_policy_questions_do_not_request_operational_handoff(self):
+        for question in (
+            "Qual o prazo de cancelamento da reserva?",
+            "Como funciona o reembolso de uma reserva?",
+            "Se eu cancelar minha reserva, até quando recebo o reembolso?",
+            "Quero saber o prazo para cancelar minha reserva",
+            "Posso cancelar minha reserva?",
+            "Pode cancelar a reserva até quantos dias antes?",
+            "Gostaria de saber se pode cancelar a reserva",
+            "O aniversariante tem desconto??",
+            "Não quero cancelar minha reserva, só saber a multa",
+            "Não cancele minha reserva; qual é o prazo?",
+        ):
+            with self.subTest(question=question):
+                self.assertTrue(main._is_informational_support_question(question))
+                self.assertIsNone(main._detect_human_support_reason(question))
+        for question in ("Quero cancelar minha reserva", "Pode cancelar minha reserva?",
+                         "Preciso alterar a data da minha reserva. Qual o prazo?",
+                         "Quero cancelar minha reserva; qual o prazo do estorno?",
+                         "Quero falar com um atendente sobre o prazo de cancelamento"):
+            with self.subTest(question=question):
+                self.assertFalse(main._is_informational_support_question(question))
+                self.assertIsNotNone(main._detect_human_support_reason(question))
+
+    def test_conditional_handoff_offer_does_not_claim_delivery(self):
+        for answer in (
+            "Posso encaminhar seu atendimento para nossa equipe. Quer que eu faça isso?",
+            "Se quiser, posso transferir para um atendente.",
+            "Não vou encaminhar para nossa equipe sem você pedir.",
+            "A equipe pode verificar. Quer que eu encaminhe?",
+            "Posso pedir que a equipe continue seu atendimento. Quer que eu faça isso?",
+        ):
+            with self.subTest(answer=answer):
+                self.assertFalse(main._reply_claims_human_handoff(answer))
+        self.assertTrue(main._reply_claims_human_handoff("Vou encaminhar seu pedido para a equipe."))
+
+    def test_negated_operation_is_not_a_handoff_request(self):
+        for question in ("Não quero cancelar minha reserva", "Não cancele minha reserva",
+                         "Não quero falar com um atendente"):
+            self.assertIsNone(main._detect_human_support_reason(question))
+            state = main.SessionState(current_user_message=question, current_mode="site")
+            result = main._execute_agent_tool(
+                "encaminhar_atendimento_humano", {"motivo": "cancelamento_reserva"},
+                state, "site_negated_operation_test_123", "site",
+            )
+            self.assertFalse(result["encaminhado"])
+            self.assertIsNone(state.handoff_request)
+
+    def test_handoff_tool_rejects_a_policy_question(self):
+        for question in ("Qual o prazo de cancelamento da reserva?", "O aniversariante tem desconto??"):
+            state = main.SessionState(current_user_message=question, current_mode="site")
+            result = main._execute_agent_tool(
+                "encaminhar_atendimento_humano", {"motivo": "excecao_operacional", "resumo": question},
+                state, "site_policy_tool_test_123", "site",
+            )
+            self.assertFalse(result["encaminhado"])
+            self.assertEqual(result["motivo"], "duvida_informativa")
+            self.assertIsNone(state.handoff_request)
+        state.current_user_message = "Quero cancelar minha reserva"
+        result = main._execute_agent_tool(
+            "encaminhar_atendimento_humano", {"motivo": "cancelamento_reserva", "resumo": state.current_user_message},
+            state, "site_policy_tool_test_123", "site",
+        )
+        self.assertTrue(result["encaminhado"])
+        self.assertEqual(state.handoff_request["motivo"], "cancelamento_reserva")
+
+    def test_cancellation_policy_then_birthday_question_keep_site_bot_active(self):
+        session_id = "site_policy_then_birthday_test_123"
+        offer = (
+            "Sobre prazos de cancelamento, não consigo confirmar por aqui — cada situação é avaliada "
+            "pela nossa equipe. Se você já tem uma reserva e precisa tratar cancelamento ou prazo, "
+            "posso pedir que a equipe continue seu atendimento. Quer que eu faça isso?"
+        )
+        with patch.object(main, "_hydrate_reservation_draft"), \
+                patch.object(main, "_save_lead_snapshot"), \
+                patch.object(main, "deepseek_chat", side_effect=[offer, "Não tenho uma regra oficial de desconto para aniversariante disponível para confirmar esse benefício."]) as ai:
+            first = main.ask(main.AskRequest(
+                pergunta="Qual o prazo de cancelamento da reserva?", mode="site", session_id=session_id,
+            ))
+            second = main.ask(main.AskRequest(
+                pergunta="O aniversariante tem desconto??", mode="site", session_id=session_id,
+            ))
+        self.assertIsNone(first.handoff)
+        self.assertIsNone(second.handoff)
+        self.assertIn("aniversariante", second.resposta)
+        self.assertEqual(ai.call_count, 2)
+        self.assertIn("desconto de aniversariante", ai.call_args.kwargs["system_prompt"])
+        main.sessions.pop(session_id, None)
+
+    def test_acceptance_of_previous_offer_authorizes_handoff(self):
+        session_id = "site_policy_offer_acceptance_test_123"
+        offer = "Posso pedir que a equipe continue seu atendimento. Quer que eu faça isso?"
+        with patch.object(main, "_hydrate_reservation_draft"), \
+                patch.object(main, "_save_lead_snapshot"), \
+                patch.object(main, "deepseek_chat", side_effect=[offer, "Combinado, nossa equipe poderá ajudar."]):
+            first = main.ask(main.AskRequest(
+                pergunta="Qual o prazo de cancelamento da reserva?", mode="site", session_id=session_id,
+            ))
+            accepted = main.ask(main.AskRequest(pergunta="Sim, por favor", mode="site", session_id=session_id))
+        self.assertIsNone(first.handoff)
+        self.assertEqual(accepted.handoff["motivo"], "solicitacao_cliente")
+        main.sessions.pop(session_id, None)
+        for answer in ("Sim, pode encaminhar", "Sim, por favor, pode pedir", "Pode sim encaminhar"):
+            state = main.SessionState(current_user_message=answer)
+            state.messages = [{"role": "assistant", "content": offer}]
+            self.assertTrue(main._customer_accepts_human_handoff(state), answer)
+        state.current_user_message = "Não, obrigada"
+        self.assertFalse(main._customer_accepts_human_handoff(state))
+
+    def test_informational_answer_cannot_force_handoff_by_claiming_it(self):
+        session_id = "site_policy_false_handoff_claim_test_123"
+        with patch.object(main, "_hydrate_reservation_draft"), \
+                patch.object(main, "_save_lead_snapshot"), \
+                patch.object(main, "deepseek_chat", return_value="Encaminhei seu atendimento para nossa equipe."):
+            response = main.ask(main.AskRequest(
+                pergunta="Qual o prazo de cancelamento da reserva?", mode="site", session_id=session_id,
+            ))
+        self.assertIsNone(response.handoff)
+        main.sessions.pop(session_id, None)
 
     def test_opening_prompt_introduces_jatoba_and_consolidates_the_batch(self):
         prompt = main.build_system_prompt("Prompt base", is_opening_turn=True)
