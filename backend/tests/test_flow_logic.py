@@ -6,6 +6,113 @@ import main
 
 
 class ReservationFlowTests(unittest.TestCase):
+    def test_indirect_whatsapp_questions_are_answered_instead_of_opening_booking_choice(self):
+        exact_message = "Gostaria de saber como funciona o ambiente para café da manhã de domingo, se preciso fazer reserva e tudo mais 😁"
+        questions = [
+            exact_message,
+            "Bom dia\n" + exact_message,
+            "Queria saber se precisa fazer reserva para o brunch",
+            "Queria saber se posso reservar",
+            "Gostaria de saber se é preciso fazer reserva para o brunch",
+            "Quero saber se vocês podem reservar no balcão",
+            "Quero saber como funciona o brunch e se é necessário fazer reserva",
+            "Preciso de informações sobre o ambiente e reservas",
+            "Brunch para 2 pessoas, como funciona",
+            "Me explica como fazer uma reserva",
+        ]
+        expected = (
+            "O Brunch Gastronômico é uma experiência com produtos da fazenda e sabores do Cerrado. "
+            "Para o brunch, é necessário reservar e pagar antecipadamente. "
+            "Para domingo, consulte as datas, horários e vagas na agenda do site."
+        )
+        for index, message in enumerate(questions):
+            phone = str(5562999999800 + index)
+            session_id = f"whatsapp_{phone}"
+            main.sessions[session_id] = main.SessionState(messages=[
+                {"role": "user", "content": "Olá, bom dia"},
+                {"role": "assistant", "content": "Olá! Como posso te ajudar?"},
+            ])
+            with self.subTest(message=message), \
+                    patch.object(main, "_load_operator_context", return_value={}), \
+                    patch.object(main, "_save_lead_snapshot"), \
+                    patch.object(main, "_execute_agent_tool", return_value={"enviadas": 0}), \
+                    patch.object(main, "deepseek_chat", return_value=expected) as ai:
+                self.assertTrue(main._message_is_direct_question(message))
+                self.assertFalse(main._whatsapp_new_booking_intent(message))
+                response = main.ask(main.AskRequest(pergunta=message, telefone=phone, mode="whatsapp", information_only=True))
+            ai.assert_called_once()
+            self.assertEqual(response.resposta, expected)
+            self.assertIsNone(response.handoff)
+            self.assertIn("listar_experiencias", ai.call_args.kwargs["allowed_tool_names"])
+            self.assertTrue(any(item.get("role") == "user" and item.get("content") == message
+                                for item in ai.call_args.kwargs["history_messages"]))
+            self.assertNotIn("Como prefere seguir", response.resposta)
+            main.sessions.pop(session_id, None)
+
+    def test_pending_booking_choice_does_not_swallow_new_information_request(self):
+        phone = "5562999999810"
+        session_id = f"whatsapp_{phone}"
+        main.sessions[session_id] = main.SessionState(messages=[
+            {"role": "assistant", "content": main._whatsapp_booking_choice_reply(False)},
+        ])
+        expected = "O brunch exige reserva e pagamento antecipados; as vagas devem ser consultadas na agenda."
+        with patch.object(main, "_load_operator_context", return_value={}), \
+                patch.object(main, "_save_lead_snapshot"), \
+                patch.object(main, "_execute_agent_tool", return_value={"enviadas": 0}), \
+                patch.object(main, "deepseek_chat", return_value=expected) as ai:
+            response = main.ask(main.AskRequest(
+                pergunta="Gostaria de saber como funciona o brunch e se preciso fazer reserva",
+                telefone=phone, mode="whatsapp", information_only=True,
+            ))
+        ai.assert_called_once()
+        self.assertEqual(response.resposta, expected)
+        self.assertIsNone(response.handoff)
+        main.sessions.pop(session_id, None)
+
+    def test_selected_booking_destination_follows_answer_to_question_in_same_turn(self):
+        for index, message in enumerate([
+            "Prefiro o formulário. É necessário pagar antecipadamente",
+            "Prefiro preencher o formulário por conta própria. Precisa fazer reserva?",
+        ]):
+            phone = str(5562999999811 + index)
+            session_id = f"whatsapp_{phone}"
+            main.sessions[session_id] = main.SessionState(messages=[
+                {"role": "assistant", "content": main._whatsapp_booking_choice_reply(False)},
+            ])
+            expected = "Para o brunch, a reserva e o pagamento devem ser feitos antecipadamente."
+            with self.subTest(message=message), \
+                    patch.object(main, "_load_operator_context", return_value={}), \
+                    patch.object(main, "_save_lead_snapshot"), \
+                    patch.object(main, "_execute_agent_tool", return_value={"enviadas": 0}), \
+                    patch.object(main, "deepseek_chat", return_value=expected) as ai:
+                response = main.ask(main.AskRequest(pergunta=message, telefone=phone, mode="whatsapp", information_only=True))
+            ai.assert_called_once()
+            self.assertTrue(response.resposta.startswith(expected))
+            self.assertIn("https://vagafogo.com.br/reservar?source_channel=whatsapp", response.resposta)
+            self.assertNotIn("Como prefere", response.resposta)
+            self.assertIsNone(response.handoff)
+            main.sessions.pop(session_id, None)
+
+    def test_explicit_booking_is_preserved_but_mixed_question_is_answered_first(self):
+        for message in ["Quero fazer uma reserva", "Gostaria de reservar para domingo", "Me ajuda a reservar o brunch?", "Pode reservar para mim"]:
+            self.assertTrue(main._whatsapp_new_booking_intent(message), message)
+        phone = "5562999999815"
+        session_id = f"whatsapp_{phone}"
+        expected = "O brunch reúne sabores do Cerrado e produtos preparados na fazenda."
+        with patch.object(main, "_load_operator_context", return_value={}), \
+                patch.object(main, "_save_lead_snapshot"), \
+                patch.object(main, "_execute_agent_tool", return_value={"enviadas": 0}), \
+                patch.object(main, "deepseek_chat", return_value=expected) as ai:
+            response = main.ask(main.AskRequest(
+                pergunta="Quero reservar o brunch, mas antes queria saber como é o ambiente",
+                telefone=phone, mode="whatsapp", information_only=True,
+            ))
+        ai.assert_called_once()
+        self.assertTrue(response.resposta.startswith(expected))
+        self.assertIn("prefere reservar", response.resposta)
+        self.assertIsNone(response.handoff)
+        main.sessions.pop(session_id, None)
+
     def test_reservation_handoff_asks_for_whatsapp_call_even_when_ai_omits_it(self):
         omitted_call_reply = (
             "Mara, seu pedido de alteração está registrado para 31/10 às 09:00, para 2 pessoas. "

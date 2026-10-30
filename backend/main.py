@@ -1511,10 +1511,23 @@ def _message_is_direct_question(message: str) -> bool:
         return False
     if "?" in str(message or ""):
         return True
-    return bool(re.search(
+    if re.search(
         r"^(o que|qual|quais|quanto|quantos|como|quando|onde|por que|porque|aceita|aceitam|pode|podem|tem|e |seria )\b",
         normalized,
-    ))
+    ):
+        return True
+    # Visitors often ask indirectly, without '?', or after a greeting/choice.
+    # 'Se preciso fazer reserva' is a question about the rule, not a booking.
+    patterns = (
+        r"\b(?:gostaria|gostariamos|queria|queriamos|quero|queremos|preciso|precisamos|desejo) (?:muito )?(?:de )?(?:saber|entender|informacoes|informacao|explicacoes)\b",
+        r"\b(?:pode|podem|poderia|poderiam|consegue|conseguem) (?:me |nos )?(?:explicar|informar|dizer|contar|esclarecer|orientar)\b",
+        r"\b(?:me |nos )?(?:explica|explique|expliquem|esclareca|esclarecer)\b",
+        r"\b(?:tenho|temos|tirar|esclarecer) (?:uma |algumas |minhas? )?duvidas?\b",
+        r"\bcomo (?:funciona\w*|e|sera|faco para|faz para|chegar|acessar|reservar|agendar|pagar)\b",
+        r"\bse (?:eu |a gente )?(?:preciso|precisa|precisamos|e preciso|e necessario)\b",
+        r"\b(?:e preciso|e necessario|precisa|exige|exigem) (?:de )?(?:fazer |ter )?(?:uma |a )?(?:reserva|reservar|agendar|pagamento|pagar)\b",
+    )
+    return any(re.search(pattern, normalized) for pattern in patterns)
 
 
 def _cpf_digits(value: Any) -> str:
@@ -3228,6 +3241,16 @@ def _whatsapp_new_booking_intent(message: str) -> bool:
     if _message_explicitly_rejects_booking(message) or _whatsapp_existing_reservation_context(message):
         return False
     normalized = _normalized_customer_message(message)
+    action_pattern = (
+        r"\b(?:quero|queremos|gostaria|gostariamos|preciso|precisamos|vamos|pode|podem|posso|poderia) (?:de )?(?:(?:fazer|realizar|fechar|confirmar) (?:uma |a )?reserva|reservar|agendar|marcar)\b|"
+        r"\b(?:me ajuda|me ajude|me ajudem|me guia|me guie) (?:a |para )?(?:reservar|agendar|fazer (?:uma |a )?reserva)\b"
+    )
+    explicit_action = any(
+        not re.search(r"\b(?:se|caso|quando)(?: eu| a gente| voce| voces)?(?: realmente| mesmo| ainda)?(?: e| seria| for)?\s*$|\bnao\s*$", normalized[:match.start()])
+        for match in re.finditer(action_pattern, normalized)
+    )
+    if _message_is_direct_question(message) and not explicit_action:
+        return False
     return _message_has_booking_intent(message) or bool(re.search(
         r"\b(quero|gostaria|preciso|vamos|pode|posso|me ajud\w*|me gui\w*)\b.{0,55}\b(reservar|agendar|marcar|fazer (uma |a )?reserva)\b",
         normalized,
@@ -3279,7 +3302,12 @@ def _whatsapp_information_prompt(phone: str, contact_name: str, is_opening_turn:
         "Não apresente menus nem opções numeradas. "
         "Se for a primeira resposta, apresente-se uma vez como Jatobá; nas próximas, não repita a apresentação. "
         "Leia todas as mensagens do turno, responda primeiro às dúvidas e não repita informações já dadas.\n"
+        "Trate como dúvidas também os pedidos indiretos sem ponto de interrogação, como 'gostaria de saber como funciona' ou 'se preciso fazer reserva'. "
+        "Explique o que foi perguntado antes de oferecer reserva; nunca responda a uma dúvida somente com a escolha entre chat e formulário. "
+        "Se a pessoa escolher um canal e fizer uma pergunta na mesma mensagem, responda a pergunta e depois mantenha o canal escolhido.\n"
         "Use o catálogo oficial para preços, categorias e horários; nunca invente valores, descontos, vagas ou políticas. "
+        "Quando perguntarem como funciona o café da manhã ou brunch, explique a experiência e o ambiente com as informações oficiais, e esclareça que brunch e combos com brunch exigem reserva e pagamento antecipados. "
+        "Datas, horários e vagas de um domingo específico dependem da agenda; não garanta disponibilidade sem consulta. "
         "Fotos reais podem ser enviadas pela galeria quando solicitadas. "
         "Quando a pessoa quiser reservar e ainda não disser como prefere seguir, pergunte se quer a reserva guiada por você no chat do site ou preencher o formulário por conta própria. "
         "Se escolher a ajuda passo a passo, use https://vagafogo.com.br/?atendimento=1. Se escolher o formulário, use https://vagafogo.com.br/reservar. "
@@ -3300,6 +3328,8 @@ def _answer_whatsapp_information(req: AskRequest, state: SessionState, session_i
     last_assistant = next((str(item.get("content") or "") for item in reversed(state.messages) if item.get("role") == "assistant"), "")
     awaiting_booking_mode = "acompanhar sua reserva passo a passo" in last_assistant and "formulário" in last_assistant
     booking_mode = _booking_mode_from_message(req.pergunta)
+    is_question = _message_is_direct_question(req.pergunta)
+    new_booking = _whatsapp_new_booking_intent(req.pergunta)
     state.reservation_draft = {}
     state.messages.append({"role": "user", "content": req.pergunta.strip()})
     state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
@@ -3335,11 +3365,10 @@ def _answer_whatsapp_information(req: AskRequest, state: SessionState, session_i
         except Exception as exc:
             print(f"[lead] Falha ao iniciar acompanhamento no CRM: {str(exc)[:300]}")
 
-    if (awaiting_booking_mode and booking_mode) or (
-        _whatsapp_new_booking_intent(req.pergunta)
+    if not is_question and ((awaiting_booking_mode and booking_mode) or (
+        new_booking
         and not _message_explicitly_requests_prices(req.pergunta)
-        and not _message_is_direct_question(req.pergunta)
-    ):
+    )):
         answer = (_whatsapp_booking_reply(req.pergunta, phone, is_opening_turn)
                   if booking_mode else _whatsapp_booking_choice_reply(is_opening_turn))
         state.messages.append({"role": "assistant", "content": answer})
@@ -3373,8 +3402,6 @@ def _answer_whatsapp_information(req: AskRequest, state: SessionState, session_i
     )
     answer = _polish_customer_portuguese(_normalize_customer_reply_format(answer))
     answer = _ensure_official_location_link(answer, req.pergunta)
-    if _whatsapp_new_booking_intent(req.pergunta) and not booking_mode and "prefere" not in _normalized_customer_message(answer):
-        answer += "\n\nVocê prefere reservar comigo, passo a passo, ou preencher o formulário por conta própria?"
     if state.handoff_request is None:
         reason = _detect_human_support_reason(req.pergunta)
         if not reason and _customer_accepts_human_handoff(state):
@@ -3382,6 +3409,14 @@ def _answer_whatsapp_information(req: AskRequest, state: SessionState, session_i
         if reason or (not _is_informational_support_question(req.pergunta)
                       and not _declines_support_action(req.pergunta) and _reply_claims_human_handoff(answer)):
             state.handoff_request = {"motivo": reason or "excecao_operacional", "resumo": req.pergunta.strip()[:600]}
+    if not state.handoff_request:
+        if booking_mode and (awaiting_booking_mode or new_booking):
+            # A chosen destination must survive a question asked in the same turn.
+            link = _whatsapp_booking_link(req.pergunta, phone)
+            if link not in answer:
+                answer += f"\n\n{_whatsapp_booking_reply(req.pergunta, phone, False)}"
+        elif new_booking and "prefere" not in _normalized_customer_message(answer):
+            answer += "\n\nVocê prefere reservar comigo, passo a passo, ou preencher o formulário por conta própria?"
     answer = _ensure_handoff_call_instruction(answer, state.handoff_request, "whatsapp")
     state.messages.append({"role": "assistant", "content": answer})
     state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
