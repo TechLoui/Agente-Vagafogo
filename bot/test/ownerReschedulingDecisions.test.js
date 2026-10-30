@@ -130,6 +130,24 @@ test("resposta vazia ou falha ao enviar não reabre decisão tratada", async () 
   assert.equal(await createOwnerReschedulingDecisionHandler(context.dependencies)(owner, input), true);
 });
 
+test("aprovação com resposta explicitamente vazia suprime ACK do dono sem fallback nem segundo envio", async () => {
+  for (const phone of ["5562991150376", "556291150376"]) {
+    for (const resposta of ["", " \n "]) {
+      const context = fixture();
+      let sends = 0;
+      context.dependencies.decide = async (payload) => {
+        context.calls.push(payload);
+        return { handled: true, resposta };
+      };
+      context.dependencies.sendRecorded = async () => { sends++; return { ok: true }; };
+      const handled = await createOwnerReschedulingDecisionHandler(context.dependencies)(owner, { ...input, phone });
+      assert.equal(handled, true);
+      assert.equal(context.calls.length, 1);
+      assert.equal(sends, 0);
+    }
+  }
+});
+
 test("contexto durável do cliente entra no ask sem consultar mensagens do dono", async () => {
   const calls = [];
   const load = async (payload) => {
