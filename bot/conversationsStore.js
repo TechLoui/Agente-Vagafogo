@@ -21,14 +21,8 @@ const COLLECTION =
   (process.env.CONVERSATIONS_COLLECTION || "crm_agent_conversations").trim() ||
   "crm_agent_conversations";
 
-const sessions = new Map();
-const writeQueues = new Map();
-let hydrationPromise = null;
-
-const now = () => Date.now();
 const fixId = (id) => String(id).replace(/\//g, "__").replace(/:/g, "-");
-const collection = () => initFirebase()?.collection(COLLECTION) || null;
-const retainedMessages = (messages, currentTime = now()) => {
+const retainedMessages = (messages, currentTime = Date.now()) => {
   const fresh = (Array.isArray(messages) ? messages : [])
     .filter((message) => Number(message.ts || 0) > currentTime - SESSION_TTL_MS)
     .slice(-MAX_MESSAGES_PER_SESSION);
@@ -43,6 +37,12 @@ const retainedMessages = (messages, currentTime = now()) => {
   return kept.reverse();
 };
 
+function createConversationsStore({ getDb = initFirebase, now = () => Date.now() } = {}) {
+const sessions = new Map();
+const writeQueues = new Map();
+let hydrationPromise = null;
+const collection = () => getDb()?.collection(COLLECTION) || null;
+
 function publicMeta(session) {
   const { messages: _messages, expiresAt: _expiresAt, ...meta } = session;
   return { ...meta };
@@ -51,7 +51,7 @@ function publicMeta(session) {
 function firestorePayload(session) {
   return {
     ...session,
-    messages: retainedMessages(session.messages).slice(-MAX_MESSAGES_PER_SESSION),
+    messages: retainedMessages(session.messages, now()).slice(-MAX_MESSAGES_PER_SESSION),
     expiresAt: new Date((session.lastActivityAt || session.updatedAt || now()) + SESSION_TTL_MS),
   };
 }
@@ -67,9 +67,9 @@ function enqueue(jid, operation) {
 
 async function hydrate() {
   if (hydrationPromise) return hydrationPromise;
-  hydrationPromise = (async () => {
+  const attempt = (async () => {
     const col = collection();
-    if (!col) return;
+    if (!col) return false;
     try {
       const snapshot = await col.get();
       const cutoff = now() - SESSION_TTL_MS;
@@ -94,11 +94,23 @@ async function hydrate() {
       }
       if (expired.length || stale.length) await Promise.allSettled([...expired, ...stale]);
       console.log(`[conversations] ${sessions.size} sessao(oes) temporaria(s) restaurada(s).`);
+      return true;
     } catch (error) {
       console.error("[conversations] Falha ao restaurar sessoes:", error?.message || error);
+      throw error;
     }
   })();
-  return hydrationPromise;
+  hydrationPromise = attempt;
+  try {
+    const restored = await attempt;
+    if (!restored && hydrationPromise === attempt) hydrationPromise = null;
+    return restored;
+  } catch (error) {
+    // Uma falha de leitura nunca prova que a conversa está vazia. A próxima
+    // operação deve repetir a leitura antes de criar/gravar qualquer sessão.
+    if (hydrationPromise === attempt) hydrationPromise = null;
+    throw error;
+  }
 }
 
 function ensure(jid) {
@@ -119,9 +131,9 @@ function ensure(jid) {
   return session;
 }
 
-async function persist(session) {
+async function persist(session, { requireDurable = false } = {}) {
   const col = collection();
-  if (!col) return true;
+  if (!col) return !requireDurable;
   const jid = session.jid;
   const payload = firestorePayload(session);
   return enqueue(jid, async () => {
@@ -181,10 +193,22 @@ async function updateMeta(jid, fields = {}) {
   await persist(session);
 }
 
-async function addMessage(jid, { from, text, name, incUnread, mediaType, sourceId, sourceTimestamp } = {}) {
+async function addMessage(jid, { from, text, name, incUnread, mediaType, sourceId, sourceTimestamp,
+  recordedAt, whatsappMessageId, dispatchKind, contactName, phone, requireDurable = false } = {}) {
   await hydrate();
+  const ts = Number(recordedAt) > 0 ? Math.min(now(), Number(recordedAt)) : now();
+  if (ts <= now() - SESSION_TTL_MS) return null;
   const session = ensure(jid);
-  const ts = now();
+  session.messages = retainedMessages(session.messages, now());
+  const existing = sourceId && session.messages.find((message) => message.sourceId === String(sourceId).slice(0, 200));
+  if (phone) session.phone = String(phone);
+  // Nome de uma chamada autenticada do backend, nunca o pushName de fromMe.
+  if (contactName) session.name = String(contactName);
+  if (existing) {
+    if (whatsappMessageId && !existing.whatsappMessageId) existing.whatsappMessageId = String(whatsappMessageId);
+    if (!await persist(session, { requireDurable }) && requireDurable) throw new Error("CHAT_PERSISTENCE_FAILED");
+    return existing;
+  }
   const clean = String(text == null ? "" : text);
   const message = {
     id: randomUUID(),
@@ -194,18 +218,22 @@ async function addMessage(jid, { from, text, name, incUnread, mediaType, sourceI
     ...(mediaType ? { mediaType: String(mediaType).slice(0, 40) } : {}),
     ...(sourceId ? { sourceId: String(sourceId).slice(0, 200) } : {}),
     ...(sourceTimestamp ? { sourceTimestamp: Number(sourceTimestamp) } : {}),
+    ...(whatsappMessageId ? { whatsappMessageId: String(whatsappMessageId) } : {}),
+    ...(dispatchKind ? { dispatchKind: String(dispatchKind).slice(0, 80) } : {}),
   };
-  session.messages = retainedMessages(session.messages, ts);
   session.messages.push(message);
+  session.messages.sort((a, b) => Number(a.ts || 0) - Number(b.ts || 0));
   if (session.messages.length > MAX_MESSAGES_PER_SESSION) {
     session.messages.splice(0, session.messages.length - MAX_MESSAGES_PER_SESSION);
   }
-  session.lastMessage = clean.replace(/\s+/g, " ").slice(0, 200);
-  session.lastMessageAt = ts;
-  session.lastFrom = from;
-  session.lastActivityAt = ts;
-  session.updatedAt = ts;
-  if (from === "client") {
+  if (ts >= Number(session.lastMessageAt || 0)) {
+    session.lastMessage = clean.replace(/\s+/g, " ").slice(0, 200);
+    session.lastMessageAt = ts;
+    session.lastFrom = from;
+  }
+  session.lastActivityAt = Math.max(Number(session.lastActivityAt || 0), ts);
+  session.updatedAt = Math.max(Number(session.updatedAt || 0), ts);
+  if (from === "client" && ts >= Number(session.lastMessageAt || 0)) {
     session.inactivityStage = 0;
     session.awaitingClientSince = null;
     session.inactivityLastSentAt = null;
@@ -216,7 +244,7 @@ async function addMessage(jid, { from, text, name, incUnread, mediaType, sourceI
   // conversa. Em mensagens fromMe, o pushName e o nome da conta da Fazenda.
   if (name && from === "client") session.name = name;
   if (incUnread) session.unread = Number(session.unread || 0) + 1;
-  await persist(session);
+  if (!await persist(session, { requireDurable }) && requireDurable) throw new Error("CHAT_PERSISTENCE_FAILED");
   return message;
 }
 
@@ -319,7 +347,7 @@ async function merge(sourceJid, targetJid) {
   return true;
 }
 
-module.exports = {
+return {
   retainedMessages,
   SESSION_TTL_MS,
   hydrate,
@@ -335,3 +363,6 @@ module.exports = {
   merge,
   purgeExpired,
 };
+}
+
+module.exports = { ...createConversationsStore(), createConversationsStore };

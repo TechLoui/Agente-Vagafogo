@@ -1293,7 +1293,7 @@ def _message_requests_reschedule(message: str) -> bool:
     operation = r"(?:remarcar|reagendar|mudar|trocar|alterar)"
     if not normalized or re.search(r"\b(?:cancel\w*|estorn\w*|reembols\w*)\b", normalized):
         return False
-    if re.search(rf"\b(?:nao|nem|nunca) (?:quero |preciso |vou |desejo |gostaria (?:de )?|pode )?{operation}\b", normalized):
+    if re.search(rf"\b(?:nao|nem|nunca) (?:quero |queria |queriamos |preciso |vou |desejo |gostaria (?:de )?|pode |podem |poderia |poderiam )?{operation}\b", normalized):
         return False
     if not re.search(r"\b(?:reserva|reservei|agendamento|visita|data|dia|horario|hora|remarcar|reagendar)\b", normalized):
         return False
@@ -1304,11 +1304,11 @@ def _message_requests_reschedule(message: str) -> bool:
     ):
         return False
     for match in re.finditer(
-        rf"\b(?:quero|queremos|preciso|precisamos|gostaria(?:mos)?(?: de)?|desejo|vou|pode|poderia) "
+        rf"\b(?:quero|queremos|queria|queriamos|preciso|precisamos|gostaria(?:mos)?(?: de)?|desejo|vou|pode|podem|poderia|poderiam) "
         rf"(?:(?:solicitar|pedir)(?: a)? )?{operation}\b|\b(?:remarque|reagende|altere)\b", normalized,
     ):
         prefix = normalized[:match.start()]
-        if re.match(r"(?:pode|poderia)\b", match.group()) and re.search(
+        if re.match(r"(?:pode|podem|poderia|poderiam)\b", match.group()) and re.search(
             r"\b(?:como|prazo|quantos|quantas|quando|qual|quais|regra|politica|taxa|multa)\b", normalized,
         ):
             continue
@@ -1353,8 +1353,45 @@ def _reschedule_date_values(message: str) -> List[str]:
     return values
 
 
+def _message_requests_reschedule_status(message: str, context: Optional[Dict[str, Any]] = None) -> bool:
+    """A progress lookup never supplies a new date, even when one is mentioned."""
+    normalized = _normalized_customer_message(message)
+    if not normalized or _message_requests_reschedule(message):
+        return False
+    if (_explicit_human_support_request(message) or _declines_support_action(message)
+            or _message_reports_unanswered_call(message) or _message_reports_lost_item(message)
+            or _message_reports_late_arrival(message)):
+        return False
+    if re.search(r"\b(?:cancel\w*|estorn\w*|reembols\w*|pagamento|pix|cartao|boleto|cobranca)\b", normalized):
+        return False
+    if re.search(r"\b(?:politica|regras?|condicoes|multa|taxa|como funciona|como faco|como posso|como poderia)\b", normalized):
+        return False
+    explicit_subject = bool(re.search(r"\b(?:remarc\w*|reagend\w*)\b", normalized) or (
+        re.search(r"\b(?:alteracao|mudanca|troca)\b", normalized)
+        and re.search(r"\b(?:data|dia|horario|hora)\b", normalized)
+    ))
+    known_request = (context or {}).get("status") in {
+        "dados_pendentes", "sem_disponibilidade", "aguardando_autorizacao", "aprovada", "negada", "exige_atendimento", "erro",
+    }
+    if not explicit_subject and not known_request:
+        return False
+    if not explicit_subject and re.search(
+        r"\b(?:preco|custa|valor|disponibilidade|vagas|clima|chuva|desconto|aniversariante|cortesia|"
+        r"pets?|cachorro|endereco|localizacao|cardapio|comida|brunch|trilha|combo|experiencia)\b", normalized,
+    ):
+        return False
+    return bool(re.search(
+        r"\b(?:andamento|status|acompanhar|acompanhamento|consultar|verificar|novidades?|retorno|"
+        r"autorizacao|autorizaram|autorizou|autorizad[ao]|aprovou|aprovaram|aprovad[ao]|negad[ao]|"
+        r"confirmacao|confirmou|confirmad[ao]|pendente|deu certo|como (?:esta|ficou|anda))\b",
+        normalized,
+    ))
+
+
 def _reschedule_arguments(message: str, context: Dict[str, Any], mode: str) -> Dict[str, Any]:
     """Extract this turn only; the main backend merges the durable intake."""
+    if _message_requests_reschedule_status(message, context):
+        return {"consultarPendente": True}
     result: Dict[str, Any] = {}
     next_field = context.get("proximoCampo")
     date_message = message
@@ -1404,7 +1441,7 @@ def _reschedule_turn_requested(message: str, state: SessionState) -> bool:
     if (_explicit_human_support_request(message) or _message_reports_unanswered_call(message)
             or _message_reports_lost_item(message) or _message_reports_late_arrival(message)):
         return False
-    if _message_requests_reschedule(message):
+    if _message_requests_reschedule(message) or _message_requests_reschedule_status(message, state.reschedule_context):
         return True
     context = state.reschedule_context
     if context.get("status") not in {"dados_pendentes", "sem_disponibilidade", "aguardando_autorizacao", "aprovada", "negada", "exige_atendimento", "erro"}:
@@ -1420,8 +1457,7 @@ def _reschedule_turn_requested(message: str, state: SessionState) -> bool:
             and _reschedule_arguments(message, context, state.current_mode)
             and (not _message_is_direct_question(message) or re.match(r"^(?:pode ser|que tal|para)\b", normalized))):
         return True
-    return bool(re.search(r"\b(?:remarcacao|remarcar|reagendamento|autorizacao|autorizaram|aprovou|aprovada|aprovado|novidade|status|retorno)\b", normalized)
-                and not _is_informational_support_question(message))
+    return False
 
 
 def _reschedule_response(state: SessionState, session_id: str) -> "AskResponse":
@@ -2450,15 +2486,17 @@ def _execute_agent_tool(
         }
         if state.contact_name_hint:
             payload["nomeContato"] = state.contact_name_hint
-        for key in ("codigo", "dataAtual", "novaData", "novoHorario", "horariosPorPacote"):
-            if arguments.get(key):
-                payload[key] = arguments[key]
-        if mode == "site" and arguments.get("cpf"):
-            payload["cpf"] = re.sub(r"\D", "", str(arguments["cpf"]))
-        reservation_id = str(arguments.get("reservaId") or "")
-        if reservation_id and reservation_id in state.trusted_reservation_ids:
-            payload["reservaId"] = reservation_id
-        if arguments.get("consultarPendente") is True or (
+        status_lookup = _message_requests_reschedule_status(state.current_user_message, state.reschedule_context)
+        if not status_lookup:
+            for key in ("codigo", "dataAtual", "novaData", "novoHorario", "horariosPorPacote"):
+                if arguments.get(key):
+                    payload[key] = arguments[key]
+            if mode == "site" and arguments.get("cpf"):
+                payload["cpf"] = re.sub(r"\D", "", str(arguments["cpf"]))
+            reservation_id = str(arguments.get("reservaId") or "")
+            if reservation_id and reservation_id in state.trusted_reservation_ids:
+                payload["reservaId"] = reservation_id
+        if status_lookup or arguments.get("consultarPendente") is True or (
             state.reschedule_context and not any(key in payload for key in ("codigo", "cpf", "dataAtual", "novaData", "novoHorario", "horariosPorPacote"))
         ):
             payload["consultarPendente"] = True
@@ -2467,6 +2505,12 @@ def _execute_agent_tool(
                 result = {"status": "erro", "resposta": "Esta é uma simulação: nenhuma solicitação de remarcação foi enviada. 🌿"}
             else:
                 result = _vagafogo_request("POST", "/internal/agente/ferramentas/remarcacao", payload)
+                if status_lookup and isinstance(result, dict) and result.get("status") == "inexistente":
+                    # An old/legacy request may have no durable intake yet. Start
+                    # identity collection once; dates mentioned in a status query
+                    # must never become a new target or bypass ownership checks.
+                    collection_payload = {key: value for key, value in payload.items() if key != "consultarPendente"}
+                    result = _vagafogo_request("POST", "/internal/agente/ferramentas/remarcacao", collection_payload)
             allowed = {"dados_pendentes", "sem_disponibilidade", "aguardando_autorizacao", "aprovada", "negada", "erro", "exige_atendimento", "inexistente"}
             if (not isinstance(result, dict) or result.get("status") not in allowed
                     or not isinstance(result.get("resposta"), str) or not result["resposta"].strip()):
