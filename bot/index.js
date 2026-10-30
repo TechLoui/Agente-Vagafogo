@@ -26,6 +26,8 @@ const { claimDispatchSlot } = require("./dispatchPacer");
 const contactControlStore = require("./contactControlStore");
 const { createContactModeSetter, applyContactModeRequest } = require("./contactModeMutations");
 const { createOwnerCallEscalator } = require("./ownerCallEscalation");
+const { isOwnerReschedulingOperator, quotedDecisionMessageId, quotedDecisionRequestCode,
+  createOwnerReschedulingDecisionHandler, loadPendingReschedulingContext } = require("./ownerReschedulingDecisions");
 const { serializeHumanHandoffs, buildHumanHandoffEvent, notifyHumanHandoffWithRetry } = require("./humanHandoffAlerts");
 const { classifyDispatchValidity } = require("./dispatchExpiry");
 const {
@@ -1212,6 +1214,18 @@ const escalateUnansweredCallToOwner = createOwnerCallEscalator({
   notify: notifyMainBackend, sendRecorded: sendRecordedText,
 });
 
+const handleOwnerReschedulingDecision = createOwnerReschedulingDecisionHandler({
+  getMode: getContactMode,
+  decide: async (payload) => {
+    if (!MAIN_BACKEND_URL || !INTERNAL_API_TOKEN) throw new Error("MAIN_BACKEND_UNAVAILABLE");
+    const response = await axios.post(`${MAIN_BACKEND_URL}/internal/agente/remarcacoes/decidir`, payload, {
+      headers: { "X-Internal-Token": INTERNAL_API_TOKEN }, timeout: 10_000,
+    });
+    return response.data;
+  },
+  sendRecorded: sendRecordedText,
+});
+
 async function handoffRequestedByCustomer(remoteJid, phone, contactName) {
   const siteChatUrl = buildSiteChatRedirectUrl(WEB_CHAT_URL, phone);
   const confirmation = buildHumanHandoffMessage(siteChatUrl);
@@ -1587,6 +1601,13 @@ async function answerWithBackend(remoteJid, currentMessages, informationOnly = t
       ? `whatsapp_${phone}`
       : `whatsapp_unresolved_${String(remoteJid).replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 80)}`;
     await ensureBackendAwake();
+    const reschedulingContext = await loadPendingReschedulingContext(phone, sessionIdentity, async (payload) => {
+      if (!MAIN_BACKEND_URL || !INTERNAL_API_TOKEN) return { pendente: false };
+      const contextResponse = await axios.post(`${MAIN_BACKEND_URL}/internal/agente/remarcacoes/contexto`, payload, {
+        headers: { "X-Internal-Token": INTERNAL_API_TOKEN }, timeout: 5_000,
+      });
+      return contextResponse.data;
+    });
     const response = await axiosClient.post(
       `${BACKEND_URL}/ask`,
       {
@@ -1597,6 +1618,7 @@ async function answerWithBackend(remoteJid, currentMessages, informationOnly = t
         telefone: phone,
         nome_contato: contactName,
         historico,
+        ...reschedulingContext,
       },
       INTERNAL_API_TOKEN ? { headers: { "X-Internal-Token": INTERNAL_API_TOKEN } } : undefined
     );
@@ -2216,6 +2238,12 @@ async function handleIncomingMessage(msg) {
     sourceId: msgId,
     sourceTimestamp: messageTimestampMs(msg),
   });
+  if (await handleOwnerReschedulingDecision(remoteJid, {
+    phone, text, messageId: msgId,
+    quotedMessageId: quotedDecisionMessageId(unwrapMessageContent(msg.message)),
+    quotedRequestCode: isOwnerReschedulingOperator(phone) ? quotedDecisionRequestCode(unwrapMessageContent(msg.message)) : "",
+    old: velha, fromMe,
+  })) return;
   if (await escalateUnansweredCallToOwner(remoteJid, { phone, name: contactName, text, old: velha })) return;
   if (humano) await refreshHumanAutoReturn(remoteJid, { phone, name: contactName, updatedBy: "client_activity" });
 

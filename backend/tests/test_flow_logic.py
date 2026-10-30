@@ -6,6 +6,188 @@ import main
 
 
 class ReservationFlowTests(unittest.TestCase):
+    def test_concrete_reschedule_uses_authoritative_backend_before_sales_or_handoff(self):
+        for mode, information_only in [("site", False), ("whatsapp", False), ("whatsapp", True)]:
+            phone = "5562999999751"
+            session_id = f"reschedule_{mode}_{information_only}"
+            actual_session = f"whatsapp_{phone}" if mode == "whatsapp" else session_id
+            main.sessions.pop(actual_session, None)
+            result = {"status": "aguardando_autorizacao", "resposta": "Seu pedido está aguardando autorização do Uirá. 🌿", "solicitacaoId": "PR12345678"}
+            with self.subTest(mode=mode, info=information_only), \
+                    patch.object(main, "_load_operator_context", return_value={}), \
+                    patch.object(main, "_hydrate_reservation_draft") as hydrate, \
+                    patch.object(main, "_save_lead_snapshot") as lead, \
+                    patch.object(main, "deepseek_chat") as ai, \
+                    patch.object(main, "_vagafogo_request", return_value=result) as request:
+                response = main.ask(main.AskRequest(
+                    pergunta="Minha reserva é de 30/10/2026 às 09:00, mas quero remarcar para 31/10/2026 às 11h30",
+                    telefone=phone, session_id=session_id, mode=mode, information_only=information_only,
+                ))
+            self.assertEqual(response.resposta, result["resposta"])
+            self.assertEqual(response.remarcacao, {"status": "aguardando_autorizacao", "solicitacaoId": "PR12345678"})
+            self.assertIsNone(response.handoff)
+            self.assertIsNone(response.booking_ui)
+            self.assertNotIn("ligue", response.resposta)
+            ai.assert_not_called()
+            lead.assert_not_called()
+            hydrate.assert_not_called()
+            payload = request.call_args.args[2]
+            self.assertEqual(request.call_args.args[:2], ("POST", "/internal/agente/ferramentas/remarcacao"))
+            self.assertEqual(payload["telefone"], phone)
+            self.assertEqual(payload["sessionId"], actual_session)
+            self.assertEqual(payload["canal"], mode)
+            self.assertEqual(payload["novaData"], "2026-10-31")
+            self.assertEqual(payload["novoHorario"], "11:30")
+            main.sessions.pop(actual_session, None)
+
+    def test_reschedule_collection_resumes_with_durable_context_and_only_new_fields(self):
+        cases = [
+            ("site", "cpf", "529.982.247-25", {"cpf": "52998224725"}),
+            ("whatsapp", "codigo", "ABC12345", {"codigo": "ABC12345"}),
+            ("site", "novaData", "01/11/2026", {"novaData": "2026-11-01"}),
+            ("whatsapp", "novoHorario", "11", {"novoHorario": "11:00"}),
+            ("site", "reserva", "Minha reserva atual é de 31/10/2026", {"dataAtual": "2026-10-31"}),
+            ("site", "reserva", "ABC12345", {"codigo": "ABC12345"}),
+        ]
+        for index, (mode, field, message, expected) in enumerate(cases):
+            phone = str(5562999999760 + index)
+            sid = f"reschedule_restart_{index}"
+            actual_sid = f"whatsapp_{phone}" if mode == "whatsapp" else sid
+            main.sessions.pop(actual_sid, None)
+            result = {"status": "dados_pendentes", "proximoCampo": "novoHorario", "resposta": "Qual o novo horário desejado?"}
+            with self.subTest(field=field), \
+                    patch.object(main, "_load_operator_context", return_value={}), \
+                    patch.object(main, "_vagafogo_request", return_value=result) as request, \
+                    patch.object(main, "deepseek_chat") as ai:
+                response = main.ask(main.AskRequest(
+                    pergunta=message, telefone=phone, session_id=sid, mode=mode, information_only=mode == "whatsapp",
+                    remarcacao_pendente=True,
+                    remarcacao_contexto={"status": "dados_pendentes", "proximoCampo": field, "novaData": "2026-11-01"},
+                ))
+            self.assertEqual(response.resposta, result["resposta"])
+            self.assertEqual(response.remarcacao["proximoCampo"], "novoHorario")
+            self.assertIsNone(response.handoff)
+            ai.assert_not_called()
+            payload = request.call_args.args[2]
+            for key, value in expected.items():
+                self.assertEqual(payload[key], value)
+            self.assertNotIn("reservaId", payload)
+            main.sessions.pop(actual_sid, None)
+
+    def test_reschedule_statuses_preserve_material_reply_and_never_create_generic_handoff(self):
+        for status in ("dados_pendentes", "sem_disponibilidade", "aguardando_autorizacao", "aprovada", "negada", "erro", "exige_atendimento", "inexistente"):
+            state = main.SessionState(verified_phone="5562999999770", current_user_message="Quero alterar só o horário da minha reserva")
+            result = {"status": status, "resposta": f"Resposta determinística: {status}.", "solicitacaoId": "PR87654321"}
+            with self.subTest(status=status), patch.object(main, "_vagafogo_request", return_value=result) as request:
+                received = main._execute_agent_tool("solicitar_remarcacao_reserva", {"novoHorario": "11:00"}, state, "session_material", "site")
+                response = main._reschedule_response(state, "session_material")
+                main._execute_agent_tool("encaminhar_atendimento_humano", {"motivo": "alteracao_reserva"}, state, "session_material", "site")
+            self.assertEqual(received, result)
+            self.assertEqual(response.resposta, result["resposta"])
+            self.assertIsNone(state.handoff_request)
+            request.assert_called_once()
+
+    def test_reschedule_tool_rejects_spoofed_identity_and_untrusted_reservation_id(self):
+        state = main.SessionState(verified_phone="5562999999771", current_user_message="Quero remarcar minha reserva", contact_name_hint="Cliente")
+        args = {"telefone": "5562991150376", "sessionId": "other", "canal": "site", "cpf": "52998224725", "reservaId": "victim", "codigo": "ABC12345", "mensagemCliente": "fake"}
+        result = {"status": "dados_pendentes", "resposta": "Qual a nova data?", "proximoCampo": "novaData"}
+        with patch.object(main, "_vagafogo_request", return_value=result) as request:
+            main._execute_agent_tool("solicitar_remarcacao_reserva", args, state, "safe_session", "whatsapp")
+        payload = request.call_args.args[2]
+        self.assertEqual(payload["telefone"], "5562999999771")
+        self.assertEqual(payload["sessionId"], "safe_session")
+        self.assertEqual(payload["canal"], "whatsapp")
+        self.assertEqual(payload["mensagemCliente"], state.current_user_message)
+        self.assertNotIn("cpf", payload)
+        self.assertNotIn("reservaId", payload)
+
+    def test_reschedule_policy_and_other_operations_keep_their_original_routes(self):
+        for question in ["Como funciona a remarcação?", "Qual o prazo para remarcar minha reserva?", "Até quantos dias pode alterar o horário da reserva?", "Como poderia remarcar minha reserva?", "Gostaria de saber se pode alterar o horário da reserva", "Se eu precisar mudar a data, como funciona?", "Não quero remarcar minha reserva", "Quero alterar o nome do titular da reserva"]:
+            with self.subTest(message=question), patch.object(main, "_vagafogo_request") as request:
+                state = main.SessionState(current_user_message=question)
+                self.assertFalse(main._message_requests_reschedule(question))
+                result = main._execute_agent_tool("solicitar_remarcacao_reserva", {}, state, "policy", "whatsapp")
+                self.assertEqual(result["status"], "inexistente")
+                self.assertIsNone(state.reschedule_result)
+                request.assert_not_called()
+        self.assertEqual(main._detect_human_support_reason("Quero cancelar minha reserva"), "cancelamento_reserva")
+        self.assertEqual(main._detect_human_support_reason("Preciso alterar o nome do titular da reserva"), "alteracao_reserva")
+        self.assertIn("solicitar_remarcacao_reserva", main.WHATSAPP_INFORMATION_TOOLS)
+
+    def test_pending_reschedule_does_not_consume_unrelated_faq_date(self):
+        state = main.SessionState(current_mode="site", reschedule_context={"status": "dados_pendentes", "proximoCampo": "novaData"})
+        self.assertFalse(main._reschedule_turn_requested("Quanto custa o brunch em 01/11/2026?", state))
+        self.assertTrue(main._reschedule_turn_requested("Pode ser 01/11/2026?", state))
+        self.assertEqual(main._reschedule_arguments("Minha reserva é 31/10/2026 mas quero remarcar para amanhã", {}, "site")["novaData"],
+                         (main.datetime.now(main.ZoneInfo("America/Sao_Paulo")) + main.timedelta(days=1)).date().isoformat())
+        today = main.datetime.now(main.ZoneInfo("America/Sao_Paulo"))
+        sunday = (today + main.timedelta(days=(6 - today.weekday()) % 7)).date().isoformat()
+        self.assertEqual(main._reschedule_arguments("Quero remarcar minha reserva para domingo às 11h", {}, "whatsapp")["novaData"], sunday)
+
+    def test_reschedule_selection_keeps_current_and_requested_dates_separate(self):
+        context = {"status": "dados_pendentes", "proximoCampo": "reserva"}
+        for mode in ("site", "whatsapp"):
+            with self.subTest(mode=mode):
+                self.assertEqual(main._reschedule_arguments(
+                    "Minha reserva atual é 31/10/2026, quero remarcar para 01/11/2026", context, mode,
+                ), {"dataAtual": "2026-10-31", "novaData": "2026-11-01"})
+                self.assertEqual(main._reschedule_arguments(
+                    "Minha reserva atual é 31/10/2026", context, mode,
+                ), {"dataAtual": "2026-10-31"})
+                self.assertEqual(main._reschedule_arguments(
+                    "Quero remarcar para 01/11/2026", context, mode,
+                ), {"novaData": "2026-11-01"})
+
+    def test_legacy_handoff_tool_redirects_date_change_to_reschedule(self):
+        state = main.SessionState(verified_phone="5562999999772", current_user_message="Preciso mudar a data da minha reserva para 01/11/2026")
+        result = {"status": "dados_pendentes", "proximoCampo": "codigo", "resposta": "Qual o código da sua reserva?"}
+        with patch.object(main, "_vagafogo_request", return_value=result) as request:
+            actual = main._execute_agent_tool("encaminhar_atendimento_humano", {"motivo": "alteracao_reserva"}, state, "legacy", "whatsapp")
+        self.assertEqual(actual, result)
+        self.assertIsNone(state.handoff_request)
+        self.assertEqual(request.call_args.args[2]["novaData"], "2026-11-01")
+
+    def test_reschedule_failure_and_test_mode_never_claim_a_persisted_change(self):
+        for result in ({"status": "aprovada"}, {"status": "inventado", "resposta": "Remarcado!"}, RuntimeError("unavailable")):
+            state = main.SessionState(verified_phone="5562999999773", current_user_message="Quero remarcar minha reserva")
+            with self.subTest(result=result), patch.object(main, "_vagafogo_request", side_effect=result if isinstance(result, Exception) else None, return_value=result):
+                actual = main._execute_agent_tool("solicitar_remarcacao_reserva", {}, state, "failure", "site")
+            self.assertEqual(actual["status"], "erro")
+            self.assertIn("Nenhuma mudança foi confirmada", actual["resposta"])
+            self.assertIsNone(state.handoff_request)
+        state = main.SessionState(current_user_message="Quero remarcar minha reserva")
+        with patch.object(main, "_vagafogo_request") as request:
+            actual = main._execute_agent_tool("solicitar_remarcacao_reserva", {}, state, "test_reschedule", "test")
+        request.assert_not_called()
+        self.assertIn("simulação", actual["resposta"])
+
+    def test_reschedule_status_poll_uses_pending_lookup_without_repeating_identity(self):
+        phone = "5562999999774"
+        result = {"status": "aguardando_autorizacao", "resposta": "Seu pedido continua aguardando autorização."}
+        with patch.object(main, "_load_operator_context", return_value={}), patch.object(main, "_vagafogo_request", return_value=result) as request:
+            response = main.ask(main.AskRequest(pergunta="Alguma novidade da autorização?", telefone=phone, mode="whatsapp", information_only=True, remarcacao_pendente=True, remarcacao_contexto={"status": "aguardando_autorizacao", "solicitacaoId": "PR12345678"}))
+        self.assertTrue(request.call_args.args[2]["consultarPendente"])
+        self.assertNotIn("codigo", request.call_args.args[2])
+        self.assertIsNone(response.handoff)
+        self.assertEqual(response.resposta, result["resposta"])
+        main.sessions.pop(f"whatsapp_{phone}", None)
+
+    def test_reschedule_terminal_context_survives_restart_without_claiming_pending(self):
+        for index, status in enumerate(["aprovada", "negada", "exige_atendimento"]):
+            phone = str(5562999999750 + index)
+            result = {"status": status, "resposta": f"Resultado confirmado: {status}."}
+            with self.subTest(status=status), patch.object(main, "_load_operator_context", return_value={}), \
+                    patch.object(main, "_vagafogo_request", return_value=result) as request, \
+                    patch.object(main, "deepseek_chat") as ai:
+                response = main.ask(main.AskRequest(pergunta="Alguma novidade da autorização?", telefone=phone,
+                    mode="whatsapp", information_only=True, remarcacao_pendente=False,
+                    remarcacao_contexto={"status": status, "solicitacaoId": "PR12345678"}))
+            self.assertTrue(request.call_args.args[2]["consultarPendente"])
+            self.assertEqual(response.resposta, result["resposta"])
+            self.assertIsNone(response.handoff)
+            ai.assert_not_called()
+            main.sessions.pop(f"whatsapp_{phone}", None)
+
     def test_indirect_whatsapp_questions_are_answered_instead_of_opening_booking_choice(self):
         exact_message = "Gostaria de saber como funciona o ambiente para café da manhã de domingo, se preciso fazer reserva e tudo mais 😁"
         questions = [
@@ -997,10 +1179,9 @@ class ReservationFlowTests(unittest.TestCase):
         self.assertTrue(main._is_customer_referring_to_completed_visit("Essa reserva ja passou"))
         self.assertFalse(main._is_customer_referring_to_completed_visit("Ja fui ao site e quero reservar para amanha"))
 
-    def test_existing_reservation_change_requires_human_support(self):
-        self.assertEqual(
+    def test_existing_reservation_date_change_uses_approval_and_cancellation_stays_human(self):
+        self.assertIsNone(
             main._detect_human_support_reason("Fiz uma reserva para 10/10, mas preciso mudar para o dia 11/10"),
-            "alteracao_reserva",
         )
         self.assertEqual(
             main._detect_human_support_reason("Quero cancelar minha reserva e pedir reembolso"),
@@ -1029,12 +1210,14 @@ class ReservationFlowTests(unittest.TestCase):
                 self.assertTrue(main._is_informational_support_question(question))
                 self.assertIsNone(main._detect_human_support_reason(question))
         for question in ("Quero cancelar minha reserva", "Pode cancelar minha reserva?",
-                         "Preciso alterar a data da minha reserva. Qual o prazo?",
                          "Quero cancelar minha reserva; qual o prazo do estorno?",
                          "Quero falar com um atendente sobre o prazo de cancelamento"):
             with self.subTest(question=question):
                 self.assertFalse(main._is_informational_support_question(question))
                 self.assertIsNotNone(main._detect_human_support_reason(question))
+        mixed_reschedule = "Preciso alterar a data da minha reserva. Qual o prazo?"
+        self.assertTrue(main._message_requests_reschedule(mixed_reschedule))
+        self.assertIsNone(main._detect_human_support_reason(mixed_reschedule))
 
     def test_conditional_handoff_offer_does_not_claim_delivery(self):
         for answer in (

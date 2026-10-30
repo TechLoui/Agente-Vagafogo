@@ -6,7 +6,7 @@ import time
 import unicodedata
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
@@ -181,6 +181,9 @@ class SessionState:
     # voltar a ser citada durante o atendimento. Pedidos explicitos de fotos
     # continuam livres para usar a galeria normalmente.
     introduced_experience_photos: List[str] = field(default_factory=list)
+    reschedule_context: Dict[str, Any] = field(default_factory=dict)
+    reschedule_result: Optional[Dict[str, Any]] = None
+    trusted_reservation_ids: List[str] = field(default_factory=list)
 
 
 sessions: Dict[str, SessionState] = {}
@@ -280,6 +283,27 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
                 "properties": {
                     "codigo": {"type": "string", "description": "Codigo da reserva, obrigatorio somente no WhatsApp"},
                     "cpf": {"type": "string", "description": "CPF do titular, obrigatorio somente no chat do site"},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "solicitar_remarcacao_reserva",
+            "description": "Solicita mudar somente a data ou o horario de uma reserva ja paga, com autorizacao do Uira. Nao use para duvidas sobre politica, cancelamento ou nova reserva. O backend guarda os dados ja recebidos e informa apenas o proximo campo faltante. Reproduza a resposta da ferramenta literalmente; aguardando_autorizacao nao significa remarcacao concluida nem encaminhamento humano.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "codigo": {"type": "string", "description": "Codigo informado pelo cliente no WhatsApp"},
+                    "cpf": {"type": "string", "description": "CPF informado pelo titular somente no site"},
+                    "reservaId": {"type": "string", "description": "Somente ID devolvido por consulta autorizada nesta sessao; nunca invente"},
+                    "dataAtual": {"type": "string", "description": "YYYY-MM-DD atual para selecionar entre reservas do mesmo titular"},
+                    "novaData": {"type": "string", "description": "Data desejada YYYY-MM-DD"},
+                    "novoHorario": {"type": "string", "description": "Horario desejado HH:mm"},
+                    "horariosPorPacote": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "consultarPendente": {"type": "boolean"},
                 },
                 "additionalProperties": False,
             },
@@ -1263,6 +1287,153 @@ def _owner_contact_reply(phone: str = "") -> str:
             f"Você também pode falar diretamente com ele pelo WhatsApp:\n{OWNER_WHATSAPP_URL} 🌿")
 
 
+def _message_requests_reschedule(message: str) -> bool:
+    """A request to change an existing visit, rather than a policy question."""
+    normalized = _normalized_customer_message(message)
+    operation = r"(?:remarcar|reagendar|mudar|trocar|alterar)"
+    if not normalized or re.search(r"\b(?:cancel\w*|estorn\w*|reembols\w*)\b", normalized):
+        return False
+    if re.search(rf"\b(?:nao|nem|nunca) (?:quero |preciso |vou |desejo |gostaria (?:de )?|pode )?{operation}\b", normalized):
+        return False
+    if not re.search(r"\b(?:reserva|reservei|agendamento|visita|data|dia|horario|hora|remarcar|reagendar)\b", normalized):
+        return False
+    if not re.search(r"\b(?:remarcar|reagendar|data|dia|horario|hora)\b", normalized) and not _reschedule_date_values(message):
+        return False
+    if re.search(r"\b(?:nome|titular|participantes?|pessoas?)\b", normalized) and not re.search(
+        r"\b(?:data|dia|horario|hora|remarcar|reagendar)\b", normalized,
+    ):
+        return False
+    for match in re.finditer(
+        rf"\b(?:quero|queremos|preciso|precisamos|gostaria(?:mos)?(?: de)?|desejo|vou|pode|poderia) "
+        rf"(?:(?:solicitar|pedir)(?: a)? )?{operation}\b|\b(?:remarque|reagende|altere)\b", normalized,
+    ):
+        prefix = normalized[:match.start()]
+        if re.match(r"(?:pode|poderia)\b", match.group()) and re.search(
+            r"\b(?:como|prazo|quantos|quantas|quando|qual|quais|regra|politica|taxa|multa)\b", normalized,
+        ):
+            continue
+        if not re.search(r"\b(?:se|caso|quando)(?: eu| nos| a gente)?\s*$|\b(?:saber|entender) .{0,35}$", prefix):
+            return True
+    # A short imperative is an action even without 'quero'. Policy/possibility
+    # questions remain informational and do not open an approval request.
+    return bool(re.match(rf"^{operation}\b", normalized) and not _message_is_direct_question(message))
+
+
+def _reschedule_date_values(message: str) -> List[str]:
+    values = []
+    now = datetime.now(ZoneInfo("America/Sao_Paulo"))
+    for match in re.finditer(r"(?<!\d)(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}(?:/\d{2,4})?)(?!\d)", message or ""):
+        raw = match.group(1)
+        try:
+            if "-" in raw:
+                value = datetime.strptime(raw, "%Y-%m-%d").date()
+            else:
+                parts = [int(item) for item in raw.split("/")]
+                year = parts[2] if len(parts) == 3 else now.year
+                if year < 100:
+                    year += 2000
+                value = datetime(year, parts[1], parts[0]).date()
+            values.append(value.isoformat())
+        except ValueError:
+            continue
+    if not values:
+        normalized = _normalized_customer_message(message)
+        relative = next((offset for phrase, offset in [("depois de amanha", 2), ("amanha", 1), ("hoje", 0)]
+                         if re.search(rf"\b{phrase}\b", normalized)), None)
+        if relative is not None:
+            values.append((now + timedelta(days=relative)).date().isoformat())
+        else:
+            weekdays = {"segunda": 0, "terca": 1, "quarta": 2, "quinta": 3, "sexta": 4, "sabado": 5, "domingo": 6}
+            matches = list(re.finditer(r"\b(?:segunda|terca|quarta|quinta|sexta|sabado|domingo)\b", normalized))
+            if matches:
+                offset = (weekdays[matches[-1].group()] - now.weekday()) % 7
+                if offset == 0 and re.search(r"\bproxim[oa]\b", normalized):
+                    offset = 7
+                values.append((now + timedelta(days=offset)).date().isoformat())
+    return values
+
+
+def _reschedule_arguments(message: str, context: Dict[str, Any], mode: str) -> Dict[str, Any]:
+    """Extract this turn only; the main backend merges the durable intake."""
+    result: Dict[str, Any] = {}
+    next_field = context.get("proximoCampo")
+    date_message = message
+    operation = re.search(r"\b(?:remarcar|reagendar|mudar|trocar|alterar|remarque|reagende|altere)\b", message or "", re.I)
+    if operation and _message_requests_reschedule(message):
+        date_message = message[operation.end():]
+    target = re.split(r"\bpara\b", date_message, flags=re.I)[-1]
+    dates = _reschedule_date_values(target) or _reschedule_date_values(date_message)
+    if next_field == "reserva" and operation and _message_requests_reschedule(message):
+        current_dates = _reschedule_date_values(message[:operation.start()])
+        if current_dates:
+            result["dataAtual"] = current_dates[-1]
+        if dates:
+            result["novaData"] = dates[-1]
+    elif dates:
+        result["dataAtual" if next_field == "reserva" else "novaData"] = dates[-1]
+    times = list(re.finditer(r"(?<![\d/:-])(\d{1,2})(?::([0-5]\d)|h(?:([0-5]\d))?\b|\s+horas?\b)", message or "", re.I))
+    if times:
+        hour = int(times[-1].group(1))
+        if hour < 24:
+            result["novoHorario"] = f"{hour:02d}:{times[-1].group(2) or times[-1].group(3) or '00'}"
+    elif next_field == "novoHorario" and re.fullmatch(r"\s*\d{1,2}\s*", message or ""):
+        hour = int(message.strip())
+        if hour < 24:
+            result["novoHorario"] = f"{hour:02d}:00"
+    explicit = re.search(r"\bc[oó]digo(?:\s+(?:da minha|da|minha)\s+reserva)?\s*(?:[ée:]\s*)?([a-z0-9][a-z0-9_-]{3,99})\b", message or "", re.I)
+    if explicit:
+        result["codigo"] = explicit.group(1)
+    if mode == "site":
+        cpf = _cpf_in_customer_message(message)
+        if cpf:
+            result["cpf"] = cpf
+        elif next_field == "reserva" and re.fullmatch(r"\s*[a-z0-9_-]{4,100}\s*", message or "", re.I) and re.search(r"\d", message or ""):
+            result["codigo"] = message.strip()
+    else:
+        bare = re.fullmatch(r"\s*([a-z0-9][a-z0-9_-]{3,99})\s*[.!]?\s*", message or "", re.I)
+        bare_code = bool(bare and (next_field in {"codigo", "reserva"} or (
+            not next_field and context.get("status") == "dados_pendentes" and re.search(r"\d", bare.group(1))
+        )))
+        code = explicit.group(1) if explicit else bare.group(1) if bare_code else ""
+        if code:
+            result["codigo"] = code
+    return result
+
+
+def _reschedule_turn_requested(message: str, state: SessionState) -> bool:
+    if (_explicit_human_support_request(message) or _message_reports_unanswered_call(message)
+            or _message_reports_lost_item(message) or _message_reports_late_arrival(message)):
+        return False
+    if _message_requests_reschedule(message):
+        return True
+    context = state.reschedule_context
+    if context.get("status") not in {"dados_pendentes", "sem_disponibilidade", "aguardando_autorizacao", "aprovada", "negada", "exige_atendimento", "erro"}:
+        return False
+    if (_explicit_human_support_request(message) or _declines_support_action(message)
+            or _message_reports_unanswered_call(message) or _message_reports_lost_item(message)
+            or _message_reports_late_arrival(message)):
+        return False
+    normalized = _normalized_customer_message(message)
+    if re.search(r"\b(?:cancel\w*|estorn\w*|reembols\w*)\b", normalized):
+        return False
+    if (context.get("status") in {"dados_pendentes", "sem_disponibilidade"}
+            and _reschedule_arguments(message, context, state.current_mode)
+            and (not _message_is_direct_question(message) or re.match(r"^(?:pode ser|que tal|para)\b", normalized))):
+        return True
+    return bool(re.search(r"\b(?:remarcacao|remarcar|reagendamento|autorizacao|autorizaram|aprovou|aprovada|aprovado|novidade|status|retorno)\b", normalized)
+                and not _is_informational_support_question(message))
+
+
+def _reschedule_response(state: SessionState, session_id: str) -> "AskResponse":
+    result = state.reschedule_result or {}
+    answer = str(result.get("resposta") or state.forced_reply or "")
+    state.handoff_request = None
+    state.messages.append({"role": "assistant", "content": answer})
+    state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
+    metadata = {key: result[key] for key in ("status", "solicitacaoId", "proximoCampo") if key in result}
+    return AskResponse(resposta=answer, session_id=session_id, remarcacao=metadata)
+
+
 def _detect_human_support_reason(message: str) -> Optional[str]:
     """Detect clear operational requests that the bot cannot execute itself."""
     normalized = _normalized_customer_message(message)
@@ -1277,6 +1448,8 @@ def _detect_human_support_reason(message: str) -> Optional[str]:
     reservation_context = bool(re.search(r"\b(reserva|reservei|agendamento|ingresso)\b", normalized))
     if reservation_context and re.search(r"\b(cancelar|cancelamento|estornar|estorno|reembolso)\b", normalized):
         return "cancelamento_reserva"
+    if _message_requests_reschedule(message):
+        return None
     if reservation_context and re.search(
         r"\b(mudar|trocar|alterar|remarcar|reagendar|corrigir)\b.{0,60}\b(data|dia|horario|hora|nome|titular|pessoa|participante)\b",
         normalized,
@@ -2262,7 +2435,61 @@ def _execute_agent_tool(
     if not is_operator and name in internal_tools:
         return {"error": "acesso_interno_negado"}
     operator_phone = _session_phone(state, session_id)
+    if state.reschedule_result and name != "solicitar_remarcacao_reserva":
+        return {"status": "remarcacao_em_tratamento", "orientacao": state.reschedule_result["resposta"]}
+    if name == "solicitar_remarcacao_reserva":
+        if state.reschedule_result:
+            return state.reschedule_result
+        if not _reschedule_turn_requested(state.current_user_message, state):
+            return {"status": "inexistente", "orientacao": "Responda a duvida informativa sem abrir solicitacao nem encaminhamento."}
+        payload: Dict[str, Any] = {
+            "telefone": operator_phone,
+            "sessionId": session_id,
+            "canal": "site" if mode == "site" else "whatsapp",
+            "mensagemCliente": state.current_user_message[:2000],
+        }
+        if state.contact_name_hint:
+            payload["nomeContato"] = state.contact_name_hint
+        for key in ("codigo", "dataAtual", "novaData", "novoHorario", "horariosPorPacote"):
+            if arguments.get(key):
+                payload[key] = arguments[key]
+        if mode == "site" and arguments.get("cpf"):
+            payload["cpf"] = re.sub(r"\D", "", str(arguments["cpf"]))
+        reservation_id = str(arguments.get("reservaId") or "")
+        if reservation_id and reservation_id in state.trusted_reservation_ids:
+            payload["reservaId"] = reservation_id
+        if arguments.get("consultarPendente") is True or (
+            state.reschedule_context and not any(key in payload for key in ("codigo", "cpf", "dataAtual", "novaData", "novoHorario", "horariosPorPacote"))
+        ):
+            payload["consultarPendente"] = True
+        try:
+            if mode == "test":
+                result = {"status": "erro", "resposta": "Esta é uma simulação: nenhuma solicitação de remarcação foi enviada. 🌿"}
+            else:
+                result = _vagafogo_request("POST", "/internal/agente/ferramentas/remarcacao", payload)
+            allowed = {"dados_pendentes", "sem_disponibilidade", "aguardando_autorizacao", "aprovada", "negada", "erro", "exige_atendimento", "inexistente"}
+            if (not isinstance(result, dict) or result.get("status") not in allowed
+                    or not isinstance(result.get("resposta"), str) or not result["resposta"].strip()):
+                raise ValueError("resposta de remarcacao invalida")
+        except Exception:
+            result = {"status": "erro", "resposta": "Não consegui registrar ou consultar a remarcação agora. Nenhuma mudança foi confirmada. " + _handoff_call_instruction(mode)}
+        state.reschedule_result = result
+        state.reschedule_context = {
+            key: value for key, value in result.items()
+            if key in {"status", "solicitacaoId", "proximoCampo", "codigo", "novaData", "novoHorario", "resumo"}
+        }
+        state.handoff_request = None
+        state.forced_reply = result["resposta"]
+        return result
     if name == "encaminhar_atendimento_humano":
+        if state.reschedule_result:
+            return {"encaminhado": False, "motivo": "remarcacao_em_tratamento", "orientacao": state.reschedule_result["resposta"]}
+        if _reschedule_turn_requested(state.current_user_message, state):
+            return _execute_agent_tool(
+                "solicitar_remarcacao_reserva",
+                _reschedule_arguments(state.current_user_message, state.reschedule_context, mode),
+                state, session_id, mode,
+            )
         if _is_informational_support_question(state.current_user_message) or _declines_support_action(state.current_user_message):
             return {
                 "encaminhado": False,
@@ -2343,6 +2570,9 @@ def _execute_agent_tool(
                 "canal": mode,
             },
         )
+        state.trusted_reservation_ids = [str(item.get("reservaId") or item.get("id"))
+                                         for item in [result, *(result.get("reservas") or [])]
+                                         if isinstance(item, dict) and (item.get("reservaId") or item.get("id"))]
         state.forced_reply = _customer_reservation_lookup_reply(result, mode)
         return result
     if name == "enviar_fotos_galeria":
@@ -2885,9 +3115,9 @@ def build_system_prompt(
         else "- O telefone do WhatsApp ja esta disponivel pela sessao; nao obrigue o cliente a repeti-lo.\n"
     )
     handoff_rule = (
-        "- Alteracao ou cancelamento de reserva existente, excecao operacional e solicitacao de atendente exigem encaminhar_atendimento_humano. A ferramenta avisa a equipe; nunca diga que encaminhou sem chama-la. Depois, peca explicitamente que o cliente ligue pelo WhatsApp da equipe, sem prometer prazo nem afirmar que a mudanca ja foi concluida.\n"
+        "- Mudanca concreta de data/horario de reserva paga usa solicitar_remarcacao_reserva: CPF somente no site, codigo somente no WhatsApp, e apenas os dados faltantes indicados pela ferramenta. O backend preserva a coleta. Reproduza sua resposta literalmente; aguarde autorizacao do Uira sem encaminhar_atendimento_humano, sem pedir ligacao e sem afirmar que mudou antes de aprovada. Duvidas sobre politica nao abrem solicitacao. Cancelamento, outras alteracoes, excecao operacional e pedido de atendente usam encaminhar_atendimento_humano, com orientacao de ligacao.\n"
         if mode == "site"
-        else "- Alteracao ou cancelamento de reserva existente, excecao operacional e solicitacao de atendente exigem encaminhar_atendimento_humano. A ferramenta pausa o bot e avisa a equipe; nunca diga que encaminhou sem chama-la. Depois, peca explicitamente que o cliente ligue pelo botao de chamada deste WhatsApp, das 08h as 17h, sem prometer prazo nem afirmar que a mudanca ja foi concluida.\n"
+        else "- Mudanca concreta de data/horario de reserva paga usa solicitar_remarcacao_reserva com codigo e telefone verificado. Peca somente os campos faltantes indicados e reproduza a resposta literalmente. Aguardando autorizacao do Uira nao pausa o bot, nao usa encaminhar_atendimento_humano e nao pede ligacao; nao afirme mudanca antes de aprovada. Duvidas sobre politica nao abrem solicitacao. Cancelamento, outras alteracoes, excecao operacional e pedido de atendente exigem encaminhar_atendimento_humano e orientacao de ligacao pelo botao deste WhatsApp, das 08h as 17h.\n"
     )
     handoff_rule += (
         "- Se o cliente relatar que tentou ligar e ninguem atende, encaminhe com motivo ligacao_nao_atendida "
@@ -2960,7 +3190,7 @@ def build_system_prompt(
         f"- O cliente pode enviar dados em qualquer ordem. Atualize o checklist temporario a cada novo dado, preserve o que ja foi coletado e pergunte somente o que falta.\n"
         f"- O historico temporario pode ser restaurado depois de um reinicio e complementa o checklist estruturado. Antes de perguntar algo, considere ambos e nunca peca novamente experiencia, data, horario, participantes, nome, e-mail, CPF, pet ou consentimento que ja estejam claros.\n"
         f"- Cotacao, disponibilidade confirmada ou dados em coleta ainda fazem parte da nova reserva atual; nao os trate como reserva ja realizada. Expressoes como 'essa de agora' retomam o fluxo atual.\n"
-        f"- Se o cliente pedir para consultar uma reserva ja realizada, priorize essa pergunta sem reiniciar nem continuar o checklist e sem criar um novo lead comercial. No chat do site, peca somente o CPF do titular, nunca codigo; assim que o receber, use consultar_reserva_cliente e apresente o resumo no proprio chat. No WhatsApp, peca somente o codigo da reserva, nunca CPF: o sistema confere o numero verificado. Informe apenas status, data, horario, experiencia e participantes retornados. Nunca invente confirmacao, exponha CPF nem mostre dados de reserva nao localizada. Alteracao e cancelamento ainda exigem atendimento humano.\n"
+        f"- Se o cliente pedir para consultar uma reserva ja realizada, priorize essa pergunta sem reiniciar nem continuar o checklist e sem criar um novo lead comercial. No chat do site, peca somente o CPF do titular, nunca codigo; assim que o receber, use consultar_reserva_cliente e apresente o resumo no proprio chat. No WhatsApp, peca somente o codigo da reserva, nunca CPF: o sistema confere o numero verificado. Informe apenas status, data, horario, experiencia e participantes retornados. Nunca invente confirmacao, exponha CPF nem mostre dados de reserva nao localizada. Remarcacao de data/horario exige solicitar_remarcacao_reserva e autorizacao do Uira; preserve a resposta da ferramenta e nao peca ligacao enquanto aguarda. Cancelamento e outras alteracoes exigem atendimento humano.\n"
         f"{completion_rule}"
         f"{late_arrival_rule}"
         f"{lost_item_rule}"
@@ -3013,6 +3243,8 @@ class AskRequest(BaseModel):
     mode: str = Field("test", pattern="^(test|whatsapp|site)$")
     internal_test: bool = False
     information_only: bool = False
+    remarcacao_pendente: bool = False
+    remarcacao_contexto: Optional[Dict[str, Any]] = None
 
 
 class AskResponse(BaseModel):
@@ -3022,6 +3254,7 @@ class AskResponse(BaseModel):
     mensagens_adicionais: List[str] = Field(default_factory=list)
     handoff: Optional[Dict[str, Any]] = None
     booking_ui: Optional[Dict[str, Any]] = None
+    remarcacao: Optional[Dict[str, Any]] = None
 
 
 class PromptRequest(BaseModel):
@@ -3224,6 +3457,7 @@ WHATSAPP_INFORMATION_TOOLS = {
     "listar_experiencias",
     "enviar_fotos_galeria",
     "consultar_reserva_cliente",
+    "solicitar_remarcacao_reserva",
     "registrar_lead",
     "encaminhar_atendimento_humano",
 }
@@ -3313,7 +3547,7 @@ def _whatsapp_information_prompt(phone: str, contact_name: str, is_opening_turn:
         "Se escolher a ajuda passo a passo, use https://vagafogo.com.br/?atendimento=1. Se escolher o formulário, use https://vagafogo.com.br/reservar. "
         "Não colete CPF, e-mail ou dados de pagamento neste WhatsApp; não crie reserva, PIX, cobrança ou checkout. "
         "Uma reserva existente pode ser consultada com o código e o número verificado; nunca exponha dados de outra pessoa. "
-        "Pedidos concretos de alteração/cancelamento e pedidos de atendente exigem encaminhamento humano. "
+        "Pedidos concretos de mudar data ou horario de reserva paga usam solicitar_remarcacao_reserva com codigo, nunca CPF. O backend guarda o que ja foi coletado: peca apenas o proximo campo faltante. Reproduza a resposta da ferramenta literalmente, sem encaminhamento humano ou ligacao enquanto aguarda autorizacao do Uira. So confirme a mudanca quando o status for aprovada. Duvidas sobre politica nao abrem solicitacao. Cancelamento, outras alteracoes e pedidos de atendente exigem encaminhamento humano. "
         "Ao encaminhar, peça explicitamente que o cliente ligue pelo botão de chamada deste WhatsApp, das 08h às 17h; não diga apenas que deve aguardar a equipe. "
         "Dúvidas gerais sobre política, prazo de cancelamento, reembolso, multa ou desconto de aniversariante não autorizam encaminhar nem pausar o bot: responda com política/catálogo oficial sem inventar benefícios. Uma oferta de encaminhamento só é efetivada após o aceite do cliente; continue respondendo outras perguntas. "
         "Se o cliente avisar que vai se atrasar, peça que ligue pelo botão de chamada aqui neste próprio WhatsApp; não confirme tolerância extra nem pause o bot apenas por esse aviso. "
@@ -3354,6 +3588,10 @@ def _answer_whatsapp_information(req: AskRequest, state: SessionState, session_i
         state.messages.append({"role": "assistant", "content": answer})
         state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
         return AskResponse(resposta=answer, session_id=session_id, handoff=state.handoff_request)
+
+    if _reschedule_turn_requested(req.pergunta, state):
+        _execute_agent_tool("solicitar_remarcacao_reserva", _reschedule_arguments(req.pergunta, state.reschedule_context, "whatsapp"), state, session_id, "whatsapp")
+        return _reschedule_response(state, session_id)
 
     if not state.lead_draft and _message_has_commercial_lead_signal(req.pergunta):
         try:
@@ -3400,6 +3638,8 @@ def _answer_whatsapp_information(req: AskRequest, state: SessionState, session_i
         mode="whatsapp",
         allowed_tool_names=WHATSAPP_INFORMATION_TOOLS,
     )
+    if state.reschedule_result:
+        return _reschedule_response(state, session_id)
     answer = _polish_customer_portuguese(_normalize_customer_reply_format(answer))
     answer = _ensure_official_location_link(answer, req.pergunta)
     if state.handoff_request is None:
@@ -3462,6 +3702,11 @@ def ask(req: AskRequest) -> AskResponse:
     state.handoff_request = None
     state.forced_reply = None
     state.followup_messages = []
+    state.reschedule_result = None
+    if req.remarcacao_contexto:
+        state.reschedule_context = dict(req.remarcacao_contexto)
+    elif req.remarcacao_pendente and not state.reschedule_context:
+        state.reschedule_context = {"status": "dados_pendentes"}
     state.internal_turn += 1
     state.current_user_message = req.pergunta.strip()
     state.current_mode = req.mode
@@ -3474,6 +3719,11 @@ def ask(req: AskRequest) -> AskResponse:
 
     if req.mode == "whatsapp" and req.information_only and not is_internal_operator:
         return _answer_whatsapp_information(req, state, session_id, verified_phone)
+
+    if not is_internal_operator and _reschedule_turn_requested(req.pergunta, state):
+        state.messages.append({"role": "user", "content": req.pergunta.strip()})
+        _execute_agent_tool("solicitar_remarcacao_reserva", _reschedule_arguments(req.pergunta, state.reschedule_context, req.mode), state, session_id, req.mode)
+        return _reschedule_response(state, session_id)
 
     if is_internal_operator:
         state.reservation_draft = {}
@@ -3897,6 +4147,8 @@ def ask(req: AskRequest) -> AskResponse:
         session_id=session_id,
         mode=req.mode,
     )
+    if state.reschedule_result:
+        return _reschedule_response(state, session_id)
     answer = _normalize_customer_reply_format(answer)
     if (req.mode == "site" and not is_internal_operator
             and _reservation_flow_snapshot(state.reservation_draft, state).get("etapa") == "confirmar_orientacoes_reserva"
