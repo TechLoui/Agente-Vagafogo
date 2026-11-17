@@ -23,7 +23,7 @@ AGES = {"child": [6, 12], "free": [0]}
 
 class ChildAgeTests(unittest.TestCase):
     def test_blank_decimal_bool_and_out_of_range_never_complete_age_stage(self):
-        for value in (None, "", " ", 5, 13, 6.5, True):
+        for value in (None, "", " ", 5, 13, 6.5, True, {}, [], "7.0", "7e0", float("nan"), float("inf")):
             draft = {"participantesPorTipo": {"child": 1}, "idadesPorTipo": {"child": [value]}}
             with self.subTest(value=value):
                 self.assertEqual(age_requirements(draft, CATALOG)[0]["indice"], 0)

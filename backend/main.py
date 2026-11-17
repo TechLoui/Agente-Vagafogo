@@ -1439,9 +1439,24 @@ def _reschedule_arguments(message: str, context: Dict[str, Any], mode: str) -> D
     return result
 
 
+def _editing_unpaid_reservation(message: str, state: SessionState) -> bool:
+    draft = state.reservation_draft
+    if (not draft.get("ofertaId") or draft.get("reservaId") or draft.get("pagamentoId")
+            or draft.get("reservaConfirmada") is True or state.reschedule_context):
+        return False
+    existing_paid_visit = re.search(
+        r"\b(?:ja reservei|reserva (?:ja )?(?:paga|confirmada|feita)|"
+        r"(?:outra|antiga) reserva|codigo da reserva)\b",
+        _normalized_customer_message(message),
+    )
+    return not existing_paid_visit
+
+
 def _reschedule_turn_requested(message: str, state: SessionState) -> bool:
     if (_explicit_human_support_request(message) or _message_reports_unanswered_call(message)
             or _message_reports_lost_item(message) or _message_reports_late_arrival(message)):
+        return False
+    if _editing_unpaid_reservation(message, state):
         return False
     if _message_requests_reschedule(message) or _message_requests_reschedule_status(message, state.reschedule_context):
         return True
@@ -1933,6 +1948,28 @@ def _message_confirms_reservation_summary(message: str) -> bool:
         r"\b(sim|confirmo|confirmado|correto|esta certo|ta certo|pode fechar|pode gerar|pode prosseguir|prossiga|tudo certo)\b",
         normalized,
     ))
+
+
+def _message_revises_reservation_summary(message: str) -> bool:
+    normalized = _normalized_customer_message(message)
+    if re.search(r"\b(?:e se|se eu|se a gente|por exemplo|como funciona)\b", normalized):
+        return False
+    correction = re.search(
+        r"\b(?:mudar|trocar|alterar|corrigir|corrige|corrija|altere|troque|mude)\b.{0,60}"
+        r"\b(?:data|dia|horario|hora|oferta|pacote|combo|brunch|trilha|pessoas?|participantes?|"
+        r"adultos?|criancas?|bebe|nome|email|cpf|pet|idades?)\b",
+        normalized,
+    )
+    wrong_summary = re.search(
+        r"\b(?:resumo|dados|data|dia|horario)\b.{0,35}\b(?:errad[oa]s?|incorret[oa]s?)\b"
+        r"|\b(?:nao|ainda nao)\s+(?:esta\s+)?(?:certo|correto|confirmo|confirmei|confirmado)\b",
+        normalized,
+    )
+    changed_count = re.search(
+        r"\b(?:na verdade|agora)\b.{0,30}\b\d+\s+(?:pessoas?|participantes?|adultos?|criancas?|bebes?)\b",
+        normalized,
+    )
+    return bool(correction or wrong_summary or changed_count)
 
 
 def _merge_draft(current: Dict[str, Any], update: Dict[str, Any]) -> Dict[str, Any]:
@@ -4012,6 +4049,12 @@ def ask(req: AskRequest) -> AskResponse:
             state.messages.append({"role": "assistant", "content": answer})
             return AskResponse(resposta=answer, session_id=session_id)
 
+    revises_summary = not is_internal_operator and _message_revises_reservation_summary(req.pergunta)
+    if (revises_summary and state.reservation_draft.get("confirmouResumo") is True
+            and not state.reservation_draft.get("reservaId")):
+        state.reservation_draft["confirmouResumo"] = False
+        _persist_reservation_draft(state, session_id, req.mode)
+
     if (not is_internal_operator
             and state.reservation_draft.get("canalConclusao") in {"whatsapp", "site_chat"}
             and not state.reservation_draft.get("reservaId")
@@ -4021,7 +4064,10 @@ def ask(req: AskRequest) -> AskResponse:
                 state.reservation_catalog = _vagafogo_request("GET", "/internal/agente/ferramentas/pacotes")
             except Exception as exc:
                 print(f"[reservation-ages] Falha ao atualizar categorias: {str(exc)[:200]}")
-        age_update = collect_age_reply(req.pergunta, state.reservation_draft, state.reservation_catalog)
+        age_update = (
+            {} if _message_is_direct_question(req.pergunta)
+            else collect_age_reply(req.pergunta, state.reservation_draft, state.reservation_catalog)
+        )
         if age_update:
             state.reservation_draft = _merge_draft(state.reservation_draft, age_update)
             state.reservation_draft["confirmouResumo"] = False
@@ -4029,9 +4075,9 @@ def ask(req: AskRequest) -> AskResponse:
             state.availability_result = {}
             _persist_reservation_draft(state, session_id, req.mode)
         age_flow = _reservation_flow_snapshot(state.reservation_draft, state)
-        age_answer_only = bool(age_update or _payment_method_from_message(req.pergunta)
+        age_answer_only = bool(_payment_method_from_message(req.pergunta)
                                or re.fullmatch(r"[\d\s.,+-]+(?:\s*anos?)?", req.pergunta.strip(), re.IGNORECASE))
-        if (age_flow.get("etapa") == "coletar_idades" and age_answer_only
+        if (age_flow.get("etapa") == "coletar_idades" and age_answer_only and not revises_summary
                 and not _message_is_direct_question(req.pergunta)):
             answer = str(age_flow["proximaAcao"])
             state.messages.append({"role": "assistant", "content": answer})
@@ -4283,6 +4329,8 @@ def ask(req: AskRequest) -> AskResponse:
 
     if not is_internal_operator and state.handoff_request is None:
         detected_handoff_reason = _detect_human_support_reason(req.pergunta)
+        if detected_handoff_reason == "alteracao_reserva" and _editing_unpaid_reservation(req.pergunta, state):
+            detected_handoff_reason = None
         if not detected_handoff_reason and _customer_accepts_human_handoff(state):
             detected_handoff_reason = "solicitacao_cliente"
         if detected_handoff_reason or (not _is_informational_support_question(req.pergunta)
