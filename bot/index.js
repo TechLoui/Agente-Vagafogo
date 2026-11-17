@@ -78,7 +78,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-10-17.1-decrypt-retry-cap";
+const BUILD = "2026-11-17.1-required-child-ages";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -1523,7 +1523,7 @@ async function notifyReplyFailure(remoteJid, reason, fallbackText) {
 }
 
 // Chama o backend (IA) com a(s) pergunta(s) e envia UMA resposta ao contato.
-async function answerWithBackend(remoteJid, currentMessages, informationOnly = true) {
+async function answerWithBackend(remoteJid, currentMessages, informationOnly = false) {
   if (await getContactMode(remoteJid) !== "bot") return;
   if (!BACKEND_URL) {
     lastError = "BACKEND_URL is not configured";
@@ -1787,7 +1787,7 @@ async function flushPendingReplies(jid) {
       if (LOG_LIFECYCLE) console.log("[PAUSED] Resposta automatica impedida:", { jid, mode });
       return;
     }
-    await answerWithBackend(jid, texts, true);
+    await answerWithBackend(jid, texts, false);
   } finally {
     p.processing = false;
     if (p.texts.length) {
@@ -2501,6 +2501,7 @@ app.get("/", (req, res) => {
     ok: true,
     service: "bot",
     build: BUILD,
+    revision: process.env.RAILWAY_GIT_COMMIT_SHA?.slice(0, 12) || null,
     startedAt: STARTED_AT,
     uptimeSec: Math.round(process.uptime()),
     connected,
@@ -2513,6 +2514,7 @@ app.get("/", (req, res) => {
 app.get("/api/whatsapp/status", requireUserOrService, (req, res) => {
   res.json({
     build: BUILD,
+    revision: process.env.RAILWAY_GIT_COMMIT_SHA?.slice(0, 12) || null,
     startedAt: STARTED_AT,
     uptimeSec: Math.round(process.uptime()),
     connected,

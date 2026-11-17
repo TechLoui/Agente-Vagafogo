@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 import firebase_store
 import quick_replies
 import bot_config
+from reservation_ages import age_question, age_requirements, collect_age_reply
 
 load_dotenv()
 
@@ -33,7 +34,7 @@ def _resolve_path(p: str) -> str:
 
 
 PROMPT_PATH = _resolve_path(os.getenv("PROMPT_PATH", "data/prompt.txt"))
-PROMPT_SCHEMA_VERSION = "2026-10-10.7-official-location-link"
+PROMPT_SCHEMA_VERSION = "2026-11-17.1-required-child-ages"
 TEST_LEAD_PHONE = "5500000000000"
 OFFICIAL_MAPS_URL = "https://maps.app.goo.gl/47wbDVWwAHQuKho86"
 OWNER_WHATSAPP_URL = "https://wa.me/5562991150376"
@@ -177,6 +178,7 @@ class SessionState:
     pending_internal_action_turn: int = 0
     availability_fingerprint: str = ""
     availability_result: Dict[str, Any] = field(default_factory=dict)
+    reservation_catalog: Dict[str, Any] = field(default_factory=dict)
     # Evita repetir automaticamente a mesma foto toda vez que a experiencia
     # voltar a ser citada durante o atendimento. Pedidos explicitos de fotos
     # continuam livres para usar a galeria normalmente.
@@ -323,7 +325,7 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
                     "horario": {"type": "string", "description": "Horario principal HH:MM"},
                     "horariosPorPacote": {"type": "object", "description": "No combo, mapa pacoteId para horario. Pacotes em faixa nao precisam de horario.", "additionalProperties": {"type": "string"}},
                     "participantesPorTipo": {"type": "object", "description": "Mapa tipoClienteId para quantidade, usando exatamente os IDs retornados pelo catalogo.", "additionalProperties": {"type": "integer", "minimum": 0}},
-                    "idadesPorTipo": {"type": "object", "description": "Opcional: idades individuais somente quando o cliente as informar; nao solicite uma idade por crianca.", "additionalProperties": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 120}}},
+                    "idadesPorTipo": {"type": "object", "description": "Obrigatorio: uma idade informada pelo cliente para cada crianca, bebe ou nao pagante e categoria com perguntarIdade. Use os IDs e limites do catalogo. Nunca invente nem complete idades.", "additionalProperties": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 120}}},
                     "confirmouCarteirinhaBariatrica": {"type": "boolean"},
                     "perguntasPersonalizadas": {"type": "array", "items": {"type": "object"}},
                 },
@@ -1953,6 +1955,17 @@ def _merge_draft(current: Dict[str, Any], update: Dict[str, Any]) -> Dict[str, A
             merged[key] = {**merged[key], **value}
         else:
             merged[key] = value
+    counts_update = update.get("participantesPorTipo")
+    previous_counts = current.get("participantesPorTipo")
+    ages = merged.get("idadesPorTipo")
+    if (isinstance(counts_update, dict) and isinstance(previous_counts, dict)
+            and isinstance(ages, dict) and "idadesPorTipo" not in update):
+        for key, count in counts_update.items():
+            previous_count = previous_counts.get(key)
+            values = ages.get(key)
+            if (type(count) is int and type(previous_count) is int
+                    and 0 <= count < previous_count and isinstance(values, list)):
+                merged["idadesPorTipo"] = {**merged["idadesPorTipo"], key: values[:count]}
     return merged
 
 
@@ -2080,7 +2093,7 @@ def _draft_checklist(draft: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "dadosRegistrados": sorted(draft.keys()),
         "camposBasePendentes": missing,
-        "observacao": "Horarios, categorias e perguntas obrigatorias tambem sao validados pela consulta de disponibilidade; idades individuais so sao conferidas quando informadas.",
+        "observacao": "Uma idade por crianca e nao pagante e obrigatoria dentro dos limites do catalogo. Horarios, categorias, idades e perguntas obrigatorias sao revalidados antes do pagamento.",
     }
 
 
@@ -2211,6 +2224,15 @@ def _reservation_flow_snapshot(draft: Dict[str, Any], state: Optional[SessionSta
             "ferramentasPermitidas": ["listar_experiencias", "atualizar_checklist_reserva", "registrar_lead"],
         }
 
+    pending_ages = age_requirements(draft, state.reservation_catalog if state else {})
+    if pending_ages:
+        return {
+            "etapa": "coletar_idades",
+            "proximaAcao": age_question(pending_ages[0]),
+            "idadesPendentes": pending_ages,
+            "ferramentasPermitidas": ["listar_experiencias", "atualizar_checklist_reserva", "registrar_lead"],
+        }
+
     expected_fingerprint = _availability_fingerprint(draft)
     availability = state.availability_result if state and state.availability_fingerprint == expected_fingerprint else {}
     if not availability:
@@ -2298,6 +2320,7 @@ def _site_booking_ui(state: SessionState) -> Optional[Dict[str, Any]]:
         "escolher_experiencia": "experiences",
         "coletar_data": "date",
         "coletar_participantes": "participants",
+        "coletar_idades": "participants",
         "validar_disponibilidade": "availability",
         "resolver_disponibilidade": "availability",
         "confirmar_orientacoes_reserva": "guidance",
@@ -2322,6 +2345,7 @@ def _site_booking_ui(state: SessionState) -> Optional[Dict[str, Any]]:
             "horario": draft.get("horario") or "",
             "horariosPorPacote": draft.get("horariosPorPacote") or {},
             "participantesPorTipo": draft.get("participantesPorTipo") or {},
+            "idadesPorTipo": draft.get("idadesPorTipo") or {},
         },
     }
 
@@ -2337,6 +2361,8 @@ def _tool_loop_fallback_reply(draft: Dict[str, Any], state: SessionState) -> str
         )
     flow = _reservation_flow_snapshot(draft, state)
     stage = str(flow.get("etapa") or "")
+    if stage == "coletar_idades":
+        return str(flow["proximaAcao"])
     if stage == "validar_disponibilidade":
         return "🌼 Não consegui concluir a nova consulta de disponibilidade agora. Posso tentar novamente ou encaminhar para nossa equipe continuar por aqui."
     if stage == "coletar_telefone":
@@ -2600,7 +2626,9 @@ def _execute_agent_tool(
             },
         )
     if name == "listar_experiencias":
-        return _vagafogo_request("GET", "/internal/agente/ferramentas/pacotes")
+        catalog = _vagafogo_request("GET", "/internal/agente/ferramentas/pacotes")
+        state.reservation_catalog = catalog
+        return catalog
     if name == "consultar_reserva_cliente":
         if mode == "test":
             return {"encontrada": False, "motivo": "consulta_indisponivel_em_teste"}
@@ -2859,6 +2887,14 @@ def _execute_agent_tool(
         if _summary_fingerprint(merged_arguments) != previous_summary_fingerprint:
             merged_arguments["confirmouResumo"] = False
         state.reservation_draft = merged_arguments
+        pending_ages = age_requirements(merged_arguments, state.reservation_catalog)
+        if pending_ages:
+            return {
+                "criado": False,
+                "motivo": "idades_obrigatorias_pendentes",
+                "fluxo": _reservation_flow_snapshot(merged_arguments, state),
+                "requisitosPendentes": [age_question(pending_ages[0])],
+            }
         try:
             _persist_reservation_draft(state, session_id, mode)
         except Exception as exc:
@@ -3243,7 +3279,7 @@ def build_system_prompt(
         f"- Para a Trilha individual, nao pergunte se o cliente levara pet: pets nao entram na Trilha. Registre temPet=false na reserva dessa experiencia e explique a restricao quando relevante. Para combo com Trilha, nao avance com pet sem ajustar o passeio com o cliente.\n"
         f"- A preferencia 'juntar mesa' e coletada somente depois que o pagamento estiver confirmado. Ela nunca e requisito para consultar vaga, montar resumo, criar PIX ou gerar checkout de cartao. Antes da confirmacao, nao pergunte, nao explique e nao espere essa resposta.\n"
         f"- Depois da confirmacao, explique que 'juntar mesa' significa sentar com uma outra reserva especifica, feita e paga separadamente, e nesse caso deve ser informado o nome do titular. Isso nao significa aceitar dividir uma mesa grande ou redonda com outros visitantes. Se o cliente disser que nao se importa com outras pessoas na mesa, registre que nao deseja juntar com outra reserva e nao insista.\n"
-        f"- Nas categorias infantis, colete a quantidade em cada faixa etaria do catalogo, sem exigir a idade individual de cada crianca. Pergunte uma idade especifica apenas se for necessaria para classificar uma pessoa ambigua. Para bariatrica, explique que a carteirinha sera apresentada somente na recepcao; nunca peca foto ou envio antecipado.\n"
+        f"- Colete obrigatoriamente uma idade de cada crianca, bebe e nao pagante e de cada participante em categoria com perguntarIdade=true. Pergunte uma idade por vez, use os IDs e os limites minimo e maximo do catalogo e registre em idadesPorTipo. Nao use valor padrao, nao adivinhe nem aceite idade fora da faixa. Preserve as quantidades e horariosPorPacote. So avance depois de todas as idades validas. Para bariatrica, explique que a carteirinha sera apresentada somente na recepcao; nunca peca foto ou envio antecipado.\n"
         f"- Atualmente nao existe categoria, isencao ou desconto especifico para PCD no sistema. Classifique cada participante pelas categorias normais do catalogo, sobretudo pela idade informada: por exemplo, PCD de 14 anos entra na categoria adulto se o catalogo limitar crianca a 12. Pergunte a idade quando faltar e nunca invente uma politica especial.\n"
         f"- Em qualquer cotacao, use as linhas e o valor calculados por consultar_disponibilidade. Apresente cada linha como quantidade x preco unitario = subtotal e finalize apenas com 'Total: R$ ...'. Nunca diga 'total retornado pelo sistema', 'valor calculado pelo sistema' nem exponha termos tecnicos ou internos. Nunca faca contas mentalmente, nunca some categorias por conta propria e nunca altere a classificacao retornada.\n"
         f"- Antes do pagamento, repita experiencia, data, horario, participantes, valor e dados do cliente e obtenha confirmacao explicita. Registre confirmouResumo=true somente quando o cliente confirmar claramente esse resumo; se qualquer dado mudar depois, apresente e confirme um novo resumo.\n"
@@ -3321,7 +3357,8 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "backend",
-        "build": "2026-10-17.2-site-booking-guidance",
+        "build": PROMPT_SCHEMA_VERSION,
+        "revision": os.getenv("RAILWAY_GIT_COMMIT_SHA", "")[:12] or None,
         "has_deepseek_key": bool(DEEPSEEK_API_KEY),
         "firebase_enabled": firebase_store.enabled(),
         "vagafogo_tools_configured": bool(VAGAFOGO_API_URL and INTERNAL_API_TOKEN),
@@ -3975,6 +4012,34 @@ def ask(req: AskRequest) -> AskResponse:
             state.messages.append({"role": "assistant", "content": answer})
             return AskResponse(resposta=answer, session_id=session_id)
 
+    if (not is_internal_operator
+            and state.reservation_draft.get("canalConclusao") in {"whatsapp", "site_chat"}
+            and not state.reservation_draft.get("reservaId")
+            and state.reservation_draft.get("participantesPorTipo")):
+        if not state.reservation_catalog:
+            try:
+                state.reservation_catalog = _vagafogo_request("GET", "/internal/agente/ferramentas/pacotes")
+            except Exception as exc:
+                print(f"[reservation-ages] Falha ao atualizar categorias: {str(exc)[:200]}")
+        age_update = collect_age_reply(req.pergunta, state.reservation_draft, state.reservation_catalog)
+        if age_update:
+            state.reservation_draft = _merge_draft(state.reservation_draft, age_update)
+            state.reservation_draft["confirmouResumo"] = False
+            state.availability_fingerprint = ""
+            state.availability_result = {}
+            _persist_reservation_draft(state, session_id, req.mode)
+        age_flow = _reservation_flow_snapshot(state.reservation_draft, state)
+        age_answer_only = bool(age_update or _payment_method_from_message(req.pergunta)
+                               or re.fullmatch(r"[\d\s.,+-]+(?:\s*anos?)?", req.pergunta.strip(), re.IGNORECASE))
+        if (age_flow.get("etapa") == "coletar_idades" and age_answer_only
+                and not _message_is_direct_question(req.pergunta)):
+            answer = str(age_flow["proximaAcao"])
+            state.messages.append({"role": "assistant", "content": answer})
+            return AskResponse(
+                resposta=answer, session_id=session_id,
+                booking_ui=_site_booking_ui(state) if req.mode == "site" else None,
+            )
+
     # Pagamento e uma operacao critica: a escolha explicita de PIX e tentativas
     # de reenvio nao ficam sujeitas a um ciclo de ferramentas da IA. O servidor
     # registra a escolha, revalida a disponibilidade e usa uma chave idempotente.
@@ -4194,6 +4259,11 @@ def ask(req: AskRequest) -> AskResponse:
     if state.reschedule_result:
         return _reschedule_response(state, session_id)
     answer = _normalize_customer_reply_format(answer)
+    age_flow = _reservation_flow_snapshot(state.reservation_draft, state)
+    if (not is_internal_operator and state.handoff_request is None
+            and age_flow.get("etapa") == "coletar_idades"
+            and not _message_is_direct_question(req.pergunta)):
+        answer = str(age_flow["proximaAcao"])
     if (req.mode == "site" and not is_internal_operator
             and _reservation_flow_snapshot(state.reservation_draft, state).get("etapa") == "confirmar_orientacoes_reserva"
             and not state.reservation_draft.get("orientacoesReservaRecusadas")

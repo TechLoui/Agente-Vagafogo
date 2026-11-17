@@ -1431,6 +1431,7 @@ class ReservationFlowTests(unittest.TestCase):
             "data": "2026-10-05",
             "horario": "13:00",
             "participantesPorTipo": {"adulto": 3, "crianca": 1},
+            "idadesPorTipo": {"crianca": [7]},
             "nome": "Graziela Rodrigues",
             "email": "graziela@example.com",
             "cpf": "97056066115",
