@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -8,6 +9,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
 import requests
@@ -178,6 +180,12 @@ class SessionState:
     pending_internal_action_turn: int = 0
     availability_fingerprint: str = ""
     availability_result: Dict[str, Any] = field(default_factory=dict)
+    card_checkout_delivery: Optional[str] = None
+    summary_presented_fingerprint: str = ""
+    summary_presented_quote: Optional[int] = None
+    summary_presented_text: str = ""
+    summary_confirmed_fingerprint: str = ""
+    summary_confirmed_quote: Optional[int] = None
     reservation_catalog: Dict[str, Any] = field(default_factory=dict)
     # Evita repetir automaticamente a mesma foto toda vez que a experiencia
     # voltar a ser citada durante o atendimento. Pedidos explicitos de fotos
@@ -1109,13 +1117,116 @@ def _card_checkout_reply(url: str, simulated: bool = False) -> str:
             "Nenhuma reserva, checkout ou cobrança real foi criada."
         )
     checkout_url = str(url or "").strip()
-    if not checkout_url.startswith("https://vagafogo.com.br/reservar?"):
+    parsed = urlparse(checkout_url)
+    tokens = parse_qs(parsed.query).get("agent_checkout", [])
+    if (parsed.scheme != "https" or parsed.netloc != "vagafogo.com.br" or parsed.path != "/reservar"
+            or len(tokens) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{1,512}", tokens[0])):
         return ""
     return (
         "🌼 Perfeito! Para concluir o pagamento com cartão, acesse a página oficial da Fazenda Vagafogo:\n\n"
         f"{checkout_url}\n\n"
         "Assim que o pagamento for identificado, sua reserva será confirmada automaticamente. 🌿"
     )
+
+
+def _quote_cents(availability: Dict[str, Any]) -> Optional[int]:
+    value = availability.get("valor", availability.get("valorTotal"))
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        return None
+    return round(value * 100)
+
+
+def _fresh_card_summary_reply(state: SessionState) -> str:
+    draft = state.reservation_draft
+    availability = state.availability_result
+    flow = _reservation_flow_snapshot(draft, state)
+    if flow.get("etapa") not in {"confirmar_resumo", "escolher_pagamento", "gerar_pagamento"}:
+        return _tool_loop_fallback_reply(draft, state)
+    value = _quote_cents(availability)
+    if value is None:
+        return "Não consegui confirmar o valor da reserva agora. Vou precisar consultar novamente antes de abrir o pagamento."
+    catalog_types = state.reservation_catalog.get("tiposClientes") or []
+    try:
+        display_date = datetime.strptime(str(draft.get("data") or ""), "%Y-%m-%d").strftime("%d/%m/%Y")
+    except ValueError:
+        display_date = str(draft.get("data") or "")
+    lines = [
+        "Confira sua reserva antes do pagamento:",
+        f"Experiência: {(availability.get('oferta') or {}).get('nome') or draft.get('ofertaNome') or 'Experiência selecionada'}",
+        f"Data: {display_date}",
+    ]
+    times = draft.get("horariosPorPacote") or {}
+    packages = {item.get("id"): item.get("nome") for item in state.reservation_catalog.get("pacotes", []) if isinstance(item, dict)}
+    if times:
+        lines.append("Horários: " + "; ".join(f"{packages.get(key) or 'Atividade'} às {hour}" for key, hour in times.items()))
+    elif draft.get("horario"):
+        lines.append(f"Horário: {draft['horario']}")
+    quote_lines = availability.get("cotacao")
+    quote_lines = quote_lines if isinstance(quote_lines, list) else []
+    for key, count in (draft.get("participantesPorTipo") or {}).items():
+        if not count:
+            continue
+        category = next((item for item in catalog_types if isinstance(item, dict) and item.get("id") == key), {})
+        quote_line = next((item for item in quote_lines if isinstance(item, dict) and item.get("tipoId") == key), {})
+        ages = (draft.get("idadesPorTipo") or {}).get(key) or []
+        age_text = " · Idades: " + ", ".join(str(age) for age in ages) + " anos" if ages else ""
+        lines.append(f"{category.get('nome') or quote_line.get('nome') or 'Participante'}: {count}{age_text}")
+    lines.extend([
+        f"Titular: {draft.get('nome')}",
+        f"E-mail: {draft.get('email')}",
+        f"CPF: {draft.get('cpf')}",
+        "Pet: " + ("Sim" if draft.get("temPet") else "Não"),
+        "Total: R$ " + f"{value / 100:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."),
+        "",
+        "Confirma esse resumo para " + ("abrir o pagamento com cartão?" if draft.get("formaPagamento") == "CREDIT_CARD"
+                                       else "seguir para o pagamento?"),
+    ])
+    answer = "\n".join(lines)
+    state.summary_presented_fingerprint = _summary_fingerprint(draft)
+    state.summary_presented_quote = value
+    state.summary_presented_text = answer
+    return answer
+
+
+def _summary_confirmation_is_current(state: SessionState) -> bool:
+    last_assistant = next((str(item.get("content") or "") for item in reversed(state.messages)
+                           if item.get("role") == "assistant"), "")
+    return bool(
+        state.summary_presented_text
+        and last_assistant == state.summary_presented_text
+        and state.summary_presented_fingerprint == _summary_fingerprint(state.reservation_draft)
+        and state.summary_presented_quote == _quote_cents(state.availability_result)
+        and state.availability_fingerprint == _availability_fingerprint(state.reservation_draft)
+    )
+
+
+def _confirm_current_summary(state: SessionState) -> None:
+    state.reservation_draft["confirmouResumo"] = True
+    state.summary_confirmed_fingerprint = _summary_fingerprint(state.reservation_draft)
+    state.summary_confirmed_quote = _quote_cents(state.availability_result)
+
+
+def _card_tool_response(result: Dict[str, Any], state: SessionState, mode: str) -> str:
+    reply = _card_checkout_reply(str(result.get("url") or ""), mode == "test" and result.get("simulado") is True)
+    if reply:
+        return reply
+    flow = _reservation_flow_snapshot(state.reservation_draft, state)
+    if flow.get("etapa") == "resolver_disponibilidade":
+        reasons = state.availability_result.get("motivos") or []
+        return "Não consegui confirmar essa vaga. " + (" ".join(str(item) for item in reasons) or "Precisamos escolher outra data ou horário.")
+    if flow.get("etapa") == "coletar_idades":
+        return str(flow["proximaAcao"])
+    if flow.get("etapa") in {"coletar_dados_cliente", "corrigir_dados_cliente"}:
+        return "Para continuar, preciso de: " + ", ".join(str(field) for field in flow.get("camposPendentes") or []) + "."
+    if flow.get("etapa") == "coletar_telefone":
+        return "Qual é seu WhatsApp com DDD para continuar esta reserva?"
+    if flow.get("etapa") == "resolver_requisitos":
+        return "Ainda falta confirmar: " + "; ".join(str(item) for item in flow.get("requisitosPendentes") or []) + "."
+    if result.get("reconfirmarResumo"):
+        return _fresh_card_summary_reply(state)
+    if flow.get("etapa") == "confirmar_resumo":
+        return _fresh_card_summary_reply(state)
+    return "Ainda não consegui abrir o checkout de cartão. Seus dados continuam salvos; posso tentar novamente."
 
 
 def _is_terminal_customer_acknowledgement(message: str) -> bool:
@@ -1961,6 +2072,12 @@ def _message_confirms_reservation_summary(message: str) -> bool:
     normalized = _normalized_customer_message(message)
     if not normalized or "?" in str(message or ""):
         return False
+    if (re.search(
+        r"\b(?:duvidas?|saber|explicar|conferir|antes de confirmar|mas|porem|exceto|menos|falta|faltam|so|amanha)\b"
+        r"|\b\d+\s+(?:adultos?|criancas?|bebes?|pessoas?|participantes?)\b",
+        normalized,
+    ) or re.search(r"\b\d{1,2}/\d{1,2}(?:/\d{2,4})?\b", message)):
+        return False
     if re.search(r"\b(nao|corrige|corrigir|alterar|mudar|trocar|errado|incorreto)\b", normalized):
         return False
     return bool(re.search(
@@ -1971,10 +2088,12 @@ def _message_confirms_reservation_summary(message: str) -> bool:
 
 def _message_revises_reservation_summary(message: str) -> bool:
     normalized = _normalized_customer_message(message)
+    if re.search(r"\b(?:mas|porem|exceto|menos|falta|faltam|so|amanha)\b", normalized):
+        return True
     if re.search(r"\b(?:e se|se eu|se a gente|por exemplo|como funciona)\b", normalized):
         return False
     correction = re.search(
-        r"\b(?:mudar|trocar|alterar|corrigir|corrige|corrija|altere|troque|mude)\b.{0,60}"
+        r"\b(?:mudar|muda|mude|trocar|troca|troque|alterar|altera|altere|corrigir|corrige|corrija)\b.{0,60}"
         r"\b(?:data|dia|horario|hora|oferta|pacote|combo|brunch|trilha|pessoas?|participantes?|"
         r"adultos?|criancas?|bebe|nome|email|cpf|pet|idades?)\b",
         normalized,
@@ -2766,8 +2885,9 @@ def _execute_agent_tool(
             summary_confirmation_requested
             and flow_before.get("etapa") == "confirmar_resumo"
             and _message_confirms_reservation_summary(state.current_user_message)
+            and _summary_confirmation_is_current(state)
         ):
-            state.reservation_draft["confirmouResumo"] = True
+            _confirm_current_summary(state)
         persisted = _persist_reservation_draft(state, session_id, mode)
         return {
             **_draft_checklist(state.reservation_draft),
@@ -2807,7 +2927,7 @@ def _execute_agent_tool(
         state.reservation_draft = merged_arguments
         _persist_reservation_draft(state, session_id, mode)
         payment_flow = _reservation_flow_snapshot(merged_arguments, state)
-        if payment_flow.get("etapa") != "gerar_pagamento" or merged_arguments.get("formaPagamento") != "CREDIT_CARD":
+        if payment_flow.get("etapa") not in {"gerar_pagamento", "validar_disponibilidade"} or merged_arguments.get("formaPagamento") != "CREDIT_CARD":
             return {
                 "url": None,
                 "motivo": "etapa_de_pagamento_incompleta",
@@ -2827,6 +2947,28 @@ def _execute_agent_tool(
                 "motivo": "telefone_real_indisponivel",
                 "orientacao": "Nao prossiga com a reserva ate o WhatsApp fornecer o numero real do contato.",
             }
+        previous_quote = (
+            _quote_cents(state.availability_result)
+            if state.availability_fingerprint == _availability_fingerprint(merged_arguments)
+            else None
+        )
+        availability = _vagafogo_request("POST", "/internal/agente/ferramentas/disponibilidade", merged_arguments)
+        state.availability_result = availability
+        state.availability_fingerprint = _availability_fingerprint(merged_arguments)
+        if availability.get("disponivel") is not True or availability.get("prontoParaPagamento") is not True:
+            return {"url": None, "motivo": "dados_ou_disponibilidade_pendentes", "fluxo": _reservation_flow_snapshot(merged_arguments, state)}
+        current_quote = _quote_cents(availability)
+        confirmation_proven = (
+            state.summary_confirmed_fingerprint == _summary_fingerprint(merged_arguments)
+            and state.summary_confirmed_quote == previous_quote
+        )
+        if previous_quote is None or current_quote != previous_quote or not confirmation_proven:
+            state.reservation_draft["confirmouResumo"] = False
+            _persist_reservation_draft(state, session_id, mode)
+            return {"url": None, "reconfirmarResumo": True, "motivo": "cotacao_revalidada"}
+        payment_flow = _reservation_flow_snapshot(state.reservation_draft, state)
+        if payment_flow.get("etapa") != "gerar_pagamento":
+            return {"url": None, "motivo": "etapa_de_pagamento_incompleta", "fluxo": payment_flow}
         if mode == "test":
             result = {
                 "url": "https://vagafogo.com.br/reservar",
@@ -2834,6 +2976,8 @@ def _execute_agent_tool(
                 "simulado": True,
                 "orientacao": "Teste concluido ate a etapa do cartao. Nenhum checkout ou pagamento real foi criado.",
             }
+            state.card_checkout_delivery = _card_checkout_reply("", simulated=True)
+            state.forced_reply = state.card_checkout_delivery
             _save_payment_lead(state, session_id, mode, merged_arguments, None, "CREDIT_CARD", result)
             return result
         result = _vagafogo_request("POST", "/internal/agente/ferramentas/link-cartao", {
@@ -2841,6 +2985,11 @@ def _execute_agent_tool(
             "sessionId": session_id,
             "telefone": session_phone,
         })
+        delivery = _card_checkout_reply(str(result.get("url") or ""))
+        if not delivery:
+            return {"url": None, "motivo": "checkout_oficial_invalido"}
+        state.card_checkout_delivery = delivery
+        state.forced_reply = delivery
         _save_payment_lead(state, session_id, mode, merged_arguments, None, "CREDIT_CARD", result)
         return result
     if name == "atualizar_preferencias_pos_reserva":
@@ -3843,6 +3992,7 @@ def ask(req: AskRequest) -> AskResponse:
     state.outbound_media = None
     state.handoff_request = None
     state.forced_reply = None
+    state.card_checkout_delivery = None
     state.followup_messages = []
     state.reschedule_result = None
     if req.remarcacao_contexto:
@@ -4122,12 +4272,36 @@ def ask(req: AskRequest) -> AskResponse:
     # registra a escolha, revalida a disponibilidade e usa uma chave idempotente.
     if not is_internal_operator:
         flow_before_payment = _reservation_flow_snapshot(state.reservation_draft, state)
-        selected_payment_method = _payment_method_from_message(req.pergunta)
+        summary_confirmed_now = False
+        explicit_summary_confirmation = (
+            not revises_summary and _message_confirms_reservation_summary(req.pergunta)
+        )
+        if explicit_summary_confirmation and flow_before_payment.get("etapa") == "confirmar_resumo":
+            if not _summary_confirmation_is_current(state):
+                answer = _fresh_card_summary_reply(state)
+                state.messages.append({"role": "assistant", "content": answer})
+                return AskResponse(
+                    resposta=answer, session_id=session_id,
+                    booking_ui=_site_booking_ui(state) if req.mode == "site" else None,
+                )
+            _confirm_current_summary(state)
+            summary_confirmed_now = True
+            _persist_reservation_draft(state, session_id, req.mode)
+            flow_before_payment = _reservation_flow_snapshot(state.reservation_draft, state)
+        selected_payment_method = (
+            _payment_method_from_message(req.pergunta)
+            or (state.reservation_draft.get("formaPagamento") if summary_confirmed_now else "")
+        )
         if (
             selected_payment_method
             and state.reservation_draft.get("confirmouResumo") is True
             and state.reservation_draft.get("canalConclusao") in {"whatsapp", "site_chat"}
-            and flow_before_payment.get("etapa") in {"escolher_pagamento", "validar_disponibilidade"}
+            and (
+                flow_before_payment.get("etapa") in {"escolher_pagamento", "validar_disponibilidade"}
+                or (flow_before_payment.get("etapa") == "gerar_pagamento"
+                    and not state.reservation_draft.get("reservaId")
+                    and not state.reservation_draft.get("pagamentoId"))
+            )
         ):
             state.reservation_draft["formaPagamento"] = selected_payment_method
             try:
@@ -4205,19 +4379,17 @@ def ask(req: AskRequest) -> AskResponse:
 
         should_generate_card = (
             selected_payment_method == "CREDIT_CARD"
-            and state.reservation_draft.get("confirmouResumo") is True
             and state.reservation_draft.get("canalConclusao") in {"whatsapp", "site_chat"}
-            and flow_after_payment.get("etapa") == "gerar_pagamento"
+            and (
+                flow_after_payment.get("etapa") == "gerar_pagamento"
+                or flow_after_payment.get("etapa") == "validar_disponibilidade"
+            )
         )
         if should_generate_card:
             try:
                 result = _execute_agent_tool("gerar_link_cartao", {}, state, session_id, req.mode)
-                answer = _card_checkout_reply(
-                    str(result.get("url") or ""),
-                    simulated=req.mode == "test" and result.get("simulado") is True,
-                )
-                if not answer:
-                    raise RuntimeError(str(result.get("motivo") or "link_oficial_indisponivel"))
+                answer = _card_tool_response(result, state, req.mode)
+                state.forced_reply = None
                 state.messages.append({"role": "assistant", "content": answer})
                 return AskResponse(resposta=answer, session_id=session_id)
             except Exception as exc:
@@ -4336,6 +4508,38 @@ def ask(req: AskRequest) -> AskResponse:
     if state.reschedule_result:
         return _reschedule_response(state, session_id)
     answer = _normalize_customer_reply_format(answer)
+    if (not is_internal_operator and state.handoff_request is None
+            and _reservation_flow_snapshot(state.reservation_draft, state).get("etapa") == "confirmar_resumo"
+            and not _message_is_direct_question(req.pergunta)
+            and "resumo" in _normalized_customer_message(answer)):
+        answer = _fresh_card_summary_reply(state)
+    if not is_internal_operator and state.handoff_request is None:
+        claims_card_checkout = (
+            state.reservation_draft.get("formaPagamento") == "CREDIT_CARD"
+            and state.reservation_draft.get("canalConclusao") in {"whatsapp", "site_chat"}
+            and not state.reservation_draft.get("reservaConfirmada")
+            and (
+                bool(re.search(r"https?://(?:www\.)?vagafogo\.com\.br/reservar", answer, re.IGNORECASE))
+                or bool(re.search(r"\b(?:link seguro|checkout pronto|dados ja preenchidos|aqui esta o link)\b",
+                                  _normalized_customer_message(answer)))
+            )
+        )
+        if state.card_checkout_delivery:
+            answer = state.card_checkout_delivery
+        elif claims_card_checkout:
+            flow = _reservation_flow_snapshot(state.reservation_draft, state)
+            if flow.get("etapa") in {"gerar_pagamento", "validar_disponibilidade"}:
+                try:
+                    result = _execute_agent_tool("gerar_link_cartao", {}, state, session_id, req.mode)
+                    answer = _card_tool_response(result, state, req.mode)
+                    state.forced_reply = None
+                except Exception as exc:
+                    print(f"[payment] Falha ao confirmar checkout informado pela IA: {str(exc)[:300]}")
+                    answer = "Ainda não consegui abrir o checkout de cartão. Seus dados continuam salvos; posso tentar novamente."
+            elif flow.get("etapa") == "confirmar_resumo":
+                answer = _fresh_card_summary_reply(state)
+            else:
+                answer = _card_tool_response({}, state, req.mode)
     age_flow = _reservation_flow_snapshot(state.reservation_draft, state)
     if (not is_internal_operator and state.handoff_request is None
             and age_flow.get("etapa") == "coletar_idades"
