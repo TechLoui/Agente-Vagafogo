@@ -250,9 +250,7 @@ class ContextDialogueTests(unittest.TestCase):
         with Dialogue(self, booking(confirmouResumo=True)) as chat:
             chat.turn("Pix", answer=None)
             chat.turn("Reenvia o Pix de novo", answer=None)
-            response = chat.turn("Agora prefiro pagar no cartão", [
-                ("gerar_link_cartao", {"formaPagamento": "CREDIT_CARD"}),
-            ], answer="Use https://vagafogo.com.br/reservar?agent_checkout=context-token")
+            response = chat.turn("Agora prefiro pagar no cartão", answer=None)
             self.assertIn("agent_checkout=context-token", response.resposta)
             self.assertEqual([path.rsplit("/", 1)[-1] for path, _payload in chat.payments], ["criar-pix", "link-cartao"])
             self.assertEqual(chat.payments[1][1]["idadesPorTipo"], booking()["idadesPorTipo"])
@@ -272,6 +270,56 @@ class ContextDialogueTests(unittest.TestCase):
                 chat.turn(message, [("atualizar_checklist_reserva", {"confirmouResumo": True})])
                 self.assertFalse(chat.state.reservation_draft["confirmouResumo"])
                 self.assertEqual(chat.payments, [])
+
+    def test_card_checkout_on_site_uses_assisted_data_and_requires_the_new_summary(self):
+        draft = booking(nome="", email="", cpf="")
+        with Dialogue(self, draft) as chat:
+            response = chat.turn(
+                "Sou Cliente Teste Fluxo, e-mail teste.fluxo@example.com e CPF 529.982.247-25. "
+                "Não levaremos pet. Quero pagar no cartão e concluir pelo site.",
+                [
+                    ("atualizar_checklist_reserva", {
+                        "nome": "Cliente Teste Fluxo", "email": "teste.fluxo@example.com",
+                        "cpf": "52998224725", "temPet": False, "canalConclusao": "site",
+                    }),
+                ],
+                answer="Confira o resumo da sua reserva antes de abrir o cartão. Está tudo certo?",
+            )
+            self.assertEqual(chat.state.reservation_draft["canalConclusao"], "whatsapp")
+            self.assertEqual(chat.state.reservation_draft["formaPagamento"], "CREDIT_CARD")
+            self.assertEqual(chat.payments, [])
+            self.assertNotIn("https://", response.resposta)
+            response = chat.turn("Confirmo o resumo, pode abrir o cartão", [
+                ("atualizar_checklist_reserva", {"confirmouResumo": True}),
+                ("gerar_link_cartao", {}),
+            ], answer="Abra https://vagafogo.com.br/reservar?agent_checkout=context-token")
+            self.assertIn("agent_checkout=context-token", response.resposta)
+            self.assertEqual(chat.payments[0][1]["idadesPorTipo"], draft["idadesPorTipo"])
+            self.assertEqual(chat.payments[0][1]["nome"], "Cliente Teste Fluxo")
+
+    def test_card_link_request_can_recover_an_assisted_draft_previously_switched_to_site(self):
+        draft = booking(canalConclusao="site", confirmouResumo=True)
+        with Dialogue(self, draft) as chat:
+            response = chat.turn("Quero o link de cartão com os dados que já informei", answer=None)
+            self.assertIn("agent_checkout=context-token", response.resposta)
+            self.assertEqual(chat.state.reservation_draft["canalConclusao"], "whatsapp")
+            self.assertEqual(len(chat.payments), 1)
+
+    def test_explicit_self_service_form_choice_still_wins_over_a_card_mention(self):
+        with Dialogue(self, booking()) as chat:
+            chat.turn(
+                "Prefiro preencher o formulário por conta própria e pagar no cartão",
+                answer="Você pode preencher em https://vagafogo.com.br/reservar",
+            )
+            self.assertEqual(chat.state.reservation_draft["canalConclusao"], "site")
+            self.assertEqual(chat.payments, [])
+
+    def test_private_card_handoff_stays_simulated_and_never_requests_a_real_token(self):
+        with Dialogue(self, booking(confirmouResumo=True), mode="test") as chat:
+            response = chat.turn("Quero pagar no cartão e concluir pelo site", answer=None)
+            self.assertIn("SIMULAÇÃO", response.resposta)
+            self.assertEqual(chat.payments, [])
+            self.assertEqual(chat.state.reservation_draft["formaPagamento"], "CREDIT_CARD")
 
 
 if __name__ == "__main__":

@@ -1636,6 +1636,8 @@ def _completion_channel_from_message(message: str) -> str:
     site_patterns = (
         r"^(site|pelo site|no site|site oficial)( por favor)?$",
         r"\b(prefiro|quero|vou|pode ser|melhor) (fazer |concluir )?(pelo|no) site\b",
+        r"\b(prefiro|quero|vou|escolho) preencher (o |um )?formulario\b",
+        r"\b(prefiro|quero|vou|escolho) (fazer |concluir )?por conta propria\b",
         r"\b(reserva|reservar|concluir|finalizar|seguir).{0,240}\b(pelo|no) site\b",
     )
     whatsapp_patterns = (
@@ -1802,6 +1804,23 @@ def _payment_method_from_message(message: str) -> str:
         # uma escolha explicita mesmo que a segunda frase seja uma pergunta.
         return ""
     return "PIX" if mentions_pix else "CREDIT_CARD"
+
+
+def _assisted_card_checkout_requested(message: str, draft: Dict[str, Any]) -> bool:
+    if not draft.get("ofertaId") or not draft.get("participantesPorTipo"):
+        return False
+    normalized = _normalized_customer_message(message)
+    if re.search(r"\b(?:preencher (?:o |um )?formulario|por conta propria|sozinh[oa]|sem ajuda)\b", normalized):
+        return False
+    if _payment_method_from_message(message) != "CREDIT_CARD":
+        return False
+    if _message_is_direct_question(message) and not re.search(
+        r"\b(?:quero|prefiro|escolho|vou pagar|pode (?:me )?(?:gerar|mandar|enviar|abrir))\b", normalized,
+    ):
+        return False
+    return draft.get("canalConclusao") in {"whatsapp", "site_chat"} or bool(re.search(
+        r"\b(?:link|checkout|dados (?:que ja |ja )?informei|preenchid[oa])\b", normalized,
+    ))
 
 
 def _message_requests_payment_retry(message: str) -> bool:
@@ -2730,6 +2749,10 @@ def _execute_agent_tool(
         summary_confirmation_requested = arguments.get("confirmouResumo") is True
         safe_arguments = dict(arguments)
         safe_arguments.pop("confirmouResumo", None)
+        if (safe_arguments.get("canalConclusao") == "site"
+                and _assisted_card_checkout_requested(state.current_user_message, state.reservation_draft)):
+            safe_arguments["canalConclusao"] = "site_chat" if mode == "site" else "whatsapp"
+            safe_arguments["formaPagamento"] = "CREDIT_CARD"
         if "cpf" in safe_arguments:
             safe_arguments["cpf"] = _cpf_digits(safe_arguments.get("cpf"))
         state.reservation_draft = _merge_draft(state.reservation_draft, safe_arguments)
@@ -3320,6 +3343,7 @@ def build_system_prompt(
         f"- Atualmente nao existe categoria, isencao ou desconto especifico para PCD no sistema. Classifique cada participante pelas categorias normais do catalogo, sobretudo pela idade informada: por exemplo, PCD de 14 anos entra na categoria adulto se o catalogo limitar crianca a 12. Pergunte a idade quando faltar e nunca invente uma politica especial.\n"
         f"- Em qualquer cotacao, use as linhas e o valor calculados por consultar_disponibilidade. Apresente cada linha como quantidade x preco unitario = subtotal e finalize apenas com 'Total: R$ ...'. Nunca diga 'total retornado pelo sistema', 'valor calculado pelo sistema' nem exponha termos tecnicos ou internos. Nunca faca contas mentalmente, nunca some categorias por conta propria e nunca altere a classificacao retornada.\n"
         f"- Antes do pagamento, repita experiencia, data, horario, participantes, valor e dados do cliente e obtenha confirmacao explicita. Registre confirmouResumo=true somente quando o cliente confirmar claramente esse resumo; se qualquer dado mudar depois, apresente e confirme um novo resumo.\n"
+        f"- Em uma reserva assistida em andamento, pedir cartao e concluir pelo site significa abrir o checkout seguro com os dados ja coletados, usando gerar_link_cartao depois da confirmacao do resumo. Preserve o canal assistido e formaPagamento=CREDIT_CARD. Mude para o formulario por conta propria somente se essa escolha for explicita.\n"
         f"- Nunca solicite numero, validade ou CVV do cartao; para cartao, envie somente o link seguro do site.\n"
         f"- Nunca envie URL do Asaas ou de outro provedor. PIX e somente QR Code e copia e cola; cartao usa somente vagafogo.com.br.\n"
         f"- Quando criar PIX, a resposta daquele turno deve conter somente o codigo copia e cola; o gateway envia a imagem do QR separadamente antes do texto.\n"
@@ -3898,13 +3922,20 @@ def ask(req: AskRequest) -> AskResponse:
             if req.mode == "site"
             else _completion_channel_from_message(req.pergunta) if req.mode != "site" else ""
         )
+        assisted_card_checkout = _assisted_card_checkout_requested(req.pergunta, state.reservation_draft)
+        if assisted_card_checkout:
+            completion_channel = "site_chat" if req.mode == "site" else "whatsapp"
         if (req.mode == "site" and not completion_channel
                 and state.reservation_draft.get("canalConclusao") not in {"site", "site_chat"}):
             completion_channel = _site_booking_mode_from_history(state.messages, state.reservation_draft)
         if completion_channel:
             state.reservation_draft = _merge_draft(
                 state.reservation_draft,
-                {"canalConclusao": completion_channel, **({"siteBookingStarted": True} if req.mode == "site" else {})},
+                {
+                    "canalConclusao": completion_channel,
+                    **({"siteBookingStarted": True} if req.mode == "site" else {}),
+                    **({"formaPagamento": "CREDIT_CARD"} if assisted_card_checkout else {}),
+                },
             )
             _persist_reservation_draft(state, session_id, req.mode)
 
