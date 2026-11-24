@@ -47,7 +47,7 @@ class ReservationFlowTests(unittest.TestCase):
             ("site", "novaData", "01/11/2026", {"novaData": "2026-11-01"}),
             ("whatsapp", "novoHorario", "11", {"novoHorario": "11:00"}),
             ("site", "reserva", "Minha reserva atual é de 31/10/2026", {"dataAtual": "2026-10-31"}),
-            ("site", "reserva", "ABC12345", {"codigo": "ABC12345"}),
+            ("site", "codigo", "7a332f80-17dd-456a-b1f4-1d22ff332789", {"codigo": "7a332f80-17dd-456a-b1f4-1d22ff332789"}),
         ]
         for index, (mode, field, message, expected) in enumerate(cases):
             phone = str(5562999999760 + index)
@@ -717,7 +717,7 @@ class ReservationFlowTests(unittest.TestCase):
         self.assertIn("Não encontrei", reply)
         self.assertNotIn("confirmada", reply)
 
-    def test_site_reservation_lookup_asks_only_cpf_then_summarizes_in_chat(self):
+    def test_site_reservation_lookup_requires_code_and_cpf_then_summarizes_in_chat(self):
         session_id = "site_consulta_cpf_teste_123"
         reservation = {
             "encontrada": True,
@@ -735,18 +735,23 @@ class ReservationFlowTests(unittest.TestCase):
             second = main.ask(main.AskRequest(
                 pergunta="CPF: 529.982.247-25", mode="site", session_id=session_id,
             ))
+            lookup.assert_not_called()
+            third = main.ask(main.AskRequest(
+                pergunta="Código: 7a332f80-17dd-456a-b1f4-1d22ff332789", mode="site", session_id=session_id,
+            ))
         self.assertIn("CPF do titular", first.resposta)
-        self.assertNotIn("código", first.resposta.lower())
-        self.assertIn("20/10/2026", second.resposta)
-        self.assertIn("confirmada", second.resposta)
-        self.assertNotIn("529", second.resposta)
-        self.assertNotIn("Código", second.resposta)
+        self.assertIn("código", first.resposta.lower())
+        self.assertIn("código", second.resposta.lower())
+        self.assertIn("20/10/2026", third.resposta)
+        self.assertIn("confirmada", third.resposta)
+        self.assertNotIn("529", third.resposta)
+        self.assertNotIn("7a332f80", third.resposta)
         lookup.assert_called_once()
-        self.assertEqual(lookup.call_args.args[1], {"cpf": "52998224725"})
+        self.assertEqual(lookup.call_args.args[1], {"cpf": "52998224725", "codigo": "7a332f80-17dd-456a-b1f4-1d22ff332789"})
         ai.assert_not_called()
         main.sessions.pop(session_id, None)
 
-    def test_site_lookup_works_with_cpf_as_first_message(self):
+    def test_site_lookup_cpf_as_first_message_only_asks_for_code(self):
         session_id = "site_consulta_direta_teste_123"
         with patch.object(main, "_hydrate_reservation_draft"), \
                 patch.object(main, "_execute_agent_tool", return_value={"encontrada": False}) as lookup, \
@@ -754,10 +759,65 @@ class ReservationFlowTests(unittest.TestCase):
             response = main.ask(main.AskRequest(
                 pergunta="52998224725", mode="site", session_id=session_id,
             ))
-        self.assertIn("Não encontrei", response.resposta)
-        lookup.assert_called_once()
+        self.assertIn("código", response.resposta)
+        lookup.assert_not_called()
         ai.assert_not_called()
         main.sessions.pop(session_id, None)
+
+    def test_site_lookup_accepts_code_before_cpf_or_both_in_one_message(self):
+        code = "7a332f80-17dd-456a-b1f4-1d22ff332789"
+        for index, messages in enumerate([[f"Quero consultar minha reserva, código {code}", "CPF 52998224725"],
+                                          [f"Quero consultar minha reserva: {code}, CPF 529.982.247-25"]]):
+            sid = f"site_lookup_code_first_{index}"
+            with self.subTest(messages=messages), patch.object(main, "_hydrate_reservation_draft"), \
+                    patch.object(main, "_execute_agent_tool", return_value={"encontrada": False}) as lookup, \
+                    patch.object(main, "deepseek_chat") as ai:
+                for message in messages:
+                    response = main.ask(main.AskRequest(pergunta=message, mode="site", session_id=sid))
+            lookup.assert_called_once()
+            self.assertEqual(lookup.call_args.args[1], {"cpf": "52998224725", "codigo": code})
+            self.assertIn("Não encontrei", response.resposta)
+            self.assertNotIn("529982", response.resposta)
+            ai.assert_not_called()
+            self.assertEqual(main.sessions[sid].reservation_lookup_credentials, {})
+            main.sessions.pop(sid, None)
+
+    def test_site_lookup_tool_blocks_cpf_only_code_only_and_invalid_cpf_without_backend(self):
+        code = "7a332f80-17dd-456a-b1f4-1d22ff332789"
+        for args in [{"cpf": "52998224725"}, {"codigo": code}, {"codigo": "SHORT123", "cpf": "52998224725"},
+                     {"codigo": code, "cpf": "11111111111"}]:
+            state = main.SessionState(trusted_reservation_ids=["old-id"])
+            with self.subTest(args=args), patch.object(main, "_vagafogo_request") as request:
+                result = main._execute_agent_tool("consultar_reserva_cliente", args, state, "site_lookup_guard", "site")
+            self.assertFalse(result["encontrada"])
+            request.assert_not_called()
+            self.assertEqual(state.trusted_reservation_ids, [])
+            self.assertIn("consultar sua reserva", state.forced_reply)
+
+    def test_site_lookup_invalid_cpf_retains_code_and_requests_only_corrected_cpf(self):
+        sid = "site_lookup_correct_cpf"
+        code = "7a332f80-17dd-456a-b1f4-1d22ff332789"
+        with patch.object(main, "_hydrate_reservation_draft"), \
+                patch.object(main, "_execute_agent_tool", return_value={"encontrada": False}) as lookup, \
+                patch.object(main, "deepseek_chat") as ai:
+            invalid = main.ask(main.AskRequest(pergunta=f"Quero consultar minha reserva {code}, CPF 11111111111", mode="site", session_id=sid))
+            lookup.assert_not_called()
+            self.assertIn("11 números corretos", invalid.resposta)
+            main.ask(main.AskRequest(pergunta="CPF 52998224725", mode="site", session_id=sid))
+        lookup.assert_called_once()
+        self.assertEqual(lookup.call_args.args[1], {"codigo": code, "cpf": "52998224725"})
+        ai.assert_not_called()
+        main.sessions.pop(sid, None)
+
+    def test_whatsapp_reservation_lookup_keeps_code_and_verified_phone_without_cpf(self):
+        state = main.SessionState(verified_phone="5562999999751")
+        with patch.object(main, "_vagafogo_request", return_value={"encontrada": False}) as request:
+            main._execute_agent_tool("consultar_reserva_cliente", {"codigo": "ABC12345", "cpf": "52998224725"}, state,
+                                     "whatsapp_5562999999751", "whatsapp")
+        payload = request.call_args.args[2]
+        self.assertEqual(payload["codigo"], "ABC12345")
+        self.assertEqual(payload["telefone"], "5562999999751")
+        self.assertEqual(payload["cpf"], "")
 
     def test_existing_reservation_lookup_does_not_start_a_new_lead(self):
         message = "Quero consultar uma reserva que já fiz"
