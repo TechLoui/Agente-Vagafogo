@@ -101,6 +101,27 @@ npm start
 O frontend desta pasta e legado. O painel ativo fica em `/agente` no repositorio
 `TechLoui/Vagafogo` e usa o mesmo login Firebase do `/CRM`.
 
+### Conexao, QR e diagnostico
+
+O polling do QR acompanha uma unica tentativa de conexao e respeita o backoff;
+nao substitui o socket a cada consulta. O endpoint retorna `202` enquanto aguarda,
+`200` com `qrCode` quando disponivel ou `200` com `ready: true` se ja conectou.
+QRs de sockets encerrados ou substituidos sao descartados.
+
+A versao do protocolo e consultada com timeout e cache. O pareamento novo usa
+a versao publicada pelo WhatsApp Web; uma recusa `405` permite uma atualizacao
+controlada e impede reutilizar a mesma versao recusada. O erro `405` nao apaga a
+sessao salva. O reset continua sendo uma acao explicita do administrador.
+
+O `GET /` informa build, estado, versao selecionada e detalhes permitidos da
+ultima desconexao. O status autenticado inclui as tentativas e a proxima
+reconexao. Esses diagnosticos nao incluem QR, credenciais ou conteudo de mensagens.
+Para verificar o ciclo sem acessar WhatsApp, Firestore ou credenciais reais:
+
+```bash
+node --test bot/test/*.test.js
+```
+
 ## Persistencia com Firebase (Firestore)
 
 Com o Firebase original do agente configurado, **o prompt e a sessao do WhatsApp ficam salvos no Firestore**.

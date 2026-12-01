@@ -11,10 +11,13 @@ const {
   default: makeWASocket,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
+  Browsers,
   useMultiFileAuthState,
   makeCacheableSignalKeyStore,
   proto,
 } = require("@whiskeysockets/baileys");
+const { createWhatsAppVersionResolver } = require("./whatsappConnectionConfig");
 const admin = require("firebase-admin");
 const { firebaseEnabled, useFirestoreAuthState, initFirebase } = require("./firebaseAuthState");
 const { createDecryptRetryCache, shouldResetSignalSession } = require("./decryptRetryCache");
@@ -78,7 +81,7 @@ function envNumber(name, defaultValue) {
 
 // Marcador de build: sem isso nao da para saber, olhando so o /status, qual
 // versao do codigo esta realmente rodando no Railway. Suba junto com a mudanca.
-const BUILD = "2026-11-17.1-required-child-ages";
+const BUILD = "2026-11-30.1-wa405-qr";
 const STARTED_AT = new Date().toISOString();
 
 const PORT = envNumber("PORT", 8080);
@@ -113,6 +116,11 @@ const AUTH_COLLECTION = stripQuotes(process.env.AUTH_COLLECTION || "atom_whatsap
 // do Railway) em vez do Firestore. Para de escrever no Firestore a cada mensagem
 // e deixa o bot conectar mesmo se o Firestore estiver indisponivel.
 const AUTH_ON_DISK = envFlag("AUTH_ON_DISK", false);
+const waVersionResolver = createWhatsAppVersionResolver({
+  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
+  logger: console,
+});
 // Config ajustavel pelo painel (tempo de resposta / digitacao), no Firestore.
 const CONFIG_COLLECTION = stripQuotes(process.env.CONFIG_COLLECTION || "atom_chatbot") || "atom_chatbot";
 const CONFIG_DOC = stripQuotes(process.env.CONFIG_DOC || "config") || "config";
@@ -262,24 +270,31 @@ let socketGeneration = 0;
 // So conecta/gera QR quando ja existe sessao salva OU quando o painel pede o QR.
 // Evita ficar gerando QR (e gastando memoria/log) sem ninguem ter clicado em conectar.
 let qrRequested = false;
+let hasSavedSession = null;
+let lastDisconnectDetails = null;
+let authCleanupCount = 0;
 
 // Reconexao com backoff exponencial (evita marteladas que o WhatsApp pode throttlar).
 let reconnectAttempts = 0;
 let reconnectTimer = null;
+let reconnectAt = 0;
 
 function scheduleReconnect() {
   if (reconnectTimer) return;
   const delay = Math.min(60000, 2000 * Math.pow(2, Math.min(reconnectAttempts, 5)));
   reconnectAttempts += 1;
+  reconnectAt = Date.now() + delay;
   if (LOG_LIFECYCLE) console.log(`[WA] Reconectando em ${Math.round(delay / 1000)}s (tentativa ${reconnectAttempts}).`);
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
+    reconnectAt = 0;
     void startWhatsApp();
   }, delay);
 }
 
 function resetReconnect() {
   reconnectAttempts = 0;
+  reconnectAt = 0;
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
@@ -453,6 +468,7 @@ function waitForMessageStatus(id, minimum = 2, timeoutMs = 8_000) {
 }
 
 let qrCodeBase64 = "";
+let qrEncodingGeneration = 0;
 let connected = false;
 let ready = false;
 let lastMessageAt = null;
@@ -2214,13 +2230,19 @@ async function handleIncomingMessage(msg) {
   queueForReply(remoteJid, { id: storedMessage.id, ts: storedMessage.ts, text });
 }
 
-async function onConnectionUpdate(update) {
+async function onConnectionUpdate(update, isCurrent = () => true) {
+  if (!isCurrent()) return;
   const { connection, lastDisconnect, qr } = update;
 
   if (qr) {
+    const encodingGeneration = ++qrEncodingGeneration;
+    const isCurrentQr = () => isCurrent() && encodingGeneration === qrEncodingGeneration;
     try {
-      qrCodeBase64 = await qrcode.toDataURL(qr);
+      const encodedQr = await qrcode.toDataURL(qr);
+      if (!isCurrentQr()) return;
+      qrCodeBase64 = encodedQr;
     } catch (e) {
+      if (!isCurrentQr()) return;
       qrCodeBase64 = "";
       lastError = e?.message || String(e);
     }
@@ -2240,6 +2262,7 @@ async function onConnectionUpdate(update) {
   }
 
   if (connection === "open") {
+    qrEncodingGeneration += 1;
     connected = true;
     ready = true;
     qrRequested = false;
@@ -2248,6 +2271,7 @@ async function onConnectionUpdate(update) {
     connectedWid = sock?.user?.id || null;
     connectedNumber = normalizeConnectedNumber(connectedWid);
     lastError = null;
+    lastDisconnectDetails = null;
     if (LOG_LIFECYCLE && connectedNumber) console.log("[WA] Connected number:", connectedNumber);
     const reconciliationTimer = setTimeout(() => void reconcileResolvedConversationsFromHistory(), 1500);
     reconciliationTimer.unref?.();
@@ -2255,25 +2279,47 @@ async function onConnectionUpdate(update) {
   }
 
   if (connection === "close") {
+    qrEncodingGeneration += 1;
     connected = false;
     ready = false;
+    qrCodeBase64 = "";
     const statusCode = lastDisconnect?.error?.output?.statusCode;
     const reason = statusCode || "unknown";
+    const safeField = (value) => typeof value === "string"
+      && /^(?:[a-z][a-z0-9_.:-]{0,79}|\d{3})$/i.test(value) ? value : null;
+    lastDisconnectDetails = {
+      statusCode: Number.isInteger(Number(statusCode)) ? Number(statusCode) : null,
+      reason: safeField(lastDisconnect?.error?.data?.reason),
+      location: safeField(lastDisconnect?.error?.data?.location),
+      at: new Date().toISOString(),
+    };
+    lastError = Number(statusCode) === 405
+      ? "O WhatsApp recusou a conexão (405). Atualizando a versão do cliente para reconectar."
+      : `Conexão com o WhatsApp encerrada (${reason}). Aguardando reconexão.`;
     if (LOG_LIFECYCLE) console.log("[WA] Disconnected. Reason:", reason);
+    if (LOG_LIFECYCLE) console.log("[WA] Disconnect details:", JSON.stringify(lastDisconnectDetails));
+    if (Number(statusCode) === 405) waVersionResolver.rejectCurrentVersion();
 
     // If logged out, we must keep credentials removed and wait for a new QR.
-    if (statusCode === DisconnectReason.loggedOut) {
+    if (Number(statusCode) === DisconnectReason.loggedOut) {
+      const requestedPairing = qrRequested;
       lastError = "logged_out";
       qrCodeBase64 = "";
-      qrRequested = false;
+      qrRequested = requestedPairing;
+      hasSavedSession = false;
       connectedNumber = null;
       connectedWid = null;
       resetReconnect();
+      authCleanupCount += 1;
       try {
         if (clearAuthFn) await clearAuthFn();
-      } catch {}
+      } catch {
+        lastError = "Não foi possível limpar a sessão encerrada pelo WhatsApp. Tente conectar novamente.";
+      } finally {
+        authCleanupCount -= 1;
+      }
       // Sem sessao agora -> startWhatsApp vai para 'idle' ate alguem pedir novo QR.
-      setTimeout(() => void startWhatsApp(), 1000);
+      setTimeout(ensureWhatsAppConnection, 1000);
       return;
     }
 
@@ -2314,6 +2360,7 @@ async function startWhatsApp() {
       let saveCreds;
       if (!AUTH_ON_DISK && firebaseEnabled()) {
         const fbAuth = await useFirestoreAuthState(AUTH_COLLECTION);
+        if (!isCurrent()) { fbAuth.revoke?.(); return; }
         state = fbAuth.state;
         saveCreds = fbAuth.saveCreds;
         clearAuthFn = fbAuth.clearAll;
@@ -2323,6 +2370,7 @@ async function startWhatsApp() {
         if (LOG_LIFECYCLE) console.log("[WA] Auth state: Firestore collection", AUTH_COLLECTION);
       } else {
         const fileAuth = await useMultiFileAuthState(authPath);
+        if (!isCurrent()) return;
         state = fileAuth.state;
         saveCreds = fileAuth.saveCreds;
         clearAuthFn = async () => {
@@ -2362,6 +2410,7 @@ async function startWhatsApp() {
         (state?.creds?.me && state.creds.me.id) ||
         state?.creds?.account
       );
+      hasSavedSession = hasSession;
       // Sem sessao salva e ninguem pediu o QR -> fica ocioso (QR so sob demanda).
       if (!hasSession && !qrRequested) {
         sock = null;
@@ -2378,7 +2427,9 @@ async function startWhatsApp() {
         return;
       }
 
-      const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
+      const { version, source: versionSource } = await waVersionResolver.resolve({ newPairing: !hasSession });
+      if (!isCurrent()) return;
+      if (LOG_LIFECYCLE) console.log(`[WA] Protocol version: ${version.join(".")} (${versionSource}).`);
 
       const logger = pino({
         level: process.env.BAILEYS_LOG_LEVEL || "silent",
@@ -2398,7 +2449,7 @@ async function startWhatsApp() {
         maxMsgRetryCount: Math.max(1, Math.min(5, envNumber("MAX_MSG_RETRY_COUNT", 3))),
         logger,
         printQRInTerminal: false,
-        browser: ["Atom Chatbot", "Chrome", "1.0.0"],
+        browser: Browsers.ubuntu("Chrome"),
         syncFullHistory: false,
         markOnlineOnConnect: true,
         generateHighQualityLinkPreview: true,
@@ -2408,7 +2459,7 @@ async function startWhatsApp() {
         if (isCurrent()) void saveCreds();
       });
       sock.ev.on("connection.update", (u) => {
-        if (isCurrent()) void onConnectionUpdate(u);
+        if (isCurrent()) void onConnectionUpdate(u, isCurrent);
       });
       sock.ev.on("call", (calls) => {
         if (isCurrent()) void handleCall(calls);
@@ -2470,7 +2521,22 @@ async function startWhatsApp() {
   return startInFlight;
 }
 
+// Polling observes one connection attempt. It must never replace a socket that
+// is still negotiating, nor bypass the reconnect backoff after a rejection.
+function ensureWhatsAppConnection() {
+  if (ready || qrCodeBase64 || reconnectTimer || authCleanupCount > 0) return;
+  if (startInFlight) {
+    void startInFlight.finally(() => {
+      if (qrRequested && !startInFlight) ensureWhatsAppConnection();
+    });
+    return;
+  }
+  if (sock && ["starting", "connecting", "QR"].includes(lastState)) return;
+  void startWhatsApp();
+}
+
 function resetMemoryState() {
+  qrEncodingGeneration += 1;
   qrCodeBase64 = "";
   qrRequested = false;
   connected = false;
@@ -2508,6 +2574,8 @@ app.get("/", (req, res) => {
     ready,
     lastState,
     lastStateAt,
+    lastDisconnect: lastDisconnectDetails,
+    waProtocol: waVersionResolver.getDiagnostics(),
   });
 });
 
@@ -2524,6 +2592,11 @@ app.get("/api/whatsapp/status", requireUserOrService, (req, res) => {
     lastMessageAt,
     lastMessageFrom,
     lastError,
+    lastDisconnect: lastDisconnectDetails,
+    waProtocol: waVersionResolver.getDiagnostics(),
+    hasSavedSession,
+    reconnectAttempts,
+    nextReconnectAt: reconnectAt ? new Date(reconnectAt).toISOString() : null,
     connectedNumber,
     connectedWid,
     lastEventAt,
@@ -2789,7 +2862,7 @@ app.delete("/api/contacts/:jid/session", requireUserOrService, async (req, res) 
 
 app.get("/api/whatsapp/qrcode", requireUserOrService, async (req, res) => {
   if (ready) {
-    res.status(400).json({ message: "Ja conectado." });
+    res.json({ connected: true, ready: true, message: "WhatsApp já conectado." });
     return;
   }
   if (qrCodeBase64) {
@@ -2799,8 +2872,13 @@ app.get("/api/whatsapp/qrcode", requireUserOrService, async (req, res) => {
 
   // Pedido explicito de QR: libera a conexao e inicia (gera o QR sob demanda).
   qrRequested = true;
-  void startWhatsApp();
-  res.status(202).json({ message: "Gerando QR code, aguarde..." });
+  ensureWhatsAppConnection();
+  res.status(202).json({
+    state: hasSavedSession ? "reconnecting" : "pairing",
+    message: hasSavedSession ? "Reconectando a sessão existente do WhatsApp…" : "Preparando o QR Code do WhatsApp…",
+    lastError,
+    retryAfterMs: reconnectAt ? Math.max(0, reconnectAt - Date.now()) : 2000,
+  });
 });
 
 // Renegocia as sessoes Signal SEM deslogar: apaga so os registros "session-*"
@@ -2842,26 +2920,41 @@ app.post("/api/whatsapp/logout", requireUserOrService, async (req, res) => {
   } catch (e) {
     res.status(500).json({ ok: false, error: e?.message || String(e) });
   } finally {
-    setTimeout(() => void startWhatsApp(), 500);
+    setTimeout(ensureWhatsAppConnection, 500);
   }
 });
 
 app.post("/api/whatsapp/reset", requireUserOrService, async (req, res) => {
+  authCleanupCount += 1;
   try {
+    socketGeneration += 1;
+    resetReconnect();
+    if (revokeAuthFn) revokeAuthFn();
     if (sock) {
       try {
         sock.end(new Error("Reset"));
       } catch {}
     }
     resetMemoryState();
-    try {
-      if (clearAuthFn) await clearAuthFn();
-    } catch {}
+    if (clearAuthFn) {
+      await clearAuthFn();
+    } else if (!AUTH_ON_DISK && firebaseEnabled()) {
+      // Reset can arrive while the first auth read is still pending. Acquire
+      // the cleanup explicitly instead of reporting success without deleting.
+      const resetAuth = await useFirestoreAuthState(AUTH_COLLECTION);
+      resetAuth.revoke?.();
+      await resetAuth.clearAll();
+    } else {
+      throw new Error("A sessão ainda está iniciando. Aguarde e tente novamente.");
+    }
+    hasSavedSession = false;
+    qrRequested = true;
     res.json({ ok: true, message: "Sessao resetada. Novo QR sera gerado." });
   } catch (e) {
     res.status(500).json({ ok: false, error: e?.message || String(e) });
   } finally {
-    setTimeout(() => void startWhatsApp(), 500);
+    authCleanupCount -= 1;
+    setTimeout(ensureWhatsAppConnection, 500);
   }
 });
 
