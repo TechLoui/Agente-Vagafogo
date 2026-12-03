@@ -377,6 +377,14 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "corrigir_reserva_pix",
+            "description": "Corrige somente quantidades de participantes e respectivas idades na MESMA reserva e cobranca PIX ainda nao paga, depois de revalidar vagas e obter nova confirmacao explicita do resumo. Oferta, data, horario e titular devem permanecer iguais. Nunca use para pagamento confirmado, estorno ou nova reserva. Os identificadores originais e o telefone sao preenchidos pelo servidor.",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "obter_link_pix",
             "description": "Gera uma pagina temporaria oficial da Fazenda Vagafogo para visualizar o mesmo PIX ja criado. Use somente quando o cliente pedir link, pagina separada, site ou forma de abrir o PIX no navegador.",
             "parameters": {
@@ -1578,13 +1586,23 @@ def _reschedule_arguments(message: str, context: Dict[str, Any], mode: str) -> D
 
 def _editing_unpaid_reservation(message: str, state: SessionState) -> bool:
     draft = state.reservation_draft
-    if (not draft.get("ofertaId") or draft.get("reservaId") or draft.get("pagamentoId")
+    if (not draft.get("ofertaId")
             or draft.get("reservaConfirmada") is True or state.reschedule_context):
         return False
+    if (draft.get("reservaId") or draft.get("pagamentoId")) and not _existing_unpaid_pix(draft):
+        return False
+    if _existing_unpaid_pix(draft) and _pix_nonparticipant_change_requested(message):
+        return False
+    normalized = _normalized_customer_message(message)
+    if _existing_unpaid_pix(draft):
+        return not bool(re.search(
+            r"\b(?:ja paguei|(?:pagamento|pix) (?:ja )?(?:pago|confirmado)|reserva (?:ja )?(?:paga|confirmada))\b", normalized,
+        ))
     existing_paid_visit = re.search(
-        r"\b(?:ja reservei|reserva (?:ja )?(?:paga|confirmada|feita)|"
+        r"\b(?:ja paguei|(?:pagamento|pix) (?:ja )?(?:pago|confirmado)|reserva (?:ja )?(?:paga|confirmada)|"
+        r"ja reservei|reserva (?:ja )?feita|"
         r"(?:outra|antiga) reserva|codigo da reserva)\b",
-        _normalized_customer_message(message),
+        normalized,
     )
     return not existing_paid_visit
 
@@ -1594,6 +1612,10 @@ def _reschedule_turn_requested(message: str, state: SessionState) -> bool:
             or _message_reports_lost_item(message) or _message_reports_late_arrival(message)):
         return False
     if _editing_unpaid_reservation(message, state):
+        return False
+    if _existing_unpaid_pix(state.reservation_draft):
+        # The paid-reservation reschedule route does not own pending charges.
+        # Pending PIX changes beyond participants/ages need the team.
         return False
     if _message_requests_reschedule(message) or _message_requests_reschedule_status(message, state.reschedule_context):
         return True
@@ -2002,6 +2024,8 @@ def _restore_existing_pix_delivery(
     session_id: str,
     mode: str,
 ) -> bool:
+    if state.reservation_draft.get("pixCorrecaoPendente") is True:
+        return False
     pix_copy_paste = str(state.reservation_draft.get("pixCopiaCola") or "").strip()
     if pix_copy_paste:
         # O gateway reconstrui o QR localmente a partir do payload. Evita
@@ -2133,7 +2157,55 @@ def _message_revises_reservation_summary(message: str) -> bool:
         r"\b(?:na verdade|agora)\b.{0,30}\b\d+\s+(?:pessoas?|participantes?|adultos?|criancas?|bebes?)\b",
         normalized,
     )
-    return bool(correction or wrong_summary or changed_count)
+    added_guest = re.search(
+        r"\b(?:adicionar|adiciona|acrescentar|acrescenta|incluir|inclui|mais)\b.{0,35}"
+        r"\b(?:pessoas?|participantes?|adultos?|criancas?|bebes?)\b", normalized,
+    )
+    return bool(correction or wrong_summary or changed_count or added_guest)
+
+
+def _existing_unpaid_pix(draft: Dict[str, Any]) -> bool:
+    return bool(draft.get("formaPagamento") == "PIX" and draft.get("reservaId")
+                and draft.get("pagamentoId") and draft.get("reservaConfirmada") is not True)
+
+
+def _pix_nonparticipant_change_requested(message: str) -> bool:
+    normalized = _normalized_customer_message(message)
+    fields = r"(?:data|dia|horario|hora|nome|titular|email|e mail|cpf|pet|experiencia|oferta|pacote|combo|brunch|trilha|cartao|forma de pagamento)"
+    action = r"(?:mudar|muda|mude|trocar|troca|troque|alterar|altera|altere|corrigir|corrige|corrija)"
+    # "Corrigir os participantes do brunch" changes guests, not the offer.
+    modifiers = r"(?:(?:o|a|os|as|minha|meu|nossa|nosso|de|do|da|para|pra|pro|esse|essa|outro|outra|um|uma)\s+){0,5}"
+    return bool(re.search(rf"\b{action}\s+{modifiers}{fields}\b|\b{fields}\b.{{0,30}}\b(?:{action}|errad[oa]|incorret[oa])\b", normalized))
+
+
+def _unpaid_pix_edit_requested(message: str, state: SessionState) -> bool:
+    if not _existing_unpaid_pix(state.reservation_draft) or not _editing_unpaid_reservation(message, state):
+        return False
+    normalized = _normalized_customer_message(message)
+    if (_explicit_human_support_request(message)
+            or re.search(r"\b(?:cancel\w*|estorn\w*|reembols\w*)\b", normalized)):
+        return False
+    return bool(state.reservation_draft.get("pixCorrecaoPendente") is True
+                or _message_revises_reservation_summary(message))
+
+
+def _booking_tool_arguments(arguments: Dict[str, Any]) -> Dict[str, Any]:
+    # These fields belong to the backend/session, never to model-generated JSON.
+    protected = {"reservaId", "pagamentoId", "reservaConfirmada", "pixCopiaCola", "pixLinkVagafogo",
+                 "pixCorrecaoPendente", "pixFingerprint", "telefone", "sessionId", "idempotencyKey"}
+    return {key: value for key, value in arguments.items() if key not in protected}
+
+
+def _unsupported_pending_pix_update(draft: Dict[str, Any], arguments: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if not _existing_unpaid_pix(draft):
+        return None
+    immutable = ("tipoOferta", "ofertaId", "data", "horario", "horariosPorPacote", "nome", "email", "cpf",
+                 "temPet", "perguntasPersonalizadas", "formaPagamento", "canalConclusao")
+    candidate = _merge_draft(draft, arguments)
+    if not any(candidate.get(key) != draft.get(key) for key in immutable):
+        return None
+    return {"criado": False, "atualizado": False, "motivo": "alteracao_pix_exige_equipe",
+            "orientacao": "O PIX pendente permite corrigir somente quantidades de participantes e suas idades por aqui. Nao altere oferta, data, horario ou titular. Para essas outras alteracoes, encaminhe para a equipe sem criar nova cobranca."}
 
 
 def _merge_draft(current: Dict[str, Any], update: Dict[str, Any]) -> Dict[str, Any]:
@@ -2167,6 +2239,10 @@ def _merge_draft(current: Dict[str, Any], update: Dict[str, Any]) -> Dict[str, A
             if (type(count) is int and type(previous_count) is int
                     and 0 <= count < previous_count and isinstance(values, list)):
                 merged["idadesPorTipo"] = {**merged["idadesPorTipo"], key: values[:count]}
+    if (_existing_unpaid_pix(current) and merged.get("reservaConfirmada") is not True
+            and _summary_fingerprint(current) != _summary_fingerprint(merged)):
+        merged["pixCorrecaoPendente"] = True
+        merged["confirmouResumo"] = False
     return merged
 
 
@@ -2396,11 +2472,11 @@ def _reservation_flow_snapshot(draft: Dict[str, Any], state: Optional[SessionSta
             "proximaAcao": "Pedir somente o WhatsApp com DDD para manter esta reserva e o atendimento organizados.",
             "ferramentasPermitidas": [],
         }
-    if draft.get("formaPagamento") == "PIX" and draft.get("reservaId") and draft.get("pagamentoId"):
+    if _existing_unpaid_pix(draft) and draft.get("pixCorrecaoPendente") is not True:
         return {
             "etapa": "pagamento_pix_pendente",
-            "proximaAcao": "Aguardar a confirmacao automatica. Se o cliente pedir uma pagina separada ou um link, usar obter_link_pix e responder com acolhimento.",
-            "ferramentasPermitidas": ["obter_link_pix", "registrar_lead"],
+            "proximaAcao": "Aguardar a confirmacao automatica. Se o cliente corrigir quantidades de participantes ou suas idades antes de pagar, atualizar o checklist, revalidar e confirmar novo resumo para corrigir a MESMA cobranca PIX. Outras alteracoes dependem da equipe. Para pedir apenas uma pagina separada, usar obter_link_pix.",
+            "ferramentasPermitidas": ["obter_link_pix", "atualizar_checklist_reserva", "listar_experiencias", "registrar_lead"],
         }
     if not draft.get("tipoOferta") or not draft.get("ofertaId"):
         return {
@@ -2505,7 +2581,9 @@ def _reservation_flow_snapshot(draft: Dict[str, Any], state: Optional[SessionSta
     return {
         "etapa": "gerar_pagamento",
         "proximaAcao": "Gerar somente a forma de pagamento escolhida, sem repetir a cotacao.",
-        "ferramentasPermitidas": ["criar_pix" if draft.get("formaPagamento") == "PIX" else "gerar_link_cartao", "registrar_lead"],
+        "ferramentasPermitidas": [
+            ("corrigir_reserva_pix" if _existing_unpaid_pix(draft) else "criar_pix")
+            if draft.get("formaPagamento") == "PIX" else "gerar_link_cartao", "registrar_lead"],
     }
 
 
@@ -2753,6 +2831,14 @@ def _execute_agent_tool(
         state.forced_reply = result["resposta"]
         return result
     if name == "encaminhar_atendimento_humano":
+        if (_unpaid_pix_edit_requested(state.current_user_message, state)
+                and (arguments.get("motivo") or "excecao_operacional") in {"alteracao_reserva", "problema_pagamento", "excecao_operacional"}):
+            state.handoff_request = None
+            return {
+                "encaminhado": False,
+                "motivo": "correcao_pix_antes_do_pagamento",
+                "orientacao": "Corrija o checklist, revalide disponibilidade e apresente novo resumo. Apos confirmacao explicita, use corrigir_reserva_pix para atualizar a MESMA cobranca. Nao pause o atendimento por essa correcao.",
+            }
         if state.reschedule_result:
             return {"encaminhado": False, "motivo": "remarcacao_em_tratamento", "orientacao": state.reschedule_result["resposta"]}
         if _reschedule_turn_requested(state.current_user_message, state):
@@ -2895,11 +2981,14 @@ def _execute_agent_tool(
             "orientacao": "Ainda nao ha fotos cadastradas nesta categoria. Informe isso brevemente e ofereca outra categoria ou o site oficial.",
         }
     if name == "atualizar_checklist_reserva":
+        unsupported = _unsupported_pending_pix_update(state.reservation_draft, _booking_tool_arguments(arguments))
+        if unsupported:
+            return unsupported
         flow_before = _reservation_flow_snapshot(state.reservation_draft, state)
         previous_fingerprint = _availability_fingerprint(state.reservation_draft)
         previous_summary_fingerprint = _summary_fingerprint(state.reservation_draft)
         summary_confirmation_requested = arguments.get("confirmouResumo") is True
-        safe_arguments = dict(arguments)
+        safe_arguments = _booking_tool_arguments(arguments)
         safe_arguments.pop("confirmouResumo", None)
         if (safe_arguments.get("canalConclusao") == "site"
                 and _assisted_card_checkout_requested(state.current_user_message, state.reservation_draft)):
@@ -2935,8 +3024,11 @@ def _execute_agent_tool(
             "orientacao": "A checklist anterior foi limpa. Colete somente os dados da nova reserva.",
         }
     if name == "consultar_disponibilidade":
+        unsupported = _unsupported_pending_pix_update(state.reservation_draft, _booking_tool_arguments(arguments))
+        if unsupported:
+            return unsupported
         previous_summary_fingerprint = _summary_fingerprint(state.reservation_draft)
-        merged_arguments = _merge_draft(state.reservation_draft, arguments)
+        merged_arguments = _merge_draft(state.reservation_draft, _booking_tool_arguments(arguments))
         if _summary_fingerprint(merged_arguments) != previous_summary_fingerprint:
             merged_arguments["confirmouResumo"] = False
         state.reservation_draft = merged_arguments
@@ -2948,11 +3040,16 @@ def _execute_agent_tool(
                 "orientacao": "Siga somente a proximaAcao indicada pelo fluxo deterministico.",
             }
         _persist_reservation_draft(state, session_id, mode)
-        result = _vagafogo_request("POST", "/internal/agente/ferramentas/disponibilidade", merged_arguments)
+        availability_payload = dict(merged_arguments)
+        if _existing_unpaid_pix(merged_arguments):
+            availability_payload.update({"sessionId": session_id, "telefone": _session_phone(state, session_id)})
+        result = _vagafogo_request("POST", "/internal/agente/ferramentas/disponibilidade", availability_payload)
         state.availability_fingerprint = _availability_fingerprint(state.reservation_draft)
         state.availability_result = result
         return {**result, "fluxo": _reservation_flow_snapshot(state.reservation_draft, state)}
     if name == "gerar_link_cartao":
+        if _existing_unpaid_pix(state.reservation_draft):
+            return {"url": None, "motivo": "pix_pendente_ja_existente", "orientacao": "Esta reserva ja tem PIX pendente. Corrija somente participantes/idades na mesma cobranca; outras mudancas dependem da equipe. Nao gere novo checkout."}
         previous_summary_fingerprint = _summary_fingerprint(state.reservation_draft)
         merged_arguments = _merge_draft(state.reservation_draft, arguments)
         if _summary_fingerprint(merged_arguments) != previous_summary_fingerprint:
@@ -3076,6 +3173,8 @@ def _execute_agent_tool(
             }
         return _save_lead_snapshot(state, session_id, mode, arguments)
     if name == "obter_link_pix":
+        if state.reservation_draft.get("pixCorrecaoPendente") is True:
+            return {"url": None, "motivo": "correcao_pix_pendente", "orientacao": "Confirme o resumo corrigido e atualize a mesma cobranca antes de enviar o PIX ou seu link."}
         session_phone = _session_phone(state, session_id)
         reservation_id = str(state.reservation_draft.get("reservaId") or "").strip()
         payment_id = str(state.reservation_draft.get("pagamentoId") or "").strip()
@@ -3123,12 +3222,28 @@ def _execute_agent_tool(
             if key not in {"pixKey", "qrCodeImage"}
         }
         return {**safe_result, "gerado": True}
-    if name == "criar_pix":
+    if name in {"criar_pix", "corrigir_reserva_pix"}:
+        unsupported = _unsupported_pending_pix_update(state.reservation_draft, _booking_tool_arguments(arguments))
+        if unsupported:
+            return unsupported
         previous_summary_fingerprint = _summary_fingerprint(state.reservation_draft)
-        merged_arguments = _merge_draft(state.reservation_draft, arguments)
+        safe_arguments = _booking_tool_arguments(arguments)
+        # The explicit correction tool only consumes the validated checklist.
+        # In particular, a model cannot confirm a changed summary in this call.
+        safe_arguments.pop("confirmouResumo", None)
+        merged_arguments = _merge_draft(state.reservation_draft, safe_arguments)
         if _summary_fingerprint(merged_arguments) != previous_summary_fingerprint:
             merged_arguments["confirmouResumo"] = False
         state.reservation_draft = merged_arguments
+        existing_pix = _existing_unpaid_pix(merged_arguments)
+        correcting_pix = existing_pix and merged_arguments.get("pixCorrecaoPendente") is True
+        if name == "corrigir_reserva_pix" and not existing_pix:
+            return {"criado": False, "motivo": "pix_pendente_nao_identificado", "orientacao": "Nao corrija uma cobranca sem a reserva e o PIX originais ainda pendentes."}
+        if merged_arguments.get("reservaConfirmada") is True:
+            return {"criado": False, "motivo": "reserva_ja_confirmada", "orientacao": "Nao altere pagamento confirmado nem gere nova cobranca. Alteracoes ou estorno dependem da equipe."}
+        if existing_pix and not correcting_pix:
+            recovered = _restore_existing_pix_delivery(state, session_id, mode)
+            return {"criado": False, "reutilizado": True, "motivo": "pix_ja_criado_reenviado" if recovered else "pix_ja_criado_e_enviado"}
         pending_ages = age_requirements(merged_arguments, state.reservation_catalog)
         if pending_ages:
             return {
@@ -3161,10 +3276,20 @@ def _execute_agent_tool(
                 "fluxo": _reservation_flow_snapshot(merged_arguments, state),
                 "orientacao": "Apresente o resumo e aguarde a confirmacao explicita antes de criar o PIX.",
             }
+        if correcting_pix and not (
+            state.summary_confirmed_fingerprint == _summary_fingerprint(merged_arguments)
+            and state.summary_confirmed_quote == _quote_cents(state.availability_result)
+            and state.summary_confirmed_quote is not None
+        ):
+            merged_arguments["confirmouResumo"] = False
+            return {"criado": False, "motivo": "resumo_corrigido_ainda_nao_confirmado", "fluxo": _reservation_flow_snapshot(merged_arguments, state)}
 
         # A disponibilidade e revalidada aqui mesmo. Assim o pagamento nao
         # depende de um cache em memoria que se perde em deploys/reinicios.
-        availability = _vagafogo_request("POST", "/internal/agente/ferramentas/disponibilidade", merged_arguments)
+        availability_payload = dict(merged_arguments)
+        if existing_pix:
+            availability_payload.update({"sessionId": session_id, "telefone": _session_phone(state, session_id)})
+        availability = _vagafogo_request("POST", "/internal/agente/ferramentas/disponibilidade", availability_payload)
         state.availability_fingerprint = _availability_fingerprint(merged_arguments)
         state.availability_result = availability
         if not availability.get("disponivel"):
@@ -3176,6 +3301,12 @@ def _execute_agent_tool(
                 "requisitosPendentes": availability.get("requisitosPendentes") or [],
                 "disponibilidade": availability,
             }
+        if correcting_pix and state.summary_confirmed_quote != _quote_cents(availability):
+            merged_arguments["confirmouResumo"] = False
+            state.summary_confirmed_fingerprint = ""
+            state.summary_confirmed_quote = None
+            _persist_reservation_draft(state, session_id, mode)
+            return {"criado": False, "motivo": "valor_corrigido_alterado", "fluxo": _reservation_flow_snapshot(merged_arguments, state), "disponibilidade": availability}
         payment_flow = _reservation_flow_snapshot(merged_arguments, state)
         if payment_flow.get("etapa") != "gerar_pagamento":
             return {
@@ -3206,7 +3337,7 @@ def _execute_agent_tool(
                 "orientacao": "Nao gere cobranca ate o WhatsApp fornecer o numero real do contato.",
             }
         payment_fingerprint, idempotency_key = _payment_identity(merged_arguments, session_id, session_phone)
-        if state.payment_created and state.payment_fingerprint == payment_fingerprint:
+        if not correcting_pix and state.payment_created and state.payment_fingerprint == payment_fingerprint:
             if _restore_existing_pix_delivery(state, session_id, mode):
                 return {
                     "criado": False,
@@ -3226,9 +3357,39 @@ def _execute_agent_tool(
             "telefone": session_phone,
             "idempotencyKey": idempotency_key,
         }
-        result = _vagafogo_request("POST", "/internal/agente/ferramentas/criar-pix", payload)
+        endpoint = "/internal/agente/ferramentas/corrigir-pix" if correcting_pix else "/internal/agente/ferramentas/criar-pix"
+        try:
+            result = _vagafogo_request("POST", endpoint, payload)
+        except RuntimeError as exc:
+            if correcting_pix and "AGENT_PIX_ALREADY_PAID" in str(exc):
+                state.reservation_draft["reservaConfirmada"] = True
+                state.handoff_request = {"motivo": "alteracao_reserva", "resumo": "Correcao solicitada, mas o servidor confirmou que o PIX ja foi pago. A equipe precisa avaliar a alteracao."}
+                state.forced_reply = "O pagamento desta reserva já foi confirmado. A alteração precisa ser avaliada pela nossa equipe; não fiz uma nova cobrança nem um estorno. " + _handoff_call_instruction(mode)
+                return {"criado": False, "motivo": "reserva_ja_paga", "orientacao": state.forced_reply}
+            raise
+        if correcting_pix and result.get("status") == "reconciling":
+            state.forced_reply = (
+                "A atualização do seu PIX ainda está sendo conferida. Não fiz outra cobrança. "
+                "Aguarde essa conferência antes de pagar; posso consultar novamente por aqui. 🌿"
+            )
+            return {"criado": False, "processando": True, "motivo": "correcao_pix_em_conciliacao", "orientacao": state.forced_reply}
         charge_value = result.get("cobranca")
         charge: Dict[str, Any] = charge_value if isinstance(charge_value, dict) else {}
+        if correcting_pix and (
+            str(result.get("reservaId") or result.get("reservationId") or "") != str(merged_arguments.get("reservaId"))
+            or str(result.get("pagamentoId") or result.get("paymentId") or charge.get("id") or "") != str(merged_arguments.get("pagamentoId"))
+        ):
+            raise RuntimeError("AGENT_PIX_CORRECTION_IDENTITY_MISMATCH")
+        if correcting_pix and str(charge.get("status") or "").upper() in {"RECEIVED", "CONFIRMED", "PAID"}:
+            state.reservation_draft["reservaConfirmada"] = True
+            state.reservation_draft["pixCorrecaoPendente"] = False
+            state.reservation_draft["pixFingerprint"] = payment_fingerprint
+            state.forced_reply = "O pagamento da sua reserva já foi identificado. A confirmação será enviada automaticamente por aqui. Não é necessário pagar outro PIX. 🌿"
+            try:
+                _persist_reservation_draft(state, session_id, mode)
+            except Exception as exc:
+                print(f"[reservation-draft] Falha ao salvar confirmacao do PIX: {str(exc)[:300]}")
+            return {"criado": False, "pagamentoConfirmado": True, "orientacao": state.forced_reply}
         qr_image = str(charge.pop("qrCodeImage", "") or "")
         # Nunca exponha URLs do provedor. A cobranca pertence a marca Vagafogo;
         # no WhatsApp o cliente recebe somente QR + copia e cola.
@@ -3247,6 +3408,9 @@ def _execute_agent_tool(
         if payment_id:
             state.reservation_draft["pagamentoId"] = payment_id
         state.reservation_draft["pixCopiaCola"] = pix_copy_paste
+        state.reservation_draft["pixCorrecaoPendente"] = False
+        state.reservation_draft["pixFingerprint"] = payment_fingerprint
+        state.reservation_draft.pop("pixLinkVagafogo", None)
         if reservation_id or payment_id or pix_copy_paste:
             try:
                 _persist_reservation_draft(state, session_id, mode)
@@ -3530,7 +3694,7 @@ def build_system_prompt(
         f"- Nunca envie URL do Asaas ou de outro provedor. PIX e somente QR Code e copia e cola; cartao usa somente vagafogo.com.br.\n"
         f"- Quando criar PIX, a resposta daquele turno deve conter somente o codigo copia e cola; o gateway envia a imagem do QR separadamente antes do texto.\n"
         f"- Se o cliente pedir um link, pagina separada, site ou forma de abrir o PIX no navegador depois que ele ja foi criado, use obter_link_pix. Apresente o link com acolhimento, diga apenas que e o mesmo PIX enviado por aqui e que a confirmacao sera automatica; nunca use linguagem tecnica como 'nao cria nova cobranca'.\n"
-        f"- Depois de criar um PIX, nunca crie outra cobranca para a mesma reserva. Reenvie o mesmo QR e copia e cola somente se o cliente pedir nova tentativa; essa recuperacao e controlada de forma idempotente pelo servidor. Aguarde o webhook.\n"
+        f"- Depois de criar um PIX, nunca crie outra cobranca para a mesma reserva. Se o cliente corrigir QUANTIDADES DE PARTICIPANTES OU SUAS IDADES antes de pagar, preserve oferta/data/horario/titular e identificadores originais, atualize o checklist, revalide vagas/idades/valor e apresente novo resumo. Somente apos nova confirmacao explicita use corrigir_reserva_pix: o servidor atualiza a MESMA cobranca e a MESMA reserva, sem estorno e sem pausa humana por essa correcao. Nunca envie o PIX antigo enquanto a correcao estiver pendente. Outras alteracoes do PIX pendente, pagamento ja confirmado ou pedido de estorno dependem da equipe. Sem correcao, reenvie o mesmo QR e copia e cola apenas quando solicitado; aguarde o webhook.\n"
         f"- O pagamento e confirmado automaticamente. Nunca peca comprovante; apos o webhook, o sistema envia o resumo e a confirmacao da reserva. Antes disso, nao diga que a reserva esta garantida.\n"
         f"- Separe consentimento operacional de marketing. Nunca pergunte sobre campanhas antes do pagamento: essa preferencia e opcional e so pode ser solicitada depois que a reserva estiver confirmada. Marketing so e true com aceite explicito e a falta dessa resposta jamais bloqueia a reserva.\n"
         f"- Quando o historico trouxer 'Pagamento confirmado' e o codigo da reserva, use atualizar_preferencias_pos_reserva para gravar as respostas posteriores. Primeiro conclua a preferencia de mesa; depois pergunte marketing uma unica vez. Nunca volte a cotacao, resumo ou pagamento.\n"
@@ -4045,9 +4209,12 @@ def ask(req: AskRequest) -> AskResponse:
     if req.mode == "whatsapp" and req.information_only and not is_internal_operator:
         return _answer_whatsapp_information(req, state, session_id, verified_phone)
 
-    if not is_internal_operator and _reschedule_turn_requested(req.pergunta, state):
+    # A status-only question never changes a pending PIX composition.
+    if (not is_internal_operator
+            and _message_requests_reschedule_status(req.pergunta, state.reschedule_context)
+            and _reschedule_turn_requested(req.pergunta, state)):
         state.messages.append({"role": "user", "content": req.pergunta.strip()})
-        _execute_agent_tool("solicitar_remarcacao_reserva", _reschedule_arguments(req.pergunta, state.reschedule_context, req.mode), state, session_id, req.mode)
+        _execute_agent_tool("solicitar_remarcacao_reserva", {"consultarPendente": True}, state, session_id, req.mode)
         return _reschedule_response(state, session_id)
 
     if is_internal_operator:
@@ -4097,6 +4264,13 @@ def ask(req: AskRequest) -> AskResponse:
                 {"reservaConfirmada": True, "reservaId": confirmed_reservation_id},
             )
             _persist_reservation_draft(state, session_id, req.mode)
+
+        # Restore the current draft before routing changes: a pending PIX is
+        # still editable and must not be mistaken for a paid reschedule.
+        if _reschedule_turn_requested(req.pergunta, state):
+            state.messages.append({"role": "user", "content": req.pergunta.strip()})
+            _execute_agent_tool("solicitar_remarcacao_reserva", _reschedule_arguments(req.pergunta, state.reschedule_context, req.mode), state, session_id, req.mode)
+            return _reschedule_response(state, session_id)
 
         # A escolha do canal e uma etapa funcional, nao apenas uma sugestao ao
         # modelo. Uma resposta explicita e persistida antes da proxima inferencia.
@@ -4269,13 +4443,15 @@ def ask(req: AskRequest) -> AskResponse:
 
     revises_summary = not is_internal_operator and _message_revises_reservation_summary(req.pergunta)
     if (revises_summary and state.reservation_draft.get("confirmouResumo") is True
-            and not state.reservation_draft.get("reservaId")):
+            and (not state.reservation_draft.get("reservaId") or _editing_unpaid_reservation(req.pergunta, state))):
         state.reservation_draft["confirmouResumo"] = False
+        if _existing_unpaid_pix(state.reservation_draft):
+            state.reservation_draft["pixCorrecaoPendente"] = True
         _persist_reservation_draft(state, session_id, req.mode)
 
     if (not is_internal_operator
             and state.reservation_draft.get("canalConclusao") in {"whatsapp", "site_chat"}
-            and not state.reservation_draft.get("reservaId")
+            and (not state.reservation_draft.get("reservaId") or _existing_unpaid_pix(state.reservation_draft))
             and state.reservation_draft.get("participantesPorTipo")):
         if not state.reservation_catalog:
             try:
@@ -4376,7 +4552,9 @@ def ask(req: AskRequest) -> AskResponse:
                         media=state.outbound_media,
                         mensagens_adicionais=state.followup_messages,
                     )
-                if pix_result.get("simulado") is True and state.forced_reply:
+                if (pix_result.get("simulado") is True or pix_result.get("processando") is True
+                        or pix_result.get("pagamentoConfirmado") is True
+                        or state.handoff_request) and state.forced_reply:
                     answer = state.forced_reply
                     state.forced_reply = None
                 elif isinstance(pix_result.get("disponibilidade"), dict) and pix_result["disponibilidade"].get("disponivel") is False:
@@ -4398,6 +4576,7 @@ def ask(req: AskRequest) -> AskResponse:
                 return AskResponse(
                     resposta=answer,
                     session_id=session_id,
+                    handoff=state.handoff_request,
                     booking_ui=_site_booking_ui(state) if req.mode == "site" else None,
                 )
             except Exception as exc:
@@ -4601,16 +4780,22 @@ def ask(req: AskRequest) -> AskResponse:
 
     if not is_internal_operator and state.handoff_request is None:
         detected_handoff_reason = _detect_human_support_reason(req.pergunta)
+        if (_existing_unpaid_pix(state.reservation_draft) and _pix_nonparticipant_change_requested(req.pergunta)
+                and not _is_informational_support_question(req.pergunta)):
+            detected_handoff_reason = "alteracao_reserva"
+        pending_pix_edit = _unpaid_pix_edit_requested(req.pergunta, state)
         if detected_handoff_reason == "alteracao_reserva" and _editing_unpaid_reservation(req.pergunta, state):
             detected_handoff_reason = None
         if not detected_handoff_reason and _customer_accepts_human_handoff(state):
             detected_handoff_reason = "solicitacao_cliente"
-        if detected_handoff_reason or (not _is_informational_support_question(req.pergunta)
+        if detected_handoff_reason or (not pending_pix_edit and not _is_informational_support_question(req.pergunta)
                                        and not _declines_support_action(req.pergunta) and _reply_claims_human_handoff(answer)):
             state.handoff_request = {
                 "motivo": detected_handoff_reason or "excecao_operacional",
                 "resumo": req.pergunta.strip()[:600],
             }
+        elif pending_pix_edit and _reply_claims_human_handoff(answer):
+            answer = _tool_loop_fallback_reply(state.reservation_draft, state)
 
     answer = _ensure_handoff_call_instruction(answer, state.handoff_request, req.mode)
 

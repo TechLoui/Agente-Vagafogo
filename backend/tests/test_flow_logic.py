@@ -30,7 +30,12 @@ class ReservationFlowTests(unittest.TestCase):
             self.assertNotIn("ligue", response.resposta)
             ai.assert_not_called()
             lead.assert_not_called()
-            hydrate.assert_not_called()
+            if information_only:
+                hydrate.assert_not_called()
+            else:
+                # Restore an unpaid PIX before deciding whether this really is
+                # a paid-reservation reschedule, including after an IA restart.
+                hydrate.assert_called_once()
             payload = request.call_args.args[2]
             self.assertEqual(request.call_args.args[:2], ("POST", "/internal/agente/ferramentas/remarcacao"))
             self.assertEqual(payload["telefone"], phone)
