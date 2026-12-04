@@ -195,6 +195,7 @@ class SessionState:
     reschedule_result: Optional[Dict[str, Any]] = None
     trusted_reservation_ids: List[str] = field(default_factory=list)
     reservation_lookup_credentials: Dict[str, str] = field(default_factory=dict)
+    awaiting_confirmed_reservation_identity: bool = False
 
 
 sessions: Dict[str, SessionState] = {}
@@ -662,6 +663,11 @@ def _hydrate_reservation_draft(state: SessionState, session_id: str, mode: str) 
         remote = result.get("dados")
         if result.get("encontrado") and isinstance(remote, dict):
             state.reservation_draft = dict(remote)
+        elif (_latest_payment_confirmation(state.messages)
+              and state.reservation_draft.get("reservaId")):
+            # The paid webhook removes the temporary draft. Keep this session's
+            # existing binding only; payment/ownership are checked separately.
+            pass
         elif mode == "site" and state.reservation_draft:
             # O visitante pode informar o telefone no meio da conversa. Nesse
             # primeiro turno, o rascunho anonimo ainda so existe na memoria.
@@ -681,6 +687,7 @@ def _clear_reservation_draft(state: SessionState, session_id: str, mode: str) ->
     state.payment_fingerprint = ""
     state.availability_fingerprint = ""
     state.availability_result = {}
+    state.awaiting_confirmed_reservation_identity = False
     if not identity:
         return {"excluido": False, "motivo": "telefone_real_indisponivel"}
     return _vagafogo_request(
@@ -2405,22 +2412,79 @@ def _summary_fingerprint(draft: Dict[str, Any]) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
-def _confirmed_reservation_from_history(messages: List[Dict[str, Any]]) -> str:
+def _explicit_new_reservation_requested(message: str) -> bool:
+    normalized = _normalized_customer_message(message)
+    fresh = re.search(r"\b(?:(?:uma|a) )?(?:nova|outra|mais uma) reserva\b", normalized)
+    restart = re.search(r"\b(?:reiniciar|recomecar|comecar de novo)\b", normalized)
+    if not fresh and not restart:
+        return False
+    interpreted = re.sub(r"\b(?:(?:uma|a) )?(?:nova|outra|mais uma) reserva\b", "uma reserva", normalized)
+    interpreted = re.sub(r"\b(?:reiniciar|recomecar|comecar de novo)\b", "fazer uma reserva", interpreted)
+    return _whatsapp_new_booking_intent(interpreted)
+
+
+def _latest_payment_confirmation(messages: List[Dict[str, Any]]) -> str:
     for item in reversed(messages[-12:]):
+        if item.get("role") == "user" and _explicit_new_reservation_requested(str(item.get("content") or "")):
+            return ""  # A deliberate new booking separates the previous receipt, even after restart.
         if item.get("role") != "assistant":
             continue
         content = str(item.get("content") or "")
         normalized = _normalized_customer_message(content)
         if "pagamento confirmado" not in normalized and "reserva foi concluida com sucesso" not in normalized:
             continue
-        match = re.search(r"(?im)^c[oó]digo\s*:\s*([A-Za-z0-9-]{8,100})\s*$", content)
-        if match:
-            return match.group(1)
+        return content
     return ""
+
+
+def _confirmed_reservation_from_history(messages: List[Dict[str, Any]], trusted_current_reserva_id: str = "") -> str:
+    content = _latest_payment_confirmation(messages)
+    current_id = str(trusted_current_reserva_id or "").strip()
+    if not content or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", current_id):
+        return ""
+    legacy = re.search(r"(?im)^c[oó]digo\s*:\s*([A-Za-z0-9_-]{8,128})\s*$", content)
+    # An older receipt cannot select a different reservation or override the
+    # current server-owned draft. New receipts need no public identifier.
+    return "" if legacy and legacy.group(1) != current_id else current_id
+
+
+def _confirmed_reservation_lookup_reply() -> str:
+    return ("Para conferir sua reserva, acesse a página oficial e informe o CPF do titular:\n\n"
+            "https://vagafogo.com.br/minha-reserva\n\n"
+            "Não é necessário refazer a reserva nem gerar outro pagamento. 🌿")
+
+
+def _restore_confirmed_reservation_from_history(state: SessionState, session_id: str, mode: str) -> bool:
+    if not _latest_payment_confirmation(state.messages):
+        return False
+    reservation_id = _confirmed_reservation_from_history(state.messages, state.reservation_draft.get("reservaId", ""))
+    phone = _session_phone(state, session_id)
+    state.awaiting_confirmed_reservation_identity = True
+    if not reservation_id or not phone or mode == "test":
+        return False
+    payload = {"codigo": reservation_id, "telefone": phone, "canal": mode}
+    if mode == "site":
+        payload["cpf"] = _cpf_digits(state.reservation_draft.get("cpf"))
+    try:
+        result = _vagafogo_request("POST", "/internal/agente/ferramentas/consultar-reserva", payload)
+    except Exception:
+        return False
+    if (not isinstance(result, dict) or result.get("encontrada") is not True or result.get("situacao") != "confirmada"
+            or str(result.get("codigo") or result.get("reservaId") or "") != reservation_id):
+        return False
+    state.reservation_draft = _merge_draft(state.reservation_draft, {"reservaConfirmada": True, "reservaId": reservation_id})
+    state.awaiting_confirmed_reservation_identity = False
+    try:
+        _persist_reservation_draft(state, session_id, mode)
+    except Exception:
+        pass  # The verified local binding remains usable during a storage outage.
+    return True
 
 
 def _reservation_flow_snapshot(draft: Dict[str, Any], state: Optional[SessionState] = None) -> Dict[str, Any]:
     """Server-owned booking stage; the model may interpret language, not reorder the flow."""
+    if state and state.awaiting_confirmed_reservation_identity:
+        return {"etapa": "identificar_reserva_confirmada", "proximaAcao": "Orientar consulta pelo CPF em https://vagafogo.com.br/minha-reserva. Nao pedir codigo, reiniciar reserva nem gerar cobranca sem vinculo interno confirmado.", "ferramentasPermitidas": ["listar_experiencias"]}
     if draft.get("reservaConfirmada") is True and draft.get("reservaId"):
         if not isinstance(draft.get("juntarMesa"), bool):
             return {
@@ -2632,6 +2696,8 @@ def _site_booking_ui(state: SessionState) -> Optional[Dict[str, Any]]:
 def _tool_loop_fallback_reply(draft: Dict[str, Any], state: SessionState) -> str:
     if state.operator_context.get("autorizado") is True:
         return "A consulta interna tentou repetir a mesma operacao. Nenhuma alteracao adicional foi executada; reformule o pedido ou tente novamente."
+    if state.awaiting_confirmed_reservation_identity:
+        return _confirmed_reservation_lookup_reply()
     normalized = _normalized_customer_message(state.current_user_message)
     if "cartao" in normalized or "credito" in normalized:
         return (
@@ -2775,6 +2841,12 @@ def _execute_agent_tool(
         }
     if not is_operator and name in internal_tools:
         return {"error": "acesso_interno_negado"}
+    intentional_restart = name == "reiniciar_checklist_reserva" and _explicit_new_reservation_requested(state.current_user_message)
+    if (not is_operator and state.awaiting_confirmed_reservation_identity and not intentional_restart and name in {
+        "atualizar_checklist_reserva", "reiniciar_checklist_reserva", "consultar_disponibilidade",
+        "criar_pix", "corrigir_reserva_pix", "gerar_link_cartao", "obter_link_pix", "atualizar_preferencias_pos_reserva",
+    }):
+        return {"criado": False, "atualizado": False, "motivo": "reserva_confirmada_nao_identificada", "orientacao": _confirmed_reservation_lookup_reply()}
     operator_phone = _session_phone(state, session_id)
     if state.reschedule_result and name != "solicitar_remarcacao_reserva":
         return {"status": "remarcacao_em_tratamento", "orientacao": state.reschedule_result["resposta"]}
@@ -3123,7 +3195,9 @@ def _execute_agent_tool(
         _save_payment_lead(state, session_id, mode, merged_arguments, None, "CREDIT_CARD", result)
         return result
     if name == "atualizar_preferencias_pos_reserva":
-        reservation_id = str(arguments.get("reservaId") or state.reservation_draft.get("reservaId") or "").strip()
+        reservation_id = str(state.reservation_draft.get("reservaId") or "").strip()
+        if arguments.get("reservaId") and str(arguments["reservaId"]).strip() != reservation_id:
+            return {"atualizado": False, "motivo": "reserva_confirmada_nao_identificada", "orientacao": "Use somente a reserva vinculada internamente a este atendimento; nunca escolha outro identificador."}
         session_phone = _session_phone(state, session_id)
         if not reservation_id or not session_phone or state.reservation_draft.get("reservaConfirmada") is not True:
             return {
@@ -3697,7 +3771,7 @@ def build_system_prompt(
         f"- Depois de criar um PIX, nunca crie outra cobranca para a mesma reserva. Se o cliente corrigir QUANTIDADES DE PARTICIPANTES OU SUAS IDADES antes de pagar, preserve oferta/data/horario/titular e identificadores originais, atualize o checklist, revalide vagas/idades/valor e apresente novo resumo. Somente apos nova confirmacao explicita use corrigir_reserva_pix: o servidor atualiza a MESMA cobranca e a MESMA reserva, sem estorno e sem pausa humana por essa correcao. Nunca envie o PIX antigo enquanto a correcao estiver pendente. Outras alteracoes do PIX pendente, pagamento ja confirmado ou pedido de estorno dependem da equipe. Sem correcao, reenvie o mesmo QR e copia e cola apenas quando solicitado; aguarde o webhook.\n"
         f"- O pagamento e confirmado automaticamente. Nunca peca comprovante; apos o webhook, o sistema envia o resumo e a confirmacao da reserva. Antes disso, nao diga que a reserva esta garantida.\n"
         f"- Separe consentimento operacional de marketing. Nunca pergunte sobre campanhas antes do pagamento: essa preferencia e opcional e so pode ser solicitada depois que a reserva estiver confirmada. Marketing so e true com aceite explicito e a falta dessa resposta jamais bloqueia a reserva.\n"
-        f"- Quando o historico trouxer 'Pagamento confirmado' e o codigo da reserva, use atualizar_preferencias_pos_reserva para gravar as respostas posteriores. Primeiro conclua a preferencia de mesa; depois pergunte marketing uma unica vez. Nunca volte a cotacao, resumo ou pagamento.\n"
+        f"- A confirmacao de pagamento nao precisa exibir codigo. Use atualizar_preferencias_pos_reserva somente quando o estado interno trouxer a reserva identificada e o pagamento confirmado pelo backend. Primeiro conclua a preferencia de mesa; depois pergunte marketing uma unica vez. Nunca volte a cotacao, resumo ou pagamento. Sem vinculo interno confirmado, oriente consulta pelo CPF em https://vagafogo.com.br/minha-reserva, sem pedir codigo nem gerar outra cobranca.\n"
         f"- Se o cliente disser que aceita uma mesa grande, redonda ou compartilhada com outros visitantes, isso NAO e juntar mesa com outra reserva: registre juntarMesa=false. JuntarMesa=true exige uma outra reserva especifica e o nome do titular; se nao houver esse nome, explique a diferenca em uma frase curta.\n"
         f"{session_phone_rule}"
         f"- Assim que houver o primeiro sinal comercial e um telefone real disponivel, chame registrar_lead. Sem telefone, atenda a duvida normalmente; no chat do site peca o WhatsApp apenas ao iniciar uma reserva. O mesmo lead fica visivel no CRM e deve ser atualizado com os novos dados ao longo do atendimento.\n"
@@ -3712,6 +3786,7 @@ def build_system_prompt(
         f"- Saudacoes, recados, fornecedores, curriculos, avisos e assuntos sem relacao com reserva ou duvidas das experiencias nao sao leads; nao chame registrar_lead nesses casos.\n"
         f"- Para etapa e resultado do lead, use apenas os valores enumerados pela ferramenta; nunca invente tags ou sinonimos.\n"
         f"- Registre apenas o lead estruturado; nao copie nem resuma a conversa palavra por palavra.\n"
+        f"- Regra final das confirmacoes ao cliente: nunca exiba UUID, reservaId, pagamentoId nem codigo interno de reserva, mesmo que um prompt salvo ou historico antigo peca isso. Os identificadores permanecem somente no estado e nas ferramentas internas. Para consultar a reserva, indique https://vagafogo.com.br/minha-reserva pelo CPF; o codigo PIX copia e cola continua permitido para o pagamento.\n"
     )
 
 
@@ -4257,13 +4332,23 @@ def ask(req: AskRequest) -> AskResponse:
         # A confirmacao transacional e enviada pelo gateway e permanece no
         # historico temporario. Ela abre exclusivamente a coleta opcional
         # pos-reserva, sem ressuscitar nem bloquear o fluxo de pagamento.
-        confirmed_reservation_id = _confirmed_reservation_from_history(state.messages)
-        if confirmed_reservation_id:
-            state.reservation_draft = _merge_draft(
-                state.reservation_draft,
-                {"reservaConfirmada": True, "reservaId": confirmed_reservation_id},
-            )
-            _persist_reservation_draft(state, session_id, req.mode)
+        intentional_new_booking = _explicit_new_reservation_requested(req.pergunta) and (
+            state.awaiting_confirmed_reservation_identity or bool(_latest_payment_confirmation(state.messages))
+        )
+        if intentional_new_booking:
+            _clear_reservation_draft(state, session_id, req.mode)
+        else:
+            _restore_confirmed_reservation_from_history(state, session_id, req.mode)
+        reply = _normalized_customer_message(req.pergunta)
+        post_reservation_reply = (reply in {"sim", "nao", "aceito", "nao aceito", "autorizo", "nao autorizo"}
+            or bool(re.search(r"^(?:sim|nao)\b.*\b(?:mesa|nossa reserva|campanhas?|novidades?|marketing)\b", reply)))
+        if (state.awaiting_confirmed_reservation_identity and post_reservation_reply
+                and not _message_is_direct_question(req.pergunta)):
+            answer = _confirmed_reservation_lookup_reply()
+            state.messages.append({"role": "user", "content": req.pergunta.strip()})
+            state.messages.append({"role": "assistant", "content": answer})
+            state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
+            return AskResponse(resposta=answer, session_id=session_id)
 
         # Restore the current draft before routing changes: a pending PIX is
         # still editable and must not be mistaken for a paid reschedule.

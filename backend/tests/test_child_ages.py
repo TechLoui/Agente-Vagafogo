@@ -119,6 +119,10 @@ class ChildAgeTests(unittest.TestCase):
                     return {"url": "https://vagafogo.com.br/reservar?agent_checkout=mock-card-token"}
                 if path.endswith("/preferencias-pos-reserva"):
                     return {"atualizado": True}
+                if path.endswith("/consultar-reserva"):
+                    self.assertEqual(payload["codigo"], "RESERVA123")
+                    self.assertEqual(payload["telefone"], phone)
+                    return {"encontrada": True, "codigo": "RESERVA123", "situacao": "confirmada"}
                 raise AssertionError(path)
 
             def turn(message, replies=()):
@@ -180,10 +184,18 @@ class ChildAgeTests(unittest.TestCase):
                         self.assertIn("agent_checkout=mock-card-token", response.resposta)
                     state = main.sessions[session_id]
                     state.messages.append({"role": "assistant", "content": "Pagamento confirmado!\nCódigo: RESERVA123"})
-                    response = turn("Não, só nossa reserva", [
-                        tool("atualizar_preferencias_pos_reserva", {"juntarMesa": False}), text("Você aceita receber novidades?"),
-                    ])
-                    self.assertTrue(state.reservation_draft["reservaConfirmada"])
+                    if method == "PIX":
+                        response = turn("Não, só nossa reserva", [
+                            tool("atualizar_preferencias_pos_reserva", {"juntarMesa": False}), text("Você aceita receber novidades?"),
+                        ])
+                        self.assertTrue(state.reservation_draft["reservaConfirmada"])
+                    else:
+                        # The card handoff returns no reservation ID to this IA
+                        # session. A public receipt must not supply ownership.
+                        response = turn("Não, só nossa reserva")
+                        self.assertTrue(state.awaiting_confirmed_reservation_identity)
+                        self.assertIn("CPF", response.resposta)
+                        self.assertNotIn("RESERVA123", response.resposta)
                     self.assertEqual(len(writes), 1)
                     self.assertNotRegex(response.resposta.lower(), r"\bidades?\b")
             finally:

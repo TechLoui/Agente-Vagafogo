@@ -511,7 +511,6 @@ Antes disso, use somente expressões como:
 Após o webhook, o sistema envia automaticamente ao cliente:
 
 • confirmação de pagamento e reserva;
-• código;
 • resumo completo.
 
 Não peça comprovante.
