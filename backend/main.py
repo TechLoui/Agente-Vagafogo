@@ -193,8 +193,6 @@ class SessionState:
     introduced_experience_photos: List[str] = field(default_factory=list)
     reschedule_context: Dict[str, Any] = field(default_factory=dict)
     reschedule_result: Optional[Dict[str, Any]] = None
-    trusted_reservation_ids: List[str] = field(default_factory=list)
-    reservation_lookup_credentials: Dict[str, str] = field(default_factory=dict)
     awaiting_confirmed_reservation_identity: bool = False
 
 
@@ -289,14 +287,13 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "consultar_reserva_cliente",
-            "description": "Consulta uma reserva existente. No chat do site, exija o codigo completo da reserva e o CPF do titular. No WhatsApp, use o codigo e o numero verificado da conversa. Nunca consulte somente por CPF. Nao use para cotacoes ou reservas em andamento.",
+            "description": "Consulta uma reserva existente pelo CPF do titular no site ou no WhatsApp. Peça somente o CPF; o número do WhatsApp é conferido automaticamente.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "codigo": {"type": "string", "description": "Codigo completo informado pelo cliente, obrigatorio nos dois canais; no site deve ter 20 a 128 caracteres"},
-                    "cpf": {"type": "string", "description": "CPF do titular, obrigatorio somente no chat do site"},
+                    "cpf": {"type": "string", "description": "CPF do titular informado nesta conversa"},
                 },
-                "required": ["codigo"],
+                "required": ["cpf"],
                 "additionalProperties": False,
             },
         },
@@ -305,14 +302,13 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "solicitar_remarcacao_reserva",
-            "description": "Solicita mudar somente a data ou o horario de uma reserva ja paga, com autorizacao do Uira. No site, a identificacao exige codigo completo da reserva e CPF do titular; no WhatsApp, codigo e numero verificado. Nao use para duvidas sobre politica, cancelamento ou nova reserva. O backend guarda os dados ja recebidos e informa apenas o proximo campo faltante. Reproduza a resposta da ferramenta literalmente; aguardando_autorizacao nao significa remarcacao concluida nem encaminhamento humano.",
+            "description": "Solicita mudança de data ou horário de uma reserva paga, com autorização do Uirá. Use o CPF do titular e siga o campo retornado. Reproduza a resposta da ferramenta literalmente.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "codigo": {"type": "string", "description": "Codigo completo informado pelo cliente em qualquer canal; no site deve ter 20 a 128 caracteres"},
-                    "cpf": {"type": "string", "description": "CPF informado pelo titular somente no site"},
-                    "reservaId": {"type": "string", "description": "Somente ID devolvido por consulta autorizada nesta sessao; nunca invente"},
-                    "dataAtual": {"type": "string", "description": "YYYY-MM-DD atual da reserva ja identificada pelo codigo"},
+                    "cpf": {"type": "string", "description": "CPF informado pelo titular"},
+                    "dataAtual": {"type": "string", "description": "Data atual da reserva no formato YYYY-MM-DD, se solicitada"},
+                    "horarioAtual": {"type": "string", "description": "Horário atual da reserva no formato HH:mm, se solicitado"},
                     "novaData": {"type": "string", "description": "Data desejada YYYY-MM-DD"},
                     "novoHorario": {"type": "string", "description": "Horario desejado HH:mm"},
                     "horariosPorPacote": {"type": "object", "additionalProperties": {"type": "string"}},
@@ -698,70 +694,38 @@ def _clear_reservation_draft(state: SessionState, session_id: str, mode: str) ->
 
 
 def _customer_reservation_lookup_reply(result: Dict[str, Any], mode: str) -> str:
-    if mode == "site":
-        if result.get("motivo") == "codigo_invalido":
-            return "Para consultar sua reserva, envie o código completo que está na confirmação da reserva, por favor. 🌿"
-        if result.get("motivo") == "cpf_necessario":
-            return "Para consultar sua reserva, informe o CPF do titular junto ao código completo da reserva, por favor."
-        if not result.get("encontrada"):
-            return "Não encontrei uma reserva com esses dados. Confira o código completo e o CPF do titular e tente novamente, por favor. 🌿"
-        labels = {
-            "confirmada": "confirmada",
-            "aguardando_pagamento": "aguardando pagamento — ainda não está confirmada",
-            "cancelada": "cancelada",
-            "nao_confirmada": "ainda não confirmada",
-        }
-        reservas_value = result.get("reservas")
-        reservas: List[Dict[str, Any]] = reservas_value if isinstance(reservas_value, list) else [result]
-        lines = ["🌿 Encontrei sua reserva:" if len(reservas) == 1 else "🌿 Encontrei estas reservas:"]
-        for index, reserva in enumerate(reservas, 1):
-            if not isinstance(reserva, dict):
-                continue
-            date = str(reserva.get("data") or "").strip()
-            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
-                year, month, day = date.split("-")
-                date = f"{day}/{month}/{year}"
-            details = [f"Situação: {labels.get(str(reserva.get('situacao') or ''), 'em análise')}"]
-            if reserva.get("atividade"):
-                details.append(f"Experiência: {reserva['atividade']}")
-            if date:
-                details.append(f"Data: {date}")
-            if reserva.get("horario"):
-                details.append(f"Horário: {reserva['horario']}")
-            if reserva.get("participantes") is not None:
-                details.append(f"Participantes: {reserva['participantes']}")
-            lines.append((f"\n*Reserva {index}*" if len(reservas) > 1 else "") + "\n" + "\n".join(f"• {item}" for item in details))
-        if result.get("maisReservas"):
-            lines.append("\nPara ver as demais, acesse https://vagafogo.com.br/minha-reserva.")
-        return "\n".join(lines)
-    if result.get("motivo") == "codigo_invalido":
-        return "Pode me enviar o código completo da reserva? Ele está na confirmação que você recebeu. 🌿"
+    if result.get("motivo") == "cpf_necessario":
+        return "Para consultar sua reserva, informe o CPF do titular, por favor. 🌿"
     if not result.get("encontrada"):
-        return (
-            "Não localizei uma reserva com esses dados. Confira o código e, se preferir, "
-            "consulte com o código e o CPF em https://vagafogo.com.br/minha-reserva. 🌿"
-        )
+        return "Não encontrei reservas para este atendimento. Confira o CPF do titular e tente novamente. 🌿"
     labels = {
         "confirmada": "confirmada",
         "aguardando_pagamento": "aguardando pagamento — ainda não está confirmada",
         "cancelada": "cancelada",
         "nao_confirmada": "ainda não confirmada",
     }
-    status = labels.get(str(result.get("situacao") or ""), "em análise")
-    date = str(result.get("data") or "").strip()
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
-        year, month, day = date.split("-")
-        date = f"{day}/{month}/{year}"
-    lines = [f"🌿 Sua reserva está {status}."]
-    if result.get("atividade"):
-        lines.append(f"• Experiência: {result['atividade']}")
-    if date:
-        lines.append(f"• Data: {date}")
-    if result.get("horario"):
-        lines.append(f"• Horário: {result['horario']}")
-    if result.get("participantes") is not None:
-        lines.append(f"• Participantes: {result['participantes']}")
-    lines.append(f"• Código: {result.get('codigo') or 'não informado'}")
+    reservas_value = result.get("reservas")
+    reservas: List[Dict[str, Any]] = reservas_value if isinstance(reservas_value, list) else [result]
+    lines = ["🌿 Encontrei sua reserva:" if len(reservas) == 1 else "🌿 Encontrei estas reservas:"]
+    for index, reserva in enumerate(reservas, 1):
+        if not isinstance(reserva, dict):
+            continue
+        date = str(reserva.get("data") or "").strip()
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+            year, month, day = date.split("-")
+            date = f"{day}/{month}/{year}"
+        details = [f"Situação: {labels.get(str(reserva.get('situacao') or ''), 'em análise')}"]
+        if reserva.get("atividade"):
+            details.append(f"Experiência: {reserva['atividade']}")
+        if date:
+            details.append(f"Data: {date}")
+        if reserva.get("horario"):
+            details.append(f"Horário: {reserva['horario']}")
+        if reserva.get("participantes") is not None:
+            details.append(f"Participantes: {reserva['participantes']}")
+        lines.append((f"\n*Reserva {index}*" if len(reservas) > 1 else "") + "\n" + "\n".join(f"• {item}" for item in details))
+    if result.get("maisReservas"):
+        lines.append("\nPara ver as demais, acesse https://vagafogo.com.br/minha-reserva.")
     return "\n".join(lines)
 
 
@@ -825,17 +789,18 @@ def _normalized_customer_message(message: str) -> str:
 def _message_requests_existing_reservation_lookup(message: str) -> bool:
     normalized = _normalized_customer_message(message)
     return "reserva" in normalized and bool(re.search(
-        r"\b(consultar|acompanhar|localizar|verificar|ver o status|qual o status|minha reserva|reserva que ja fiz)\b",
+        r"\b(consultar|acompanhar|localizar|verificar|status|detalhes|esta confirmada|foi confirmada|ver (?:a|minha) reserva)\b",
         normalized,
-    )) and "disponibilidade" not in normalized
+    )) and not re.search(r"\b(disponibilidade|atras\w*|cancel\w*|estorn\w*|reembols\w*)\b", normalized)
 
 
-def _site_reservation_lookup_followup(messages: List[Dict[str, Any]]) -> bool:
+def _reservation_lookup_followup(messages: List[Dict[str, Any]]) -> bool:
     for item in reversed(messages):
         if item.get("role") != "assistant":
             continue
         normalized = _normalized_customer_message(str(item.get("content") or ""))
-        return "consultar sua reserva" in normalized and ("cpf" in normalized or "codigo" in normalized)
+        return ("cpf" in normalized and ("consultar sua reserva" in normalized or "nao encontrei reservas" in normalized)
+                or "enviar o codigo completo da reserva" in normalized)
     return False
 
 
@@ -844,24 +809,51 @@ def _cpf_in_customer_message(message: str) -> str:
     return _cpf_digits(match.group()) if match else ""
 
 
-def _site_lookup_code_in_message(message: str) -> str:
-    # Codes are opaque bearer identifiers; never derive one from CPF, a name or a prior booking draft.
-    match = re.search(r"(?<![A-Za-z0-9_/-])[A-Za-z0-9_-]{20,128}(?![A-Za-z0-9_/-])", str(message or ""))
-    return match.group() if match else ""
-
-
-def _site_lookup_missing_reply(credentials: Dict[str, str]) -> str:
-    code = credentials.get("codigo", "")
-    cpf = credentials.get("cpf", "")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{20,128}", code) and not cpf:
-        return "Para consultar sua reserva, envie o código completo da confirmação e o CPF do titular, por favor. 🌿"
-    if not re.fullmatch(r"[A-Za-z0-9_-]{20,128}", code):
-        return "Para consultar sua reserva, envie também o código completo que está na confirmação da reserva, por favor. 🌿"
+def _detail_lookup_turn(message: str, state: SessionState, session_id: str, mode: str) -> Optional["AskResponse"]:
+    cpf = _cpf_in_customer_message(message)
+    if not _message_requests_existing_reservation_lookup(message) and not (
+        (_reservation_lookup_followup(state.messages[:-1]) and (cpf or re.fullmatch(r"[\d.\- ]{5,18}", message.strip())))
+        or (mode == "site" and not state.reservation_draft and cpf and re.fullmatch(r"[\d.\- ]{11,18}", message.strip()))
+    ):
+        return None
     if not cpf:
-        return "Para consultar sua reserva, informe também o CPF do titular, por favor. 🌿"
-    if not _is_valid_cpf(cpf):
-        return "Para consultar sua reserva, confira o CPF do titular e envie os 11 números corretos, por favor. 🌿"
-    return ""
+        answer = _customer_reservation_lookup_reply({"motivo": "cpf_necessario"}, mode)
+    elif not _is_valid_cpf(cpf):
+        answer = "Para consultar sua reserva, confira o CPF do titular e envie os 11 dígitos corretos, por favor. 🌿"
+    else:
+        try:
+            result = _execute_agent_tool("consultar_reserva_cliente", {"cpf": cpf}, state, session_id, mode)
+            answer = _customer_reservation_lookup_reply(result, mode)
+        except Exception:
+            answer = "Não consegui consultar sua reserva agora. Pode tentar novamente em instantes? 🌿"
+        finally:
+            state.forced_reply = None
+    state.messages.append({"role": "assistant", "content": answer})
+    return AskResponse(resposta=answer, session_id=session_id)
+
+
+def _without_customer_reservation_codes(text: str, state: SessionState) -> str:
+    text = re.sub(r"(?i)(/minha-reserva/?)\?codigo=[^\s)>]+", r"\1", text)
+    lines = []
+    for line in text.splitlines():
+        normalized = _normalized_customer_message(line)
+        if re.match(r"^(?:o |seu )?(?:c[oó]digo|localizador)(?:\s+(?:da\s+reserva|de\s+confirma[cç][aã]o))?\s*[:#-]", line.lstrip(" -*•"), re.I) and "000201" not in line:
+            continue
+        if re.search(r"\b(?:codigo|localizador)\b.*\b(?:reserva|confirmacao)\b", normalized) and "pix" not in normalized:
+            if re.search(r"\b(?:envie|mande|informe|digite|passar|enviar|informar)\b", normalized):
+                lines.append("Para consultar sua reserva, informe o CPF do titular, por favor. 🌿")
+                continue
+        lines.append(line)
+    text = "\n".join(lines).strip()
+    reservation_id = str(state.reservation_draft.get("reservaId") or "")
+    return text.replace(reservation_id, "").strip() if len(reservation_id) >= 8 else text
+
+
+def _current_customer_prompt(prompt: str) -> str:
+    return "\n".join(line for line in prompt.strip().splitlines() if not (
+        "nunca consulte somente pelo cpf" in _normalized_customer_message(line)
+        or _normalized_customer_message(line).startswith("como alternativa o cliente tambem pode consultar com o codigo")
+    ))
 
 
 def _message_requests_location(message: str) -> bool:
@@ -1540,7 +1532,7 @@ def _message_requests_reschedule_status(message: str, context: Optional[Dict[str
     ))
 
 
-def _reschedule_arguments(message: str, context: Dict[str, Any], mode: str) -> Dict[str, Any]:
+def _reschedule_arguments(message: str, context: Dict[str, Any], _mode: str) -> Dict[str, Any]:
     """Extract this turn only; the main backend merges the durable intake."""
     if _message_requests_reschedule_status(message, context):
         return {"consultarPendente": True}
@@ -1564,30 +1556,14 @@ def _reschedule_arguments(message: str, context: Dict[str, Any], mode: str) -> D
     if times:
         hour = int(times[-1].group(1))
         if hour < 24:
-            result["novoHorario"] = f"{hour:02d}:{times[-1].group(2) or times[-1].group(3) or '00'}"
-    elif next_field == "novoHorario" and re.fullmatch(r"\s*\d{1,2}\s*", message or ""):
+            result["horarioAtual" if next_field in {"reserva", "horarioAtual"} else "novoHorario"] = f"{hour:02d}:{times[-1].group(2) or times[-1].group(3) or '00'}"
+    elif next_field in {"novoHorario", "horarioAtual"} and re.fullmatch(r"\s*\d{1,2}\s*", message or ""):
         hour = int(message.strip())
         if hour < 24:
-            result["novoHorario"] = f"{hour:02d}:00"
-    explicit = re.search(r"\bc[oó]digo(?:\s+(?:da minha|da|minha)\s+reserva)?\s*(?:[ée:]\s*)?([a-z0-9][a-z0-9_-]{3,99})\b", message or "", re.I)
-    if explicit:
-        result["codigo"] = explicit.group(1)
-    if mode == "site":
-        result.pop("codigo", None)
-        code = _site_lookup_code_in_message(message)
-        if code:
-            result["codigo"] = code
-        cpf = _cpf_in_customer_message(message)
-        if cpf:
-            result["cpf"] = cpf
-    else:
-        bare = re.fullmatch(r"\s*([a-z0-9][a-z0-9_-]{3,99})\s*[.!]?\s*", message or "", re.I)
-        bare_code = bool(bare and (next_field in {"codigo", "reserva"} or (
-            not next_field and context.get("status") == "dados_pendentes" and re.search(r"\d", bare.group(1))
-        )))
-        code = explicit.group(1) if explicit else bare.group(1) if bare_code else ""
-        if code:
-            result["codigo"] = code
+            result[next_field] = f"{hour:02d}:00"
+    cpf = _cpf_in_customer_message(message)
+    if cpf:
+        result["cpf"] = cpf
     return result
 
 
@@ -2462,15 +2438,14 @@ def _restore_confirmed_reservation_from_history(state: SessionState, session_id:
     state.awaiting_confirmed_reservation_identity = True
     if not reservation_id or not phone or mode == "test":
         return False
-    payload = {"codigo": reservation_id, "telefone": phone, "canal": mode}
+    payload = {"reservaId": reservation_id, "telefone": phone, "canal": mode}
     if mode == "site":
         payload["cpf"] = _cpf_digits(state.reservation_draft.get("cpf"))
     try:
         result = _vagafogo_request("POST", "/internal/agente/ferramentas/consultar-reserva", payload)
     except Exception:
         return False
-    if (not isinstance(result, dict) or result.get("encontrada") is not True or result.get("situacao") != "confirmada"
-            or str(result.get("codigo") or result.get("reservaId") or "") != reservation_id):
+    if not isinstance(result, dict) or result.get("confirmada") is not True:
         return False
     state.reservation_draft = _merge_draft(state.reservation_draft, {"reservaConfirmada": True, "reservaId": reservation_id})
     state.awaiting_confirmed_reservation_identity = False
@@ -2865,16 +2840,14 @@ def _execute_agent_tool(
             payload["nomeContato"] = state.contact_name_hint
         status_lookup = _message_requests_reschedule_status(state.current_user_message, state.reschedule_context)
         if not status_lookup:
-            for key in ("codigo", "dataAtual", "novaData", "novoHorario", "horariosPorPacote"):
+            for key in ("dataAtual", "horarioAtual", "novaData", "novoHorario", "horariosPorPacote"):
                 if arguments.get(key):
                     payload[key] = arguments[key]
-            if mode == "site" and arguments.get("cpf"):
-                payload["cpf"] = re.sub(r"\D", "", str(arguments["cpf"]))
-            reservation_id = str(arguments.get("reservaId") or "")
-            if reservation_id and reservation_id in state.trusted_reservation_ids:
-                payload["reservaId"] = reservation_id
+            cpf = _cpf_in_customer_message(state.current_user_message)
+            if cpf:
+                payload["cpf"] = cpf
         if status_lookup or arguments.get("consultarPendente") is True or (
-            state.reschedule_context and not any(key in payload for key in ("codigo", "cpf", "dataAtual", "novaData", "novoHorario", "horariosPorPacote"))
+            state.reschedule_context and not any(key in payload for key in ("cpf", "dataAtual", "horarioAtual", "novaData", "novoHorario", "horariosPorPacote"))
         ):
             payload["consultarPendente"] = True
         try:
@@ -2894,6 +2867,7 @@ def _execute_agent_tool(
                 raise ValueError("resposta de remarcacao invalida")
         except Exception:
             result = {"status": "erro", "resposta": "Não consegui registrar ou consultar a remarcação agora. Nenhuma mudança foi confirmada. " + _handoff_call_instruction(mode)}
+        result.pop("codigoSolicitacao", None)
         state.reschedule_result = result
         state.reschedule_context = {
             key: value for key, value in result.items()
@@ -2991,26 +2965,13 @@ def _execute_agent_tool(
     if name == "consultar_reserva_cliente":
         if mode == "test":
             return {"encontrada": False, "motivo": "consulta_indisponivel_em_teste"}
-        if mode == "site":
-            credentials = {"codigo": str(arguments.get("codigo") or "").strip(), "cpf": _cpf_digits(arguments.get("cpf"))}
-            missing_reply = _site_lookup_missing_reply(credentials)
-            if missing_reply:
-                state.trusted_reservation_ids = []
-                state.forced_reply = missing_reply
-                return {"encontrada": False, "motivo": "codigo_invalido" if not re.fullmatch(r"[A-Za-z0-9_-]{20,128}", credentials["codigo"]) else "cpf_necessario"}
-        result = _vagafogo_request(
-            "POST",
-            "/internal/agente/ferramentas/consultar-reserva",
-            {
-                "codigo": str(arguments.get("codigo") or "").strip(),
-                "cpf": str(arguments.get("cpf") or "").strip() if mode == "site" else "",
-                "telefone": _session_phone(state, session_id),
-                "canal": mode,
-            },
-        )
-        state.trusted_reservation_ids = [str(item.get("reservaId") or item.get("id"))
-                                         for item in [result, *(result.get("reservas") or [])]
-                                         if isinstance(item, dict) and (item.get("reservaId") or item.get("id"))]
+        cpf = _cpf_in_customer_message(state.current_user_message)
+        if not _is_valid_cpf(cpf):
+            result = {"encontrada": False, "motivo": "cpf_necessario"}
+        else:
+            result = _vagafogo_request("POST", "/internal/agente/ferramentas/consultar-reserva", {
+                "cpf": cpf, "telefone": _session_phone(state, session_id), "canal": mode,
+            })
         state.forced_reply = _customer_reservation_lookup_reply(result, mode)
         return result
     if name == "enviar_fotos_galeria":
@@ -3675,9 +3636,9 @@ def build_system_prompt(
         else "- O telefone do WhatsApp ja esta disponivel pela sessao; nao obrigue o cliente a repeti-lo.\n"
     )
     handoff_rule = (
-        "- Mudanca concreta de data/horario de reserva paga usa solicitar_remarcacao_reserva: CPF somente no site, codigo somente no WhatsApp, e apenas os dados faltantes indicados pela ferramenta. O backend preserva a coleta. Reproduza sua resposta literalmente; aguarde autorizacao do Uira sem encaminhar_atendimento_humano, sem pedir ligacao e sem afirmar que mudou antes de aprovada. Duvidas sobre politica nao abrem solicitacao. Cancelamento, outras alteracoes, excecao operacional e pedido de atendente usam encaminhar_atendimento_humano, com orientacao de ligacao.\n"
+        "- Mudanca concreta de data/horario de reserva paga usa solicitar_remarcacao_reserva: CPF do titular nos dois canais e apenas os dados faltantes indicados pela ferramenta. O backend preserva a coleta. Reproduza sua resposta literalmente; aguarde autorizacao do Uira sem encaminhar_atendimento_humano, sem pedir ligacao e sem afirmar que mudou antes de aprovada. Duvidas sobre politica nao abrem solicitacao. Cancelamento, outras alteracoes, excecao operacional e pedido de atendente usam encaminhar_atendimento_humano, com orientacao de ligacao.\n"
         if mode == "site"
-        else "- Mudanca concreta de data/horario de reserva paga usa solicitar_remarcacao_reserva com codigo e telefone verificado. Peca somente os campos faltantes indicados e reproduza a resposta literalmente. Aguardando autorizacao do Uira nao pausa o bot, nao usa encaminhar_atendimento_humano e nao pede ligacao; nao afirme mudanca antes de aprovada. Duvidas sobre politica nao abrem solicitacao. Cancelamento, outras alteracoes, excecao operacional e pedido de atendente exigem encaminhar_atendimento_humano e orientacao de ligacao pelo botao deste WhatsApp, das 08h as 17h.\n"
+        else "- Mudanca concreta de data/horario de reserva paga usa solicitar_remarcacao_reserva com CPF do titular e telefone verificado automaticamente. Peca somente os campos faltantes indicados e reproduza a resposta literalmente. Aguardando autorizacao do Uira nao pausa o bot, nao usa encaminhar_atendimento_humano e nao pede ligacao; nao afirme mudanca antes de aprovada. Duvidas sobre politica nao abrem solicitacao. Cancelamento, outras alteracoes, excecao operacional e pedido de atendente exigem encaminhar_atendimento_humano e orientacao de ligacao pelo botao deste WhatsApp, das 08h as 17h.\n"
     )
     handoff_rule += (
         "- Se o cliente relatar que tentou ligar e ninguem atende, encaminhe com motivo ligacao_nao_atendida "
@@ -3717,7 +3678,7 @@ def build_system_prompt(
         if mode == "site" else ""
     )
     return (
-        f"{user_prompt.strip()}\n\n"
+        f"{_current_customer_prompt(user_prompt)}\n\n"
         f"[Contexto]\n"
         f"- Data/hora atual (America/Sao_Paulo): {now_sp.isoformat(timespec='seconds')}\n"
         f"- Canal: {channel_label}\n"
@@ -3750,7 +3711,7 @@ def build_system_prompt(
         f"- O cliente pode enviar dados em qualquer ordem. Atualize o checklist temporario a cada novo dado, preserve o que ja foi coletado e pergunte somente o que falta.\n"
         f"- O historico temporario pode ser restaurado depois de um reinicio e complementa o checklist estruturado. Antes de perguntar algo, considere ambos e nunca peca novamente experiencia, data, horario, participantes, nome, e-mail, CPF, pet ou consentimento que ja estejam claros.\n"
         f"- Cotacao, disponibilidade confirmada ou dados em coleta ainda fazem parte da nova reserva atual; nao os trate como reserva ja realizada. Expressoes como 'essa de agora' retomam o fluxo atual.\n"
-        f"- Regra obrigatoria de privacidade para consultar reserva ja realizada: priorize essa pergunta sem reiniciar o checklist nem criar lead. No chat do site, exija AMBOS o codigo completo da confirmacao (20 a 128 caracteres) e o CPF valido do titular, em qualquer ordem; pergunte somente o que faltar e nunca consulte somente por CPF. No WhatsApp, peca somente o codigo da reserva, nunca CPF: o sistema confere o numero verificado. Informe apenas status, data, horario, experiencia e participantes retornados pela ferramenta. Nunca invente codigo ou confirmacao, exponha CPF nem mostre dados de reserva nao localizada. Remarcacao de data/horario exige solicitar_remarcacao_reserva e autorizacao do Uira; preserve a resposta da ferramenta e nao peca ligacao enquanto aguarda. Cancelamento e outras alteracoes exigem atendimento humano.\n"
+        "- Para consultar os detalhes de uma reserva existente no site ou no WhatsApp, peça somente o CPF do titular. Informe somente os detalhes retornados pela ferramenta. Nunca solicite nem envie código de reserva. Remarcações exigem a autorização do Uirá.\n"
         f"{completion_rule}"
         f"{late_arrival_rule}"
         f"{lost_item_rule}"
@@ -4087,7 +4048,7 @@ def _whatsapp_booking_reply(message: str, phone: str, is_opening_turn: bool) -> 
 def _whatsapp_information_prompt(phone: str, contact_name: str, is_opening_turn: bool) -> str:
     now_sp = datetime.now(ZoneInfo("America/Sao_Paulo"))
     return (
-        f"{prompt_in_memory.strip()}\n\n"
+        f"{_current_customer_prompt(prompt_in_memory)}\n\n"
         "Em relatos de objetos perdidos ou esquecidos na fazenda, nao afirme que foram encontrados. "
         "Encaminhe o caso a equipe e peca tambem que a pessoa ligue pelo botao de chamada "
         "deste proprio WhatsApp, das 08h as 17h.\n"
@@ -4109,8 +4070,8 @@ def _whatsapp_information_prompt(phone: str, contact_name: str, is_opening_turn:
         "Quando a pessoa quiser reservar e ainda não disser como prefere seguir, pergunte se quer a reserva guiada por você no chat do site ou preencher o formulário por conta própria. "
         "Se escolher a ajuda passo a passo, use https://vagafogo.com.br/?atendimento=1. Se escolher o formulário, use https://vagafogo.com.br/reservar. "
         "Não colete CPF, e-mail ou dados de pagamento neste WhatsApp; não crie reserva, PIX, cobrança ou checkout. "
-        "Uma reserva existente pode ser consultada com o código e o número verificado; nunca exponha dados de outra pessoa. "
-        "Pedidos concretos de mudar data ou horario de reserva paga usam solicitar_remarcacao_reserva com codigo, nunca CPF. O backend guarda o que ja foi coletado: peca apenas o proximo campo faltante. Reproduza a resposta da ferramenta literalmente, sem encaminhamento humano ou ligacao enquanto aguarda autorizacao do Uira. So confirme a mudanca quando o status for aprovada. Duvidas sobre politica nao abrem solicitacao. Cancelamento, outras alteracoes e pedidos de atendente exigem encaminhamento humano. "
+        "Consulte uma reserva existente pelo CPF do titular. O WhatsApp é conferido automaticamente. Nunca solicite nem envie código de reserva. "
+        "Pedidos concretos de mudar data ou horario de reserva paga usam solicitar_remarcacao_reserva com CPF do titular, sem solicitar código. O backend guarda o que ja foi coletado: peca apenas o proximo campo faltante. Reproduza a resposta da ferramenta literalmente, sem encaminhamento humano ou ligacao enquanto aguarda autorizacao do Uira. So confirme a mudanca quando o status for aprovada. Duvidas sobre politica nao abrem solicitacao. Cancelamento, outras alteracoes e pedidos de atendente exigem encaminhamento humano. "
         "Ao encaminhar, peça explicitamente que o cliente ligue pelo botão de chamada deste WhatsApp, das 08h às 17h; não diga apenas que deve aguardar a equipe. "
         "Dúvidas gerais sobre política, prazo de cancelamento, reembolso, multa ou desconto de aniversariante não autorizam encaminhar nem pausar o bot: responda com política/catálogo oficial sem inventar benefícios. Uma oferta de encaminhamento só é efetivada após o aceite do cliente; continue respondendo outras perguntas. "
         "Se o cliente avisar que vai se atrasar, peça que ligue pelo botão de chamada aqui neste próprio WhatsApp; não confirme tolerância extra nem pause o bot apenas por esse aviso. "
@@ -4155,6 +4116,9 @@ def _answer_whatsapp_information(req: AskRequest, state: SessionState, session_i
     if _reschedule_turn_requested(req.pergunta, state):
         _execute_agent_tool("solicitar_remarcacao_reserva", _reschedule_arguments(req.pergunta, state.reschedule_context, "whatsapp"), state, session_id, "whatsapp")
         return _reschedule_response(state, session_id)
+    lookup = _detail_lookup_turn(req.pergunta, state, session_id, "whatsapp")
+    if lookup:
+        return lookup
 
     if not state.lead_draft and _message_has_commercial_lead_signal(req.pergunta):
         try:
@@ -4221,6 +4185,7 @@ def _answer_whatsapp_information(req: AskRequest, state: SessionState, session_i
         elif new_booking and "prefere" not in _normalized_customer_message(answer):
             answer += "\n\nVocê prefere reservar comigo, passo a passo, ou preencher o formulário por conta própria?"
     answer = _ensure_handoff_call_instruction(answer, state.handoff_request, "whatsapp")
+    answer = _without_customer_reservation_codes(answer, state)
     state.messages.append({"role": "assistant", "content": answer})
     state.messages = state.messages[-MAX_HISTORY_MESSAGES:]
     return AskResponse(resposta=answer, session_id=session_id, media=state.outbound_media, handoff=state.handoff_request)
@@ -4356,6 +4321,12 @@ def ask(req: AskRequest) -> AskResponse:
             state.messages.append({"role": "user", "content": req.pergunta.strip()})
             _execute_agent_tool("solicitar_remarcacao_reserva", _reschedule_arguments(req.pergunta, state.reschedule_context, req.mode), state, session_id, req.mode)
             return _reschedule_response(state, session_id)
+        if req.mode in {"site", "whatsapp"}:
+            state.messages.append({"role": "user", "content": req.pergunta.strip()})
+            lookup = _detail_lookup_turn(req.pergunta, state, session_id, req.mode)
+            if lookup:
+                return lookup
+            state.messages.pop()
 
         # A escolha do canal e uma etapa funcional, nao apenas uma sugestao ao
         # modelo. Uma resposta explicita e persistida antes da proxima inferencia.
@@ -4475,36 +4446,6 @@ def ask(req: AskRequest) -> AskResponse:
                 answer = _site_guidance_reply(state)
                 state.messages.append({"role": "assistant", "content": answer})
                 return AskResponse(resposta=answer, session_id=session_id, booking_ui=_site_booking_ui(state))
-
-    if req.mode == "site" and not is_internal_operator:
-        cpf_in_message = _cpf_in_customer_message(req.pergunta)
-        code_in_message = _site_lookup_code_in_message(req.pergunta)
-        lookup_requested = (
-            _message_requests_existing_reservation_lookup(req.pergunta)
-            or (not state.reservation_draft.get("siteBookingStarted") and (
-                _site_reservation_lookup_followup(state.messages[:-1]) or bool(cpf_in_message) or bool(code_in_message)
-            ))
-            or (bool(state.reservation_lookup_credentials) and bool(cpf_in_message or code_in_message))
-        )
-        if lookup_requested:
-            if cpf_in_message:
-                state.reservation_lookup_credentials["cpf"] = cpf_in_message
-            if code_in_message:
-                state.reservation_lookup_credentials["codigo"] = code_in_message
-            answer = _site_lookup_missing_reply(state.reservation_lookup_credentials)
-            if not answer:
-                try:
-                    result = _execute_agent_tool(
-                        "consultar_reserva_cliente", dict(state.reservation_lookup_credentials), state, session_id, "site",
-                    )
-                    answer = state.forced_reply or _customer_reservation_lookup_reply(result, "site")
-                    state.forced_reply = None
-                    state.reservation_lookup_credentials = {}
-                except Exception as exc:
-                    print(f"[reservation-lookup] Falha ao consultar reserva: {str(exc)[:300]}")
-                    answer = "Não consegui consultar sua reserva agora. Pode tentar novamente em instantes? 🌿"
-            state.messages.append({"role": "assistant", "content": answer})
-            return AskResponse(resposta=answer, session_id=session_id, media=None)
 
     if not is_internal_operator and _message_is_noncommercial_operational_contact(req.pergunta):
         answer = (
@@ -4883,6 +4824,8 @@ def ask(req: AskRequest) -> AskResponse:
             answer = _tool_loop_fallback_reply(state.reservation_draft, state)
 
     answer = _ensure_handoff_call_instruction(answer, state.handoff_request, req.mode)
+    if not is_internal_operator:
+        answer = _without_customer_reservation_codes(answer, state)
 
     # Uma despedida inequivoca apos uma duvida resolvida fecha o acompanhamento
     # sem apagar o historico temporario. Fluxos de reserva ou pagamento ainda

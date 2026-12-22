@@ -120,9 +120,9 @@ class ChildAgeTests(unittest.TestCase):
                 if path.endswith("/preferencias-pos-reserva"):
                     return {"atualizado": True}
                 if path.endswith("/consultar-reserva"):
-                    self.assertEqual(payload["codigo"], "RESERVA123")
+                    self.assertEqual(payload["reservaId"], "RESERVA123")
                     self.assertEqual(payload["telefone"], phone)
-                    return {"encontrada": True, "codigo": "RESERVA123", "situacao": "confirmada"}
+                    return {"confirmada": True}
                 raise AssertionError(path)
 
             def turn(message, replies=()):

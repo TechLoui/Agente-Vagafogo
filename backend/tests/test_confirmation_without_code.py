@@ -23,7 +23,7 @@ class ConfirmationWithoutCodeTests(unittest.TestCase):
             def backend(self, method, path, payload=None):
                 if path.endswith("/consultar-reserva"):
                     self.calls.append((method, path, deepcopy(payload)))
-                    return {"encontrada": True, "codigo": RESERVATION, "situacao": "confirmada"}
+                    return {"confirmada": True}
                 return super().backend(method, path, payload)
         with ConfirmedDialogue(self, booking(reservaId=RESERVATION, pagamentoId="pay_original", formaPagamento="PIX")) as chat:
             chat.state.messages.append({"role": "assistant", "content": RECEIPT})
@@ -48,12 +48,12 @@ class ConfirmationWithoutCodeTests(unittest.TestCase):
         current = state()
         original = deepcopy(current.reservation_draft)
         with patch.object(main, "_vagafogo_request", side_effect=[{"encontrado": False, "dados": {}},
-                {"encontrada": True, "codigo": RESERVATION, "situacao": "confirmada"}, {"encontrado": True}]) as request:
+                {"confirmada": True}, {"encontrado": True}]) as request:
             main._hydrate_reservation_draft(current, "whatsapp_" + PHONE, "whatsapp")
             self.assertEqual(current.reservation_draft, original)
             self.assertTrue(main._restore_confirmed_reservation_from_history(current, "whatsapp_" + PHONE, "whatsapp"))
         lookup = request.call_args_list[1].args
-        self.assertEqual(lookup, ("POST", "/internal/agente/ferramentas/consultar-reserva", {"codigo": RESERVATION, "telefone": PHONE, "canal": "whatsapp"}))
+        self.assertEqual(lookup, ("POST", "/internal/agente/ferramentas/consultar-reserva", {"reservaId": RESERVATION, "telefone": PHONE, "canal": "whatsapp"}))
         self.assertTrue(current.reservation_draft["reservaConfirmada"])
         self.assertFalse(current.reservation_draft["juntarMesa"])
         self.assertFalse(current.reservation_draft["whatsappMarketingOptIn"])
